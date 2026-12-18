@@ -73,8 +73,10 @@ Folder sizes are the sum of all files below them, propagated up the parent chain
   threads pull directories from a shared queue. Every entry gets its
   final id from an atomic counter, so subdirectories are queued with their id and a single
   collector thread fills the table without any path lookups. Junctions, symlinks and mount points
-  are listed but not followed; they are counted for the status bar's hover text. A name that is not
-  valid Unicode is stored as `?`, counted as skipped and, for a folder, not entered. On Windows the
+  are listed but not followed; they are counted for the status bar's hover text. On Windows a name
+  that is not valid Unicode is stored as `?` (which no real file can be named), counted as skipped
+  and, for a folder, not entered. On Linux and macOS, where `?` is an ordinary name, such an entry
+  is left out and counted as skipped. On Windows the
   metadata comes from the directory listing itself. Entries reach
   the collector in batches of at most 4,096 through a bounded channel. Only workers send and only
   the collector receives, so a slow collector holds the workers back without any risk of
