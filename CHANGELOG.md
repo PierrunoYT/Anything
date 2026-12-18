@@ -83,6 +83,10 @@ All notable changes to this project are documented here. The format follows
 - Inline editing on Linux and macOS: if another editor renames its own save over the file while
   Anything writes it, the save is reported as a conflict (the file was replaced) instead of as
   saved; the name is checked again before and after writing.
+- Fast NTFS indexing: a drive that stops responding while the helper reads it no longer holds up
+  every other NTFS drive forever. The helper kept reporting in, which counted as alive; now a read
+  whose progress stays the same for 2 minutes is given up on, the helper is retired, and the
+  remaining drives are indexed with the folder scan.
 
 
 ### Added

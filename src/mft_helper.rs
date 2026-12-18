@@ -176,23 +176,35 @@ enum Reply {
 /// The window's side of one request. Any error means the pipe is out of step (or broken). Once
 /// `cancel` is set, asks the helper (at its next progress message) to stop reading the drive, so
 /// the pipe is free for the next request without waiting for a read nobody wants.
+///
+/// Progress messages keep coming while the helper's reader is blocked on a drive that stopped
+/// responding (a read that cannot see `cancel`), so they do not show that it is getting
+/// anywhere: a request whose progress stays the same for `stall` is given up on.
 fn request(
     conn: &mut (impl Read + Write),
     letter: char,
     progress: &AtomicUsize,
     total: &AtomicUsize,
     cancel: &AtomicBool,
+    stall: Duration,
 ) -> anyhow::Result<Reply> {
     conn.write_all(&[b'R', letter as u8])?;
     conn.flush()?;
     let mut cancel_sent = false;
+    let (mut last, mut moved) = (None, Instant::now());
     loop {
         let mut kind = [0u8; 1];
         conn.read_exact(&mut kind)?;
         match kind[0] {
             b'P' => {
-                progress.store(read_u64(conn)? as usize, Ordering::Relaxed);
-                total.store(read_u64(conn)? as usize, Ordering::Relaxed);
+                let (done, of) = (read_u64(conn)?, read_u64(conn)?);
+                if last != Some((done, of)) {
+                    (last, moved) = (Some((done, of)), Instant::now());
+                } else if moved.elapsed() > stall {
+                    anyhow::bail!("the NTFS helper made no progress reading the drive");
+                }
+                progress.store(done as usize, Ordering::Relaxed);
+                total.store(of as usize, Ordering::Relaxed);
                 if !cancel_sent && cancel.load(Ordering::Relaxed) {
                     conn.write_all(b"C")?;
                     conn.flush()?;
@@ -223,8 +235,9 @@ fn request(
 
 // ─── The window's side ──────────────────────────────────────────────────────
 
-/// Longest silence from the helper during a request. While it reads it sends progress every
-/// [`PROGRESS_EVERY`], so this passes only when it hangs (a stuck disk, or a stuck helper).
+/// Longest silence from the helper during a request, and longest time its progress may stay
+/// the same. While it reads it sends progress every [`PROGRESS_EVERY`] and its record count
+/// grows, so this passes only when it hangs (a stuck disk, or a stuck helper).
 const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// The window's end of the pipe during one request: notes when the helper last sent something
@@ -322,7 +335,7 @@ impl MftHelper {
             let (done, done_rx) = std::sync::mpsc::channel::<()>();
             let (heard, timed_out, idle) = (&heard, &timed_out, self.idle_timeout);
             s.spawn(move || watchdog(done_rx, idle, start, heard, timed_out, interrupt));
-            let reply = request(&mut Watched { pipe, start, heard, timed_out }, letter, progress, total, cancel);
+            let reply = request(&mut Watched { pipe, start, heard, timed_out }, letter, progress, total, cancel, idle);
             drop(done);
             reply
         });
@@ -786,6 +799,39 @@ mod tests {
         assert!(waited < Duration::from_secs(5), "waited {waited:?} for a silent helper");
         assert_eq!(err.map(|e| e.to_string()).as_deref(), Some("the NTFS helper stopped answering"));
         assert!(!window.is_alive());
+    }
+
+    /// A helper whose reader is stuck on a drive keeps sending progress messages, which reset
+    /// the idle timeout: the window waited for it forever, and every later drive behind it.
+    /// Progress that stays the same now ends the request, and the helper is retired so the
+    /// remaining drives fall back to the folder scan.
+    #[test]
+    fn a_helper_stuck_on_a_drive_is_given_up_on() {
+        let name = pipe_name("h9");
+        let server = win::create_server(&name).unwrap();
+        let read = |_: char, progress: &AtomicUsize, total: &AtomicUsize, cancel: &AtomicBool| {
+            progress.store(5, Ordering::Relaxed);
+            total.store(100, Ordering::Relaxed);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !cancel.load(Ordering::Relaxed) {
+                anyhow::ensure!(Instant::now() < deadline, "never cancelled");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            anyhow::bail!("cancelled")
+        };
+        let helper = std::thread::spawn(move || serve(&mut open_client(&name).unwrap(), &read));
+        win::wait_connected(&server, std::process::id(), || false, Duration::from_secs(10)).unwrap();
+        let mut window = MftHelper::new(std::fs::File::from(server));
+        window.idle_timeout = Duration::from_millis(500);
+
+        let start = Instant::now();
+        let err = window.read_volume('C', &AtomicUsize::new(0), &AtomicUsize::new(0), &GO).err();
+        assert!(start.elapsed() < Duration::from_secs(5), "waited {:?} for a stuck helper", start.elapsed());
+        assert_eq!(err.map(|e| e.to_string()).as_deref(), Some("the NTFS helper made no progress reading the drive"));
+        assert!(!window.is_alive());
+        drop(window);
+        // With the pipe closed, the helper cancels its read and ends.
+        assert!(helper.join().unwrap().is_err());
     }
 
     /// Any program of the user can open the pipe by name. The window only accepts the helper it
