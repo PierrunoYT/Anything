@@ -16,7 +16,7 @@ anyhow = "1.0"
 crossbeam-channel = "0.5"
 # `clipboard`: the system clipboard (without it, copies stay inside Anything). `wayland` and
 # `x11`: both Linux window systems; winit prefers Wayland when it is running.
-eframe = { version = "0.37", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "persistence", "wayland", "x11"] }
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "persistence", "wayland", "x11"] }
 # egui 0.37 ships its emoji/icon fonts (🗀 🗋 ⚡ ⏶ ✔ …) only with this feature; without it they render as boxes.
 egui = { version = "0.37", default-features = false, features = ["monochrome_emoji_fonts"] }
 egui_extras = "0.37"
