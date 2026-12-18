@@ -52,6 +52,8 @@ All notable changes to this project are documented here. The format follows
   throughout.
 - Shortcuts: Ctrl+S no longer rewrites (and backs up) an unchanged file, like the disabled
   **Save** button; Ctrl+F no longer moves the focus out of a **Settings** field to the search box.
+- Fast NTFS indexing: turning it on re-indexes only NTFS drives, as its status message says;
+  exFAT, FAT32 and ReFS drives are no longer scanned again for nothing.
 
 
 ### Added

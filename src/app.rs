@@ -847,7 +847,8 @@ impl AnythingApp {
         match result {
             Ok(helper) => {
                 self.indexer.set_mft_helper(helper);
-                let drives = self.included_drives();
+                // Only NTFS drives are read differently now; the others keep their index.
+                let drives: Vec<Drive> = self.included_drives().into_iter().filter(Drive::is_ntfs).collect();
                 self.indexer.start(drives, self.max_age(), true);
                 self.set_status("Fast NTFS indexing is on: re-indexing NTFS drives…");
             }
