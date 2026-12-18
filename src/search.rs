@@ -622,6 +622,10 @@ fn filter_volumes(index: &Index, q: &Query, key: SortKey, cancelled: &(dyn Fn() 
     }
     if by_path && key != SortKey::Path {
         for (vol, (run, v)) in runs.iter_mut().zip(volumes).enumerate() {
+            // A path query usually matches one drive: the others have nothing to re-sort.
+            if run.is_empty() {
+                continue;
+            }
             let mut keep = vec![false; v.slots()];
             for hit in run.iter() {
                 keep[hit.idx as usize] = true;

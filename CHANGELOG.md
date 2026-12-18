@@ -54,6 +54,8 @@ All notable changes to this project are documented here. The format follows
   **Save** button; Ctrl+F no longer moves the focus out of a **Settings** field to the search box.
 - Fast NTFS indexing: turning it on re-indexes only NTFS drives, as its status message says;
   exFAT, FAT32 and ReFS drives are no longer scanned again for nothing.
+- Search: a path query (such as `C:\Users\`) sorted by anything but path no longer scans every
+  other drive's whole index to re-sort its empty result.
 
 
 ### Added
