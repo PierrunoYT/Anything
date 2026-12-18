@@ -131,11 +131,25 @@ pub fn open(path: &Path) -> io::Result<()> {
     }
     #[cfg(target_os = "macos")]
     {
-        Command::new("/usr/bin/open").arg(path).spawn().map(|_| ())
+        run_launcher(Command::new("/usr/bin/open").arg(path))
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
-        Command::new("xdg-open").arg(path).spawn().map(|_| ())
+        run_launcher(Command::new("xdg-open").arg(path))
+    }
+}
+
+/// Runs `open` or `xdg-open` to the end (callers are on a worker thread). They hand the item to
+/// its application and exit. A dropped child is never waited for, so each one used to stay a
+/// zombie until Anything quit, and a launcher that failed (no application for the file) was
+/// reported as success.
+#[cfg(not(windows))]
+fn run_launcher(cmd: &mut Command) -> io::Result<()> {
+    let status = cmd.status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!("{} failed ({status})", cmd.get_program().to_string_lossy())))
     }
 }
 
@@ -148,11 +162,11 @@ pub fn reveal(path: &Path) -> io::Result<()> {
     }
     #[cfg(target_os = "macos")]
     {
-        Command::new("/usr/bin/open").arg("-R").arg(path).spawn().map(|_| ())
+        run_launcher(Command::new("/usr/bin/open").arg("-R").arg(path))
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
-        Command::new("xdg-open").arg(path.parent().unwrap_or(path)).spawn().map(|_| ())
+        run_launcher(Command::new("xdg-open").arg(path.parent().unwrap_or(path)))
     }
 }
 
@@ -326,7 +340,17 @@ fn editor_words(editor: &str) -> Vec<String> {
 /// Launches `program`, as [`editor_program`] resolved it for `editor` (a command line such as
 /// `code -n`), with the editor's arguments and the file appended.
 pub fn edit_with(program: &Path, editor: &str, path: &Path) -> io::Result<()> {
-    editor_command(program, editor, path).spawn().map(|_| ())
+    let child = editor_command(program, editor, path).spawn()?;
+    // An editor can run for hours: a thread of its own waits for it, so on Linux and macOS it
+    // does not stay a zombie once closed. (Windows keeps no such entry.)
+    #[cfg(not(windows))]
+    {
+        let mut child = child;
+        std::thread::Builder::new().name("editor-reaper".into()).spawn(move || child.wait())?;
+    }
+    #[cfg(windows)]
+    drop(child);
+    Ok(())
 }
 
 /// Builds the editor process. The file path is always a separate argument, never shell text:

@@ -107,6 +107,10 @@ All notable changes to this project are documented here. The format follows
 - Quick search bar: a hotkey press that came just before the bar hid itself (closing in one frame,
   reopened before the hide took effect) no longer leaves the bar open but invisible. Every
   reopening now shows the window again after any hide already queued.
+- Linux and macOS: Open, Show in folder and the external editor no longer leave a defunct
+  (zombie) process behind for each use. `open`/`xdg-open` are waited for, so a failure (such as no
+  application for the file) is reported instead of ignored; an editor is waited for on its own
+  thread.
 
 
 ### Added
