@@ -8,7 +8,7 @@ use crate::mft_helper::MftHelper;
 use crate::preview::{Content, Preview, PreviewLoader, SaveError};
 use crate::quick_bar::{self, QuickBar};
 use crate::search::{Hit, SearchOptions, Searcher, Sort, find_row};
-use crate::util::{format_filetime, format_size, fs_path, group_digits, local_offset, volume_name, win32_alias};
+use crate::util::{format_local, format_size, fs_path, group_digits, volume_name, win32_alias};
 use eframe::egui::{self, Align, Color32, Key, Layout, Modifiers, RichText};
 use egui_extras::{Column, TableBuilder};
 use std::collections::BTreeSet;
@@ -262,7 +262,6 @@ pub struct AnythingApp {
     status: Option<(String, Instant)>,
     /// Wakes the window when the status text expires.
     egui_ctx: egui::Context,
-    tz_offset: i64,
 }
 
 impl AnythingApp {
@@ -362,7 +361,6 @@ impl AnythingApp {
             focus_search: true,
             status: None,
             egui_ctx: cc.egui_ctx.clone(),
-            tz_offset: local_offset(),
         };
         // The hotkey and tray icon exist on Windows only.
         if app.quick_search && cfg!(windows) {
@@ -1286,7 +1284,7 @@ impl AnythingApp {
                         });
                     });
                     row.col(|ui| {
-                        ui.add(egui::Label::new(format_filetime(e.mtime, self.tz_offset)).selectable(false));
+                        ui.add(egui::Label::new(format_local(e.mtime)).selectable(false));
                     });
 
                     let resp = row.response();
@@ -1364,7 +1362,7 @@ impl AnythingApp {
         ui.weak(format!(
             "{} · {} · indexed by {}",
             format_size(e.size),
-            format_filetime(e.mtime, self.tz_offset),
+            format_local(e.mtime),
             source.label()
         ));
         ui.add_space(4.0);

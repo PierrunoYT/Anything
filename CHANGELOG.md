@@ -44,6 +44,10 @@ All notable changes to this project are documented here. The format follows
 - Folder scan on Linux and macOS: a modification time past what a Windows file time holds (after
   the year 30828) no longer panics a scan thread in debug builds or wraps to a wrong date in
   release builds; it is clamped. Times before 1970 are now kept instead of being shown as unknown.
+- Date Modified: times are shown with the UTC offset in effect on that date, as `dm:` filters
+  already used, and the time zone is read again as needed. The offset from startup was applied
+  to every file, so dates across a daylight-saving change (or after a time zone change while
+  Anything kept running) showed an hour off.
 
 
 ### Added

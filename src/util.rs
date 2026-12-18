@@ -45,27 +45,51 @@ pub fn to_filetime(t: std::time::SystemTime) -> i64 {
     }
 }
 
-/// Offset of local time from UTC, in ticks (uses the current daylight-saving state).
-#[cfg(windows)]
+/// Offset of local time from UTC, in ticks, now (in the current daylight-saving state).
 pub fn local_offset() -> i64 {
-    use windows_sys::Win32::Foundation::FILETIME;
-    use windows_sys::Win32::Storage::FileSystem::FileTimeToLocalFileTime;
-    let now = now_filetime();
-    let utc = FILETIME { dwLowDateTime: now as u32, dwHighDateTime: (now >> 32) as u32 };
-    let mut local = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
-    // SAFETY: both pointers reference valid FILETIME structs.
-    if unsafe { FileTimeToLocalFileTime(&utc, &mut local) } == 0 {
-        return 0;
-    }
-    (((local.dwHighDateTime as i64) << 32) | local.dwLowDateTime as i64) - now
+    local_offset_at(now_filetime())
 }
 
-/// Offset of local time from UTC, in ticks, at the current instant (so in the current
-/// daylight-saving state), as the C library's time zone (`TZ` or `/etc/localtime`) gives it.
+/// `2026-10-13 14:05` for `ft` in local time, with the offset in effect at that moment, as
+/// `dm:` filters use for their dates ([`local_midnight`]); empty for unknown times. The time zone
+/// is read on each call, so a daylight-saving or time zone change while Anything runs applies.
+pub fn format_local(ft: i64) -> String {
+    if ft <= 0 { String::new() } else { format_filetime(ft, local_offset_at(ft)) }
+}
+
+/// Offset of local time from UTC, in ticks, at the instant `ft` (its daylight-saving state), in
+/// the current time zone. Falls back to 0 if the system cannot convert it.
+#[cfg(windows)]
+pub fn local_offset_at(ft: i64) -> i64 {
+    use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows_sys::Win32::System::Time::{
+        DYNAMIC_TIME_ZONE_INFORMATION, FileTimeToSystemTime, GetDynamicTimeZoneInformation, SystemTimeToFileTime,
+        SystemTimeToTzSpecificLocalTimeEx, TIME_ZONE_ID_INVALID,
+    };
+    let utc = FILETIME { dwLowDateTime: ft as u32, dwHighDateTime: (ft >> 32) as u32 };
+    let (mut utc_st, mut local_st) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+    let mut local = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let mut zone = DYNAMIC_TIME_ZONE_INFORMATION::default();
+    // SAFETY: every pointer references a valid, writable-where-needed struct of the right type.
+    let converted = unsafe {
+        FileTimeToSystemTime(&utc, &mut utc_st) != 0
+            && GetDynamicTimeZoneInformation(&mut zone) != TIME_ZONE_ID_INVALID
+            && SystemTimeToTzSpecificLocalTimeEx(&zone, &utc_st, &mut local_st) != 0
+            && SystemTimeToFileTime(&local_st, &mut local) != 0
+    };
+    if !converted {
+        return 0;
+    }
+    // Both are whole milliseconds apart from `ft`'s sub-millisecond ticks, which SYSTEMTIME drops.
+    (((local.dwHighDateTime as i64) << 32) | local.dwLowDateTime as i64) - (ft - ft % 10_000)
+}
+
+/// Offset of local time from UTC, in ticks, at the instant `ft` (its daylight-saving state), as
+/// the C library's time zone (`TZ` or `/etc/localtime`) gives it.
 #[cfg(not(windows))]
-pub fn local_offset() -> i64 {
-    let now = (now_filetime() - UNIX_EPOCH_TICKS).div_euclid(TICKS_PER_SEC);
-    let t = now as libc::time_t;
+pub fn local_offset_at(ft: i64) -> i64 {
+    let secs = ft.saturating_sub(UNIX_EPOCH_TICKS).div_euclid(TICKS_PER_SEC);
+    let Ok(t) = libc::time_t::try_from(secs) else { return 0 };
     // SAFETY: `tm` is a plain C struct; all-zero (including a null `tm_zone`) is a valid value.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     // SAFETY: `tzset` takes no arguments; `t` and `tm` are valid for reads and writes during the call.
@@ -339,6 +363,17 @@ mod tests {
         for plain in [r"C:\x\COM⁴", r"C:\x\COM10", r"C:\x\CONIN", r"C:\x\com¹x", "C:/x/report.txt"] {
             assert!(!win32_alias(plain), "{plain}");
         }
+    }
+
+    /// The Date Modified column used the offset from startup for every file, so a file from the
+    /// other side of a daylight-saving change showed an hour off from what `dm:` matched it as.
+    /// The local midnight a `dm:` date starts at must display as 00:00 on that date.
+    #[test]
+    fn displayed_times_agree_with_date_filters() {
+        for (y, m, d) in [(2026, 1, 15), (2026, 7, 15), (2025, 12, 31), (2025, 6, 30)] {
+            assert_eq!(format_local(local_midnight(y, m, d)), format!("{y:04}-{m:02}-{d:02} 00:00"));
+        }
+        assert_eq!(format_local(0), "");
     }
 
     /// Date filters used today's UTC offset for every date, so a date on the other side of a
