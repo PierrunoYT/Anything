@@ -30,6 +30,11 @@ All notable changes to this project are documented here. The format follows
 - Indexing: a superseded re-index that finished just as a newer one started could deliver its
   older index after the newer one and replace it. Each job is now numbered, and only a drive's
   current job can publish an index or update its status.
+- Fast NTFS indexing: on a fragmented `$MFT` with clusters smaller than records, an extension
+  record holding part of `$MFT`'s run list that spans two runs was read partly from the wrong
+  cluster; it is now read cluster by cluster. Such records must also be in use and belong to
+  `$MFT`, cluster sizes above 4 MB are rejected, and the `$ATTRIBUTE_LIST` buffer is allocated
+  fallibly, so a crafted volume falls back to the folder scan instead of aborting.
 
 
 ### Added
