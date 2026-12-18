@@ -58,6 +58,8 @@ All notable changes to this project are documented here. The format follows
   other drive's whole index to re-sort its empty result.
 - NTFS helper: the finished index is streamed to the window instead of first being copied into
   one buffer, which roughly halves the helper's peak memory on large drives.
+- Names Windows would read as a different item are now also detected in drive-relative paths
+  such as `C:CON`, whose first character used to be skipped.
 
 
 ### Added

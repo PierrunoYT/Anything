@@ -287,7 +287,9 @@ pub fn fs_path(full: &str) -> std::path::PathBuf {
 /// other programs only accept plain paths, so such items cannot be handed to them safely.
 pub fn win32_alias(full: &str) -> bool {
     const DEVICES: [&str; 7] = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "CLOCK$"];
-    let rest = full.get(3..).filter(|_| full.as_bytes().get(1) == Some(&b':')).unwrap_or(full);
+    // Only the `X:` itself is skipped: in a drive-relative path (`C:CON`) the next byte already
+    // belongs to a component.
+    let rest = full.get(2..).filter(|_| full.as_bytes().get(1) == Some(&b':')).unwrap_or(full);
     rest.split(['\\', '/']).filter(|c| !c.is_empty()).any(|c| {
         if c.ends_with(['.', ' ']) {
             return true;
@@ -357,10 +359,14 @@ mod tests {
             "C:/x/report.txt.",
             "C:/x/nul",
             "C:/x/../y",
+            // Drive-relative: the first character after `C:` used to be skipped.
+            "C:CON",
+            "C:nul.txt",
+            "C:x.",
         ] {
             assert!(win32_alias(alias), "{alias}");
         }
-        for plain in [r"C:\x\COM⁴", r"C:\x\COM10", r"C:\x\CONIN", r"C:\x\com¹x", "C:/x/report.txt"] {
+        for plain in [r"C:\x\COM⁴", r"C:\x\COM10", r"C:\x\CONIN", r"C:\x\com¹x", "C:/x/report.txt", r"C:\", "C:", "C:file.txt"] {
             assert!(!win32_alias(plain), "{plain}");
         }
     }
