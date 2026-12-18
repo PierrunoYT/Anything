@@ -128,14 +128,16 @@ Folder sizes are the sum of all files below them, propagated up the parent chain
 
 `%LOCALAPPDATA%\Anything\index\<letter>.idx` (on Linux `$XDG_CACHE_HOME/anything/index/root.idx`,
 by default under `~/.cache`; on macOS `~/Library/Caches/Anything/index/root.idx`), little-endian:
-magic and version, drive letter (`/` on Linux and macOS),
-source, build time, both name arenas, the entry table and the four sort orders.
+magic and version, drive letter (`/` on Linux and macOS), volume id (the volume serial number;
+on Linux and macOS the root's device number), source, build time, both name arenas, the entry
+table and the four sort orders. A cache whose volume id differs from the drive's (another disk
+that now has the letter) is not loaded, and does not count as a newer snapshot when saving.
 
 Each save writes and syncs its own staging file, `<letter>.<pid>-<n>.tmp`, created exclusively so
 concurrent saves never share one, and renames it into place, so readers always see a whole
 snapshot. The rename is skipped in two cases: the indexing job was superseded (checked under a
 process-wide lock, together with the rename), or the cache already holds a snapshot built later,
-for example by another Anything instance. The newest snapshot wins. Staging files more than an
+for example by another Anything instance, of the same volume. The newest snapshot wins. Staging files more than an
 hour old are leftovers from a crash and are deleted.
 
 Loading reads at most 4 GiB and checks everything

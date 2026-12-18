@@ -73,6 +73,10 @@ impl Source {
 
 pub struct VolumeIndex {
     pub letter: char,
+    /// Which volume the index was built from (its serial number; on Linux and macOS the root's
+    /// device), 0 if unknown. A cache is only used for the volume it was built from, not for
+    /// another one that now has the same letter.
+    pub volume_id: u64,
     pub source: Source,
     pub built_at: SystemTime,
     pub build_time: Duration,
@@ -356,6 +360,7 @@ impl VolumeBuilder {
 
         VolumeIndex {
             letter: self.letter,
+            volume_id: 0,
             source,
             built_at: SystemTime::now(),
             build_time,
@@ -570,7 +575,7 @@ where
 
 // ─── Disk cache ─────────────────────────────────────────────────────────────
 
-const CACHE_MAGIC: &[u8; 8] = b"FFSIDX\0\x02";
+const CACHE_MAGIC: &[u8; 8] = b"FFSIDX\0\x03";
 /// Largest cache file that is read: about 40 million entries at roughly 100 bytes each.
 const MAX_CACHE_BYTES: u64 = 4 << 30;
 /// Most entries a cache may hold, the NTFS reader's record limit. The file size alone allowed
@@ -710,7 +715,7 @@ impl VolumeIndex {
         let (tmp, file) = create_staging(dir, &stem)?;
         let result = self.write_to(file).and_then(|()| {
             let _one_at_a_time = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            if superseded() || cached_build_secs(path).is_some_and(|secs| secs > self.built_secs()) {
+            if superseded() || cached_build_secs(path, self.volume_id).is_some_and(|secs| secs > self.built_secs()) {
                 return Ok(false);
             }
             fs::rename(&tmp, path).map(|()| true)
@@ -737,6 +742,7 @@ impl VolumeIndex {
         let orders: u64 = [&self.by_name, &self.by_path, &self.by_size, &self.by_date].iter().map(|o| 8 + 4 * o.len() as u64).sum();
         CACHE_MAGIC.len() as u64
             + 4
+            + 8
             + 1
             + 8
             + 8
@@ -754,6 +760,7 @@ impl VolumeIndex {
         {
             w.write_all(CACHE_MAGIC)?;
             w.write_all(&(self.letter as u32).to_le_bytes())?;
+            w.write_all(&self.volume_id.to_le_bytes())?;
             w.write_all(&[matches!(self.source, Source::Mft) as u8])?;
             w.write_all(&self.built_secs().to_le_bytes())?;
             w.write_all(&(self.build_time.as_millis() as u64).to_le_bytes())?;
@@ -815,6 +822,7 @@ impl VolumeIndex {
         if char::from_u32(r.u32()?) != Some(letter) {
             return Err(invalid("cache belongs to another drive"));
         }
+        let volume_id = r.u64()?;
         let source = match r.u8()? {
             0 => Source::Walk,
             1 => Source::Mft,
@@ -891,6 +899,7 @@ impl VolumeIndex {
         let by_name = orders.pop().unwrap();
         Ok(VolumeIndex {
             letter,
+            volume_id,
             source,
             built_at,
             build_time,
@@ -981,10 +990,13 @@ fn remove_stale_staging(dir: &Path, stem: &str) {
 /// Build time (seconds since 1970) recorded in the cache at `path`, if it is an Anything cache.
 /// A stamp further ahead of the clock than [`CLOCK_SKEW_SECS`] is not a newer snapshot (clock
 /// skew or corruption), so it is reported as absent and cannot block the save (FC-11).
-fn cached_build_secs(path: &Path) -> Option<u64> {
-    let mut header = [0u8; 21];
+/// Only a cache of the same volume counts: one left by another volume that had this letter is
+/// not a newer snapshot of this one.
+fn cached_build_secs(path: &Path, volume_id: u64) -> Option<u64> {
+    let mut header = [0u8; 29];
     fs::File::open(path).ok()?.read_exact(&mut header).ok()?;
-    let secs = (&header[..8] == CACHE_MAGIC).then(|| u64::from_le_bytes(header[13..21].try_into().unwrap()))?;
+    let same = &header[..8] == CACHE_MAGIC && u64::from_le_bytes(header[12..20].try_into().unwrap()) == volume_id;
+    let secs = same.then(|| u64::from_le_bytes(header[21..29].try_into().unwrap()))?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
     (secs <= now.saturating_add(CLOCK_SKEW_SECS)).then_some(secs)
 }
@@ -1349,7 +1361,7 @@ pub mod tests {
         b.push("ab", 0, 0, 1, 0);
         let v = b.finish(Source::Walk, Duration::ZERO);
         // The lower arena holds the root's name (`c:`, or `/`), then `ab`.
-        let ab_at = 8 + 4 + 1 + 8 + 8 + (8 + v.names.len()) + 8 + v.lower.len() - 2;
+        let ab_at = HEADER + (8 + v.names.len()) + 8 + v.lower.len() - 2;
         let mut bytes = cache_bytes(&v);
         assert_eq!(&bytes[ab_at..ab_at + 2], b"ab");
         bytes[ab_at + 1] = b'/';
@@ -1376,7 +1388,7 @@ pub mod tests {
     fn unsorted_cache_orders_are_rejected() {
         let v = sample();
         let good = cache_bytes(&v);
-        let entries_at = 8 + 4 + 1 + 8 + 8 + (8 + v.names.len()) + (8 + v.lower.len()) + 8;
+        let entries_at = HEADER + (8 + v.names.len()) + (8 + v.lower.len()) + 8;
         let orders_at = entries_at + v.entries.len() * ENTRY_BYTES;
         let listed = v.len();
         for (k, label) in ["name", "path", "size", "date"].iter().enumerate() {
@@ -1408,7 +1420,7 @@ pub mod tests {
     #[test]
     fn caches_with_too_many_entries_are_rejected() {
         let v = sample();
-        let count_at = 8 + 4 + 1 + 8 + 8 + (8 + v.names.len()) + (8 + v.lower.len());
+        let count_at = HEADER + (8 + v.names.len()) + (8 + v.lower.len());
         let mut bytes = cache_bytes(&v);
         assert_eq!(bytes[count_at..count_at + 8], (v.entries.len() as u64).to_le_bytes());
         bytes[count_at..count_at + 8].copy_from_slice(&(MAX_CACHE_ENTRIES as u64 + 1).to_le_bytes());
@@ -1426,11 +1438,31 @@ pub mod tests {
         load_error("overflow", &bytes, 'C');
     }
 
+    /// Bytes before the name arenas: magic, letter, volume id, source, build time, build length.
+    const HEADER: usize = 8 + 4 + 8 + 1 + 8 + 8;
+
+    /// A disk replaced by another that got the same letter: its cache belongs to the old volume
+    /// and must not block saving the new one's, which is newer only in that volume.
+    #[test]
+    fn caches_of_another_volume_do_not_count_as_newer() {
+        let path = std::env::temp_dir().join(format!("anything-test-volume-id-{}.idx", std::process::id()));
+        let mut old = sample();
+        old.volume_id = 1;
+        old.built_at = SystemTime::now();
+        old.save(&path).unwrap();
+        let mut new = sample();
+        new.volume_id = 2;
+        new.built_at = SystemTime::now() - Duration::from_secs(60);
+        assert!(new.save_unless(&path, &|| false).unwrap(), "the other volume's cache blocked the save");
+        assert_eq!(VolumeIndex::load(&path, 'C').unwrap().volume_id, 2);
+        let _ = fs::remove_file(&path);
+    }
+
     #[test]
     fn malformed_caches_are_rejected() {
         let v = sample();
         let good = cache_bytes(&v);
-        let entries_at = 8 + 4 + 1 + 8 + 8 + (8 + v.names.len()) + (8 + v.lower.len()) + 8;
+        let entries_at = HEADER + (8 + v.names.len()) + (8 + v.lower.len()) + 8;
         let entry = |i: usize| entries_at + i * ENTRY_BYTES;
         let orders_at = entry(v.entries.len());
         let patch = |at: usize, value: u32| {
@@ -1442,7 +1474,7 @@ pub mod tests {
         load_error("other-drive", &good, 'D');
         load_error("truncated", &good[..good.len() - 1], 'C');
         load_error("trailing", &[good.as_slice(), &[0]].concat(), 'C');
-        load_error("bad-source", &[&good[..12], &[7], &good[13..]].concat(), 'C');
+        load_error("bad-source", &[&good[..20], &[7], &good[21..]].concat(), 'C');
         load_error("name-range", &patch(entry(1), u32::MAX), 'C');
         load_error("parent-loop", &patch(entry(1) + 8, 1), 'C');
         load_error("root-parent", &patch(entry(0) + 8, 1), 'C');

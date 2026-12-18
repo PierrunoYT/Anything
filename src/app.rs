@@ -825,9 +825,21 @@ impl AnythingApp {
         }
     }
 
+    /// Re-indexes every included drive, after looking for drives again: one attached since
+    /// startup is added, and one that is gone is dropped from the index and the drive list.
     fn rescan(&mut self) {
-        let drives = self.included_drives();
-        self.indexer.start(drives, self.max_age(), true);
+        let drives = fixed_drives();
+        let gone: Vec<char> = self.drives.iter().map(|d| d.letter).filter(|&l| !drives.iter().any(|d| d.letter == l)).collect();
+        for &letter in &gone {
+            self.indexer.remove(letter);
+            self.index = self.index.without_volume(letter);
+        }
+        self.drives = drives;
+        if !gone.is_empty() {
+            self.publish_index();
+            self.submit_search();
+        }
+        self.indexer.start(self.included_drives(), self.max_age(), true);
         self.set_status("Re-indexing all drives…");
     }
 

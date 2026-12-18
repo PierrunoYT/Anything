@@ -100,6 +100,10 @@ All notable changes to this project are documented here. The format follows
 - A failed re-index of a drive that already had an index (for example a disconnected drive after
   F5) is now shown: the drive's mark turns to ⚠ and its tooltip gives the error and says the
   results may be out of date. The old index stays searchable, but the drive used to show ✔.
+- Re-indexing (F5) finds drives attached since startup and drops drives that are gone; the drive
+  list was fixed at startup. Caches now record which volume they were built from, so a disk that
+  replaced another under the same letter no longer loads the old disk's index. Existing caches
+  are rebuilt once.
 
 
 ### Added

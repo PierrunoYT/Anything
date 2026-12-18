@@ -15,6 +15,9 @@ pub struct Drive {
     pub letter: char,
     pub filesystem: String,
     pub label: String,
+    /// The volume's serial number (on Linux and macOS the root's device number), 0 if unknown:
+    /// tells a cache of this volume from one of another volume that had the same letter.
+    pub volume_id: u64,
 }
 
 impl Drive {
@@ -234,8 +237,11 @@ impl Job {
         let mut have_index = self.has_index;
         let mut fresh = false;
 
+        // A cache of another volume that had this letter (a replaced disk) is not this one's.
         if !self.has_index
-            && let Ok(cached) = VolumeIndex::load(&cache_path(letter), letter) {
+            && let Ok(cached) = VolumeIndex::load(&cache_path(letter), letter)
+            && cached.volume_id == self.drive.volume_id
+        {
                 let age = cached.built_at.elapsed().unwrap_or(Duration::MAX);
                 fresh = age < self.max_age;
                 self.publish(cached);
@@ -286,7 +292,8 @@ impl Job {
         }
 
         match result {
-            Ok(v) => {
+            Ok(mut v) => {
+                v.volume_id = self.drive.volume_id;
                 // A cancelled (superseded) job must not replace the newer job's cache.
                 let superseded = || self.cancel.load(Ordering::Relaxed);
                 let cache_error = v.save_unless(&cache_path(letter), &superseded).err().map(|e| e.to_string());
@@ -351,13 +358,14 @@ pub fn fixed_drives() -> Vec<Drive> {
         }
         let mut label = [0u16; 261];
         let mut fs = [0u16; 261];
-        // SAFETY: buffers are valid for the lengths passed.
+        let mut serial = 0u32;
+        // SAFETY: buffers are valid for the lengths passed; `serial` is a writable u32.
         let ok = unsafe {
             GetVolumeInformationW(
                 root.as_ptr(),
                 label.as_mut_ptr(),
                 label.len() as u32,
-                std::ptr::null_mut(),
+                &mut serial,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 fs.as_mut_ptr(),
@@ -372,6 +380,7 @@ pub fn fixed_drives() -> Vec<Drive> {
             letter,
             filesystem: if ok != 0 { text(&fs) } else { String::new() },
             label: if ok != 0 { text(&label) } else { String::new() },
+            volume_id: if ok != 0 { u64::from(serial) } else { 0 },
         });
     }
     if restore {
@@ -396,7 +405,9 @@ pub fn fixed_drives() -> Vec<Drive> {
             (fields.next() == Some("/")).then(|| fields.next().unwrap_or_default().to_string())
         })
         .unwrap_or_default();
-    vec![Drive { letter: '/', filesystem, label: String::new() }]
+    use std::os::unix::fs::MetadataExt;
+    let volume_id = std::fs::metadata("/").map_or(0, |m| m.dev());
+    vec![Drive { letter: '/', filesystem, label: String::new(), volume_id }]
 }
 
 #[cfg(test)]
@@ -423,7 +434,7 @@ mod tests {
     #[test]
     fn only_the_current_job_publishes() {
         let mut indexer = Indexer::new(|| {});
-        let drive = Drive { letter: 'C', filesystem: "NTFS".into(), label: String::new() };
+        let drive = Drive { letter: 'C', filesystem: "NTFS".into(), label: String::new(), volume_id: 0 };
         let (status, tx) = (Arc::clone(&indexer.status), indexer.tx.clone());
         let job = |generation| Job {
             drive: drive.clone(),
