@@ -22,6 +22,8 @@ All notable changes to this project are documented here. The format follows
 - Quick search bar: pressing the hotkey just as the bar closed itself could leave it hidden but
   marked open, repainting nonstop. It now hides before marking itself closed, and an opened bar
   that does not appear within 2 seconds counts as closed.
+- Settings: excluding `/` on Linux and macOS is now remembered after a restart; it was saved
+  but dropped again on load.
 
 
 ### Added

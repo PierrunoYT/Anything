@@ -18,6 +18,12 @@ use std::time::{Duration, Instant, SystemTime};
 
 const KEY_EDITOR: &str = "editor";
 const KEY_EXCLUDED: &str = "excluded_drives";
+
+/// Whether `c` names a volume on this platform: a drive letter on Windows, `/` (the one volume
+/// `indexer` reports) elsewhere.
+fn is_volume_id(c: char) -> bool {
+    if cfg!(windows) { c.is_ascii_uppercase() } else { c == '/' }
+}
 const KEY_MAX_AGE: &str = "reindex_after_minutes";
 const KEY_PREVIEW: &str = "show_preview";
 const KEY_OPTIONS: &str = "search_options";
@@ -263,7 +269,7 @@ impl AnythingApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let get = |key: &str| cc.storage.and_then(|s| s.get_string(key));
         let editor = get(KEY_EDITOR).filter(|s| !s.trim().is_empty()).unwrap_or_else(actions::default_editor);
-        let excluded: BTreeSet<char> = get(KEY_EXCLUDED).unwrap_or_default().chars().filter(char::is_ascii_uppercase).collect();
+        let excluded: BTreeSet<char> = get(KEY_EXCLUDED).unwrap_or_default().chars().filter(|&c| is_volume_id(c)).collect();
         // Clamped like the settings field, so an edited value cannot overflow the duration.
         let max_age_minutes = get(KEY_MAX_AGE).and_then(|s| s.parse().ok()).unwrap_or(60).min(MAX_AGE_LIMIT_MINUTES);
         let show_preview = get(KEY_PREVIEW).is_none_or(|s| s == "1");
