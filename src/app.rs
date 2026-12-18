@@ -267,6 +267,8 @@ pub struct AnythingApp {
     egui_ctx: egui::Context,
     /// The edit session whose state the inline editor holds ([`Preview::edit_session`]).
     editor_session: u64,
+    /// Ctrl+S was pressed this frame; saved after the editor has taken the frame's input.
+    save_shortcut: bool,
 }
 
 impl AnythingApp {
@@ -367,6 +369,7 @@ impl AnythingApp {
             status: None,
             egui_ctx: cc.egui_ctx.clone(),
             editor_session: 0,
+            save_shortcut: false,
         };
         // The hotkey and tray icon exist on Windows only.
         if app.quick_search && cfg!(windows) {
@@ -1032,10 +1035,9 @@ impl AnythingApp {
         if find && !self.show_settings {
             self.focus_search = true;
         }
-        // Like the Save button: nothing to write without changes, so no backup and rewrite.
-        if save && self.preview.as_ref().is_some_and(|p| p.editing && p.dirty) {
-            self.save_edit(false, None, ctx);
-        }
+        // Run once the editor has taken this frame's typing (see `ui`): saving now would leave
+        // out a character typed in the same frame as Ctrl+S.
+        self.save_shortcut |= save;
         if esc {
             if self.show_help || self.show_settings {
                 self.show_help = false;
@@ -1980,6 +1982,10 @@ impl eframe::App for AnythingApp {
                 .show(ui, |ui| self.preview_panel(ui, &ctx));
         }
         egui::CentralPanel::default().show(ui, |ui| self.results_table(ui, &ctx));
+        // Like the Save button: nothing to write without changes, so no backup and rewrite.
+        if std::mem::take(&mut self.save_shortcut) && self.saving.is_none() && self.preview.as_ref().is_some_and(|p| p.editing && p.dirty) {
+            self.save_edit(false, None, &ctx);
+        }
 
         self.settings_window(&ctx);
         self.help_window(&ctx);

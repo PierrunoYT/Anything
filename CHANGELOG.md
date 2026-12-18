@@ -91,6 +91,9 @@ All notable changes to this project are documented here. The format follows
   leaves the results, for example after changing the query, excluding its drive or re-indexing
   after a rename. The pane said "Select a result" and the edit could no longer be saved,
   overwritten, reloaded or discarded.
+- Inline editing: Ctrl+S includes a character typed in the same instant. The shortcut saved before
+  the editor took that frame's typing, so the last character could be left out (or, in a file
+  without other changes, nothing was saved).
 
 
 ### Added
