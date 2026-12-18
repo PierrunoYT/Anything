@@ -106,13 +106,17 @@ pub fn walk_volume(
     let threads = (thread_count() / 2).max(2);
     let mut builder = VolumeBuilder::new(letter);
 
+    // Workers are started fallibly: a failed `spawn` used to panic out of the scope before the
+    // collector ran, while the workers already started blocked forever on the full output
+    // channel, so the scope never ended. The walk goes on with the workers it has.
+    let mut started = 0;
     std::thread::scope(|s| {
         for _ in 0..threads {
             let work_tx = work_tx.clone();
             let work_rx = work_rx.clone();
             let out_tx = out_tx.clone();
             let shared = &shared;
-            s.spawn(move || {
+            let worker = std::thread::Builder::new().name("folder-scan".into()).spawn_scoped(s, move || {
                 let mut local = Vec::new();
                 loop {
                     let (dir, dir_id) = match local.pop() {
@@ -134,6 +138,10 @@ pub fn walk_volume(
                     shared.pending.fetch_sub(1, Ordering::AcqRel);
                 }
             });
+            if worker.is_err() {
+                break;
+            }
+            started += 1;
         }
         drop(out_tx);
 
@@ -148,6 +156,7 @@ pub fn walk_volume(
     if cancel.load(Ordering::Relaxed) {
         anyhow::bail!("cancelled");
     }
+    anyhow::ensure!(started > 0, "could not start a folder scan thread");
     if shared.out_of_ids.load(Ordering::Relaxed) {
         anyhow::bail!("the drive has more than {} entries", NONE - 1);
     }

@@ -111,6 +111,9 @@ All notable changes to this project are documented here. The format follows
   (zombie) process behind for each use. `open`/`xdg-open` are waited for, so a failure (such as no
   application for the file) is reported instead of ignored; an editor is waited for on its own
   thread.
+- Folder scan: if the system refuses to start one of its threads (resources exhausted), the scan
+  continues with the threads it has instead of hanging for good; with none, the drive reports an
+  error.
 
 
 ### Added
