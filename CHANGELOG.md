@@ -48,6 +48,8 @@ All notable changes to this project are documented here. The format follows
   already used, and the time zone is read again as needed. The offset from startup was applied
   to every file, so dates across a daylight-saving change (or after a time zone change while
   Anything kept running) showed an hour off.
+- Inline editing: the mixed line endings warning goes away once a save has written one style
+  throughout.
 
 
 ### Added

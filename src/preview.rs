@@ -470,6 +470,8 @@ impl Preview {
                 let saved = done.saved;
                 self.dirty = self.editing && (self.buffer.len() != saved.len || text_hash(&self.buffer) != saved.hash);
                 self.conflict = None;
+                // The save wrote one line-ending style throughout.
+                self.mixed_newlines = false;
                 self.content = Content::Text { text: saved.shown, truncated: saved.truncated };
                 Ok(())
             }
@@ -839,6 +841,7 @@ mod tests {
         p.begin_edit().unwrap();
         assert!(p.save(false).is_ok());
         assert_eq!(fs::read(&path).unwrap(), b"a\nb\nc\n");
+        assert_eq!(p.mixed_newlines_saved_as(), None, "the warning outlived the save that fixed it");
 
         assert_eq!(Preview::load(&temp("only-crlf.txt", b"a\r\nb\r\n"), false).mixed_newlines_saved_as(), None);
     }
