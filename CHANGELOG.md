@@ -9,6 +9,11 @@ All notable changes to this project are documented here. The format follows
 
 - Dependencies: replaced yanked `pin-project-lite` 0.2.17 and `serde`/`serde_core`/`serde_derive`
   1.0.229 in `Cargo.lock` (now 0.2.19 and 1.0.230) so `cargo deny check` passes.
+- Dependencies: `cargo deny` now checks the Linux and macOS graphs as well as Windows, and
+  `cargo update` moved off unsound `rustix` 1.1.5 (RUSTSEC-2026-0486), unsound `tokio` 1.53.2
+  (RUSTSEC-2026-0386) and yanked `async-executor` 1.14.0. The unmaintained zbus 5 helpers pulled
+  in by eframe's Linux accessibility backend are ignored with a reason; the unused `BSL-1.0`
+  license allowance is gone.
 
 
 ### Added

@@ -1,17 +1,27 @@
 # cargo-deny policy: `cargo deny check` (run in CI).
 
 [graph]
-# Anything is a Windows application. Checking only the Windows graph keeps the Unix-only
-# accessibility tree out: zbus_names, zvariant and zvariant_derive (RUSTSEC-2026-0370, -0371,
-# -0372, unmaintained since the zbus 6 merge) are in Cargo.lock but never built for Windows. If an
-# eframe/accesskit release moves to zbus 6, `cargo update` drops them from the lockfile too.
-targets = ["x86_64-pc-windows-msvc"]
+# Every platform Anything ships on, so Unix-only dependencies are checked too.
+targets = [
+    "x86_64-pc-windows-msvc",
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+]
 
 [advisories]
 # Vulnerabilities, unmaintained and unsound crates and yanked versions all fail the check.
 # Add an `ignore` entry only with a reason that says why the advisory does not apply.
 yanked = "deny"
-ignore = []
+ignore = [
+    # zbus 5's helper crates, unmaintained since the zbus 6 merge. Pulled in on Linux only by
+    # eframe -> accesskit_unix (AT-SPI accessibility); no zbus 6 release of accesskit yet. Remove
+    # when `cargo update` drops them from the lockfile.
+    { id = "RUSTSEC-2026-0370", reason = "zvariant: unmaintained, via accesskit_unix (zbus 5)" },
+    { id = "RUSTSEC-2026-0371", reason = "zbus_names: unmaintained, via accesskit_unix (zbus 5)" },
+    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive: unmaintained, via accesskit_unix (zbus 5)" },
+]
 
 [licenses]
 # Reviewed permissive licenses, all compatible with Anything's GPL-3.0-or-later. Crates that
@@ -21,7 +31,6 @@ allow = [
     "Apache-2.0",
     "BSD-2-Clause",
     "BSD-3-Clause",
-    "BSL-1.0",
     "ISC",
     "MIT",
     "Unicode-3.0",
