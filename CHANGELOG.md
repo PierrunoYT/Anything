@@ -104,6 +104,9 @@ All notable changes to this project are documented here. The format follows
   list was fixed at startup. Caches now record which volume they were built from, so a disk that
   replaced another under the same letter no longer loads the old disk's index. Existing caches
   are rebuilt once.
+- Quick search bar: a hotkey press that came just before the bar hid itself (closing in one frame,
+  reopened before the hide took effect) no longer leaves the bar open but invisible. Every
+  reopening now shows the window again after any hide already queued.
 
 
 ### Added

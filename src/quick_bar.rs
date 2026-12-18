@@ -439,10 +439,10 @@ impl QuickBar {
             self.hide();
         }
         if request.open {
-            if request.close || close_requested {
-                // Queued after the hide just queued, which would otherwise undo the hotkey's show.
-                hotkey::show_bar();
-            }
+            // Queued after any hide this bar has queued, in this frame or an earlier one: the
+            // hotkey's own show can come before a hide from a request taken just before it, and
+            // then the bar would be open but hidden. Showing a shown window again does nothing.
+            hotkey::show_bar();
             self.is_open = true;
             self.focus_input = true;
             self.take_foreground = Some(Instant::now());
