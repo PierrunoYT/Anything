@@ -541,8 +541,7 @@ impl SaveJob {
                 if !self.force {
                     self.check_unchanged(&file)?;
                 }
-                let name = self.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                write_in_place(&mut file, &name, &self.out, &backup_dir()).map_err(io_err)?;
+                write_in_place(&mut file, &self.out, &backup_dir()).map_err(io_err)?;
                 file
             }
             // Deleted on disk: only an explicit Overwrite recreates it.
@@ -684,9 +683,9 @@ fn remove_stale_backups(dir: &Path, max_age: Duration) {
 /// links are kept. The current content is first streamed to `backup_dir` (constant memory,
 /// whatever the file's size); the copy is deleted once the write completes or the original has
 /// been streamed back after a failure. Otherwise the error names it.
-fn write_in_place(file: &mut fs::File, name: &str, new: &[u8], backup_dir: &Path) -> io::Result<()> {
+fn write_in_place(file: &mut fs::File, new: &[u8], backup_dir: &Path) -> io::Result<()> {
     file.seek(SeekFrom::Start(0))?;
-    let backup = write_backup(backup_dir, name, file)?;
+    let backup = write_backup(backup_dir, file)?;
     match overwrite(file, new) {
         Ok(()) => {
             let _ = fs::remove_file(&backup);
@@ -700,11 +699,14 @@ fn write_in_place(file: &mut fs::File, name: &str, new: &[u8], backup_dir: &Path
     }
 }
 
-fn write_backup(dir: &Path, name: &str, source: &mut impl Read) -> io::Result<PathBuf> {
+/// Streams `source` to a new `{pid}-{n}.bak` in `dir`. The name never includes the original's:
+/// a name near the 255-character limit would make it too long, and on Windows a trailing dot or
+/// space would be stripped from it.
+fn write_backup(dir: &Path, source: &mut impl Read) -> io::Result<PathBuf> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     crate::index::ensure_own_dir(dir)?;
     loop {
-        let path = dir.join(format!("{}-{}-{name}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let path = dir.join(format!("{}-{}.bak", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
         let mut file = match fs::File::options().write(true).create_new(true).open(&path) {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -909,7 +911,7 @@ mod tests {
         let link = dir.join("link");
         crate::index::tests::junction(&link, &target);
 
-        assert!(write_backup(&link, "f.txt", &mut &b"secret"[..]).is_err());
+        assert!(write_backup(&link, &mut &b"secret"[..]).is_err());
         assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
         fs::remove_dir(&link).unwrap();
         fs::remove_dir_all(&dir).unwrap();
@@ -977,6 +979,20 @@ mod tests {
         let job = p.save_job(false);
         let mut other = Preview::load(&temp("save-job-other.txt", b"x"), false);
         assert!(other.finish_save(job.run()).is_err());
+    }
+
+    /// A name at the 255-character component limit used to make the backup name too long, so
+    /// every save of that file failed.
+    #[test]
+    fn files_with_maximal_names_can_be_saved() {
+        let path = temp(&format!("{}.txt", "n".repeat(251)), b"before");
+        let mut p = Preview::load(&path, false);
+        p.begin_edit().unwrap();
+        p.buffer = "after".into();
+        p.dirty = true;
+        assert!(p.save(false).is_ok());
+        assert_eq!(fs::read(&path).unwrap(), b"after");
+        fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -1070,7 +1086,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("anything-backup-failed-{}", std::process::id()));
         // A read-only handle makes both the write and the restore fail.
         let mut file = fs::File::open(&path).unwrap();
-        let err = write_in_place(&mut file, "failed-write.txt", b"new content", &dir).unwrap_err();
+        let err = write_in_place(&mut file, b"new content", &dir).unwrap_err();
         assert_eq!(fs::read(&path).unwrap(), b"original");
         let backups: Vec<PathBuf> = fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).collect();
         assert_eq!(backups.len(), 1);
@@ -1084,7 +1100,7 @@ mod tests {
         let path = temp("no-backup.txt", b"before");
         let dir = std::env::temp_dir().join(format!("anything-backup-ok-{}", std::process::id()));
         let mut file = open_for_save(&path).unwrap();
-        write_in_place(&mut file, "no-backup.txt", b"after, and longer", &dir).unwrap();
+        write_in_place(&mut file, b"after, and longer", &dir).unwrap();
         drop(file);
         assert_eq!(fs::read(&path).unwrap(), b"after, and longer");
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);

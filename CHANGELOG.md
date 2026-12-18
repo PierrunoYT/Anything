@@ -16,6 +16,9 @@ All notable changes to this project are documented here. The format follows
   license allowance is gone.
 - Preview: selecting a named pipe, socket or device node on Linux or macOS no longer hangs the
   preview for the rest of the session; non-regular files show "Not a regular file" instead.
+- Inline editing: saving a file whose name is near the 255-character limit no longer fails, and
+  names ending in a dot or space no longer produce a mangled backup on Windows. The temporary
+  backup kept during a save is now named `{pid}-{n}.bak` instead of embedding the file name.
 
 
 ### Added
