@@ -32,10 +32,17 @@ pub fn native(path: &str) -> String {
 }
 
 pub fn now_filetime() -> i64 {
-    let since_unix = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    UNIX_EPOCH_TICKS + (since_unix.as_nanos() / 100) as i64
+    to_filetime(std::time::SystemTime::now())
+}
+
+/// `t` as a FILETIME. Times before 1970 count back from the Unix epoch; times outside the range
+/// a FILETIME holds (before 1601, or past the year 30828) are clamped to it instead of wrapping.
+pub fn to_filetime(t: std::time::SystemTime) -> i64 {
+    let ticks = |d: std::time::Duration| i64::try_from(d.as_nanos() / 100).unwrap_or(i64::MAX);
+    match t.duration_since(std::time::UNIX_EPOCH) {
+        Ok(after) => UNIX_EPOCH_TICKS.saturating_add(ticks(after)),
+        Err(before) => UNIX_EPOCH_TICKS.saturating_sub(ticks(before.duration())).max(0),
+    }
 }
 
 /// Offset of local time from UTC, in ticks (uses the current daylight-saving state).
@@ -274,6 +281,28 @@ pub fn win32_alias(full: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Unix modification times used to be added unchecked (a debug panic or wrapped value for
+    /// far-future times) and every time before 1970 became 0 (unknown).
+    #[test]
+    fn system_times_convert_to_filetimes_without_overflow() {
+        use std::time::{Duration, UNIX_EPOCH};
+        assert_eq!(to_filetime(UNIX_EPOCH), UNIX_EPOCH_TICKS);
+        let day_before = UNIX_EPOCH - Duration::from_secs(86_400);
+        assert_eq!(to_filetime(day_before), UNIX_EPOCH_TICKS - TICKS_PER_DAY);
+        assert_eq!(format_filetime(to_filetime(day_before), 0), "1969-12-31 00:00");
+        // `touch -d 30000-01-01`: about 8.8e11 seconds after 1970.
+        if let Some(far) = UNIX_EPOCH.checked_add(Duration::from_secs(884_541_340_800)) {
+            assert!(format_filetime(to_filetime(far), 0).starts_with("30000-01-01"));
+        }
+        // Past what a FILETIME holds, where the platform can represent it: clamped, not wrapped.
+        if let Some(beyond) = UNIX_EPOCH.checked_add(Duration::from_secs(1 << 40)) {
+            assert_eq!(to_filetime(beyond), i64::MAX);
+        }
+        if let Some(before_1601) = UNIX_EPOCH.checked_sub(Duration::from_secs(12_000_000_000)) {
+            assert_eq!(to_filetime(before_1601), 0);
+        }
+    }
 
     /// FC-15: names Win32 would rewrite are detected, and file-system calls use verbatim paths.
     #[test]

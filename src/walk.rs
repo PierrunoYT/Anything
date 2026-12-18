@@ -252,11 +252,7 @@ fn attributes(meta: &std::fs::Metadata) -> (u32, u64, i64) {
 #[cfg(not(windows))]
 fn attributes(meta: &std::fs::Metadata) -> (u32, u64, i64) {
     let attrs = if meta.is_dir() { ATTR_DIRECTORY } else { 0 };
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |d| (d.as_nanos() / 100) as i64 + 116_444_736_000_000_000);
+    let mtime = meta.modified().map_or(0, crate::util::to_filetime);
     (attrs, if meta.is_dir() { 0 } else { meta.len() }, mtime)
 }
 

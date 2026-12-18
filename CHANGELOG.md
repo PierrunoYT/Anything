@@ -41,6 +41,9 @@ All notable changes to this project are documented here. The format follows
 - External editor: clearing the editor in **Settings** now uses the platform's default editor
   (`open -t` on macOS, `xdg-open` on Linux, Notepad on Windows) instead of always Notepad, which
   failed to start on Linux and macOS.
+- Folder scan on Linux and macOS: a modification time past what a Windows file time holds (after
+  the year 30828) no longer panics a scan thread in debug builds or wraps to a wrong date in
+  release builds; it is clamped. Times before 1970 are now kept instead of being shown as unknown.
 
 
 ### Added
