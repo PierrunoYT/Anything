@@ -80,6 +80,9 @@ All notable changes to this project are documented here. The format follows
 - Folder scan on Linux and macOS: a name that is not valid UTF-8 is left out (and counted as
   skipped) instead of being indexed as `?`. `?` is an ordinary name there, so previewing,
   opening or editing such an entry reached the file actually named `?`.
+- Inline editing on Linux and macOS: if another editor renames its own save over the file while
+  Anything writes it, the save is reported as a conflict (the file was replaced) instead of as
+  saved; the name is checked again before and after writing.
 
 
 ### Added

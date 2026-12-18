@@ -574,6 +574,9 @@ impl SaveJob {
                     // A file appeared, or another one took the name, after the conflict shown.
                     Some(_) => return replaced,
                 }
+                if !self.still_named(id, seen) {
+                    return replaced;
+                }
                 write_in_place(&mut file, &self.out, &backup_dir()).map_err(io_err)?;
                 file
             }
@@ -596,7 +599,31 @@ impl SaveJob {
             }
             Err(e) => return Err(io_err(e)),
         };
+        // Written into a file another program has since renamed away: the name now holds its
+        // file, not this save. Reported as a conflict, so the buffer stays unsaved.
+        if !self.still_named(file_id(&file).map_err(io_err)?, seen) {
+            return replaced;
+        }
         FileVersion::of(&file, &self.out).map_err(io_err)
+    }
+
+    /// Whether the path still names the open file `id`. On Windows the save's sharing mode keeps
+    /// other programs from renaming or deleting it meanwhile; Linux and macOS have no such lock,
+    /// so another editor's save (a new file renamed over this one) is caught by checking again.
+    /// Otherwise `seen` is set to the file that has the name now, if any.
+    fn still_named(&self, id: FileId, seen: &mut Option<FileId>) -> bool {
+        #[cfg(windows)]
+        {
+            let _ = (id, seen);
+            true
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let now = fs::metadata(&self.path).ok().map(|m| (m.dev(), u128::from(m.ino())));
+            *seen = now;
+            now == Some(id)
+        }
     }
 
     /// A conflict when the open file is not the version that was loaded. The content is read
@@ -1114,6 +1141,31 @@ mod tests {
         a.begin_edit().unwrap();
         b.begin_edit().unwrap();
         assert!(first != 0 && a.edit_session != first && b.edit_session != a.edit_session);
+    }
+
+    /// On Linux and macOS another editor can rename its new file over this one while a save
+    /// writes it. The save then reported success for a file the name no longer reached.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_renamed_away_is_not_reported_as_saved() {
+        let path = temp("renamed-away.txt", b"original");
+        let p = {
+            let mut p = Preview::load(&path, false);
+            p.begin_edit().unwrap();
+            p.buffer = "mine".into();
+            p
+        };
+        let job = p.save_job(false);
+        let other = temp("renamed-away-other.txt", b"from another editor");
+        // Opened by the save, then replaced by the other editor's file before the final check.
+        let mut file = open_for_save(&path).unwrap();
+        let id = file_id(&file).unwrap();
+        fs::rename(&other, &path).unwrap();
+        let mut seen = None;
+        assert!(!job.still_named(id, &mut seen));
+        assert_eq!(seen, Some(file_id(&fs::File::open(&path).unwrap()).unwrap()));
+        write_in_place(&mut file, b"mine", &backup_dir()).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "from another editor");
     }
 
     /// Overwrite confirmed for a deletion wrote into whatever file had appeared at the path by

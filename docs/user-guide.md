@@ -152,7 +152,12 @@ first frame.
 - If the file was changed, replaced or deleted on disk after you started editing, saving stops
   and offers **Overwrite** or **Reload from disk**. The message says which of the three happened
   and what Overwrite does: replace the other changes, write into the file that replaced yours,
-  or create a deleted file again.
+  or create a deleted file again. Overwrite applies only to the situation shown: if the file
+  changes identity again before you click it (another file replaces it, or one is created where
+  it was deleted), saving stops with a new message instead.
+- On Linux and macOS nothing stops another program from saving over the file while Anything
+  writes it. If another editor replaces the file during a save, Anything reports the file as
+  replaced instead of saved, and your text stays in the editor.
 - Saving writes into the existing file, so its permissions, attributes and hard links are kept.
   A copy of the original is kept in `%LOCALAPPDATA%\Anything\backup` until the write finishes;
   if a save fails and the original cannot be restored, the error names that copy. Copies older
