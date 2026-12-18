@@ -51,6 +51,8 @@ pub struct VolumeStatus {
     pub not_followed: usize,
     /// Why the last index could not be written to the cache, if it could not.
     pub cache_error: Option<String>,
+    /// The job this status belongs to. Only that job may update it or publish an index.
+    generation: u64,
 }
 
 pub enum IndexEvent {
@@ -63,6 +65,8 @@ pub struct Indexer {
     tx: Sender<IndexEvent>,
     /// Cancel flag of the running job for each drive.
     cancels: BTreeMap<char, Arc<AtomicBool>>,
+    /// Numbers the jobs, so a superseded one can tell it is no longer current.
+    next_generation: u64,
     /// The window itself runs as administrator (started that way): the MFT is read in-process.
     pub elevated: bool,
     /// The elevated NTFS helper, when the user started it (FC-18).
@@ -78,6 +82,7 @@ impl Indexer {
             events: rx,
             tx,
             cancels: BTreeMap::new(),
+            next_generation: 0,
             elevated: is_elevated(),
             helper: None,
             notify: Arc::new(notify),
@@ -107,6 +112,8 @@ impl Indexer {
     pub fn start(&mut self, drives: Vec<Drive>, max_age: Duration, force: bool) {
         let mut status = self.status.lock().unwrap_or_else(|e| e.into_inner());
         for drive in drives {
+            self.next_generation += 1;
+            let generation = self.next_generation;
             let cancel = Arc::new(AtomicBool::new(false));
             if let Some(old) = self.cancels.insert(drive.letter, Arc::clone(&cancel)) {
                 old.store(true, Ordering::Relaxed);
@@ -125,6 +132,7 @@ impl Indexer {
                 skipped: previous.as_ref().map_or(0, |p| p.skipped),
                 not_followed: previous.as_ref().map_or(0, |p| p.not_followed),
                 cache_error: previous.as_ref().and_then(|p| p.cache_error.clone()),
+                generation,
             };
             status.insert(drive.letter, st.clone());
 
@@ -133,6 +141,7 @@ impl Indexer {
                 status: Arc::clone(&self.status),
                 tx: self.tx.clone(),
                 cancel,
+                generation,
                 elevated: self.elevated,
                 helper: self.helper.clone(),
                 notify: Arc::clone(&self.notify),
@@ -168,6 +177,8 @@ struct Job {
     status: Arc<Mutex<BTreeMap<char, VolumeStatus>>>,
     tx: Sender<IndexEvent>,
     cancel: Arc<AtomicBool>,
+    /// Matches the drive's status while this is the drive's current job.
+    generation: u64,
     elevated: bool,
     helper: Option<Arc<MftHelper>>,
     notify: Arc<dyn Fn() + Send + Sync>,
@@ -180,23 +191,33 @@ struct Job {
 }
 
 impl Job {
+    /// Runs `f` on the drive's status while this job is still the drive's current one. The check
+    /// and `f` happen under the status lock, which `Indexer::start` and `Indexer::remove` take to
+    /// replace or drop the job, so a superseded job can never act after its successor started.
     fn update(&self, f: impl FnOnce(&mut VolumeStatus)) {
-        if self.cancel.load(Ordering::Relaxed) {
-            return;
+        let current = {
+            let mut status = self.status.lock().unwrap_or_else(|e| e.into_inner());
+            match status.get_mut(&self.drive.letter) {
+                Some(s) if s.generation == self.generation => {
+                    f(s);
+                    true
+                }
+                _ => false,
+            }
+        };
+        if current {
+            (self.notify)();
         }
-        if let Some(s) = self.status.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&self.drive.letter) {
-            f(s);
-        }
-        (self.notify)();
     }
 
+    /// Sends the index to the UI and marks the drive ready, if this is still the drive's current
+    /// job. Sent under the status lock: a superseded job that passed its cancel check just
+    /// before a newer job started used to deliver its older index after the newer one.
     fn publish(&self, v: VolumeIndex) {
         let (entries, source, built_at, build_time) = (v.len(), v.source, v.built_at, v.build_time);
-        if self.cancel.load(Ordering::Relaxed) {
-            return;
-        }
-        let _ = self.tx.send(IndexEvent::Ready(Arc::new(v)));
+        let v = Arc::new(v);
         self.update(|s| {
+            let _ = self.tx.send(IndexEvent::Ready(v));
             s.phase = Phase::Ready;
             s.entries = entries;
             s.source = Some(source);
@@ -389,6 +410,60 @@ mod tests {
         assert!(indexer.status.is_poisoned());
         assert!(!indexer.is_busy());
         indexer.remove('C');
+    }
+
+    /// A superseded job whose index arrived after its successor's replaced the newer index.
+    #[test]
+    fn only_the_current_job_publishes() {
+        let mut indexer = Indexer::new(|| {});
+        let drive = Drive { letter: 'C', filesystem: "NTFS".into(), label: String::new() };
+        let (status, tx) = (Arc::clone(&indexer.status), indexer.tx.clone());
+        let job = |generation| Job {
+            drive: drive.clone(),
+            status: Arc::clone(&status),
+            tx: tx.clone(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            generation,
+            elevated: false,
+            helper: None,
+            notify: Arc::new(|| {}),
+            progress: Arc::default(),
+            total: Arc::default(),
+            max_age: Duration::ZERO,
+            force: false,
+            has_index: false,
+        };
+        let sample = crate::index::tests::sample;
+        // Job 2 is C's current job; job 1 is the one it superseded.
+        let current = VolumeStatus {
+            drive: drive.clone(),
+            phase: Phase::Waiting,
+            progress: Arc::default(),
+            total: Arc::default(),
+            entries: 0,
+            source: None,
+            built_at: None,
+            build_time: None,
+            refreshing: false,
+            skipped: 0,
+            not_followed: 0,
+            cache_error: None,
+            generation: 2,
+        };
+        indexer.status.lock().unwrap().insert('C', current);
+
+        job(1).publish(sample());
+        assert!(indexer.events.try_recv().is_err(), "the superseded job published");
+        assert!(matches!(indexer.status.lock().unwrap()[&'C'].phase, Phase::Waiting));
+
+        job(2).publish(sample());
+        assert!(matches!(indexer.events.try_recv(), Ok(IndexEvent::Ready(_))));
+        assert!(matches!(indexer.status.lock().unwrap()[&'C'].phase, Phase::Ready));
+
+        // A removed drive's job publishes nothing either.
+        indexer.remove('C');
+        job(2).publish(sample());
+        assert!(indexer.events.try_recv().is_err());
     }
 
     /// Outside Windows no drive was found, so nothing was indexed and every search came back

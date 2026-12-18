@@ -27,6 +27,9 @@ All notable changes to this project are documented here. The format follows
 - Settings: **Delete cached indexes** now refuses when the data folder or its `index` folder is a
   junction or symbolic link, like cache writes and backups already did, instead of deleting the
   `index` folder inside the link's target.
+- Indexing: a superseded re-index that finished just as a newer one started could deliver its
+  older index after the newer one and replace it. Each job is now numbered, and only a drive's
+  current job can publish an index or update its status.
 
 
 ### Added
