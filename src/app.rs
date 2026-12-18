@@ -1171,10 +1171,13 @@ impl AnythingApp {
                 ui.weak(format!("{:.0} ms", self.search_time.as_secs_f64() * 1000.0));
             }
             if let Some((msg, at)) = &self.status
-                && at.elapsed() < STATUS_DURATION
+                && let Some(left) = STATUS_DURATION.checked_sub(at.elapsed()).filter(|d| !d.is_zero())
             {
                 ui.separator();
                 ui.label(RichText::new(msg).color(ui.visuals().warn_fg_color));
+                // A repaint that came a little early would otherwise leave the message showing
+                // until the next input.
+                ui.ctx().request_repaint_after(left);
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

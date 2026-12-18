@@ -62,6 +62,8 @@ All notable changes to this project are documented here. The format follows
   such as `C:CON`, whose first character used to be skipped.
 - Fast NTFS indexing: a file whose first hard link lies in an unreachable folder (such as under
   `$Extend`) keeps its other links in ordinary folders; they used to be dropped with it.
+- Status bar messages disappear on time even when the window's scheduled repaint came slightly
+  early; they could stay until the next mouse move or key press.
 
 
 ### Added
