@@ -1902,8 +1902,13 @@ fn drive_chip(ui: &mut egui::Ui, s: &crate::indexer::VolumeStatus) {
             if let Some(err) = &s.cache_error {
                 tip.push_str(&format!("\nThe index could not be cached: {err}"));
             }
-            let mark = if s.refreshing { "⟳" } else { "✔" };
-            (format!("{letter} {mark}"), Some(Color32::from_rgb(90, 170, 90)), tip)
+            if let Some(err) = s.refresh_error.as_ref().filter(|_| !s.refreshing) {
+                tip.push_str(&format!("\nRe-indexing failed, so these results may be out of date: {err}"));
+                (format!("{letter} ⚠"), Some(ui.visuals().warn_fg_color), tip)
+            } else {
+                let mark = if s.refreshing { "⟳" } else { "✔" };
+                (format!("{letter} {mark}"), Some(Color32::from_rgb(90, 170, 90)), tip)
+            }
         }
         Phase::Failed(err) => (format!("{letter} ✖"), Some(ui.visuals().error_fg_color), format!("Indexing failed: {err}")),
     };

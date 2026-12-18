@@ -97,6 +97,9 @@ All notable changes to this project are documented here. The format follows
 - Inline editing: the preview pane can no longer be hidden (F2 or **View**) while a long file is
   being read for editing. Editing then started in the hidden pane, and both ways to show it again
   were disabled.
+- A failed re-index of a drive that already had an index (for example a disconnected drive after
+  F5) is now shown: the drive's mark turns to ⚠ and its tooltip gives the error and says the
+  results may be out of date. The old index stays searchable, but the drive used to show ✔.
 
 
 ### Added

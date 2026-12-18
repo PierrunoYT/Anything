@@ -51,6 +51,8 @@ pub struct VolumeStatus {
     pub not_followed: usize,
     /// Why the last index could not be written to the cache, if it could not.
     pub cache_error: Option<String>,
+    /// Why the last rebuild of an index that stays searchable failed: its results are stale.
+    pub refresh_error: Option<String>,
     /// The job this status belongs to. Only that job may update it or publish an index.
     generation: u64,
 }
@@ -132,6 +134,7 @@ impl Indexer {
                 skipped: previous.as_ref().map_or(0, |p| p.skipped),
                 not_followed: previous.as_ref().map_or(0, |p| p.not_followed),
                 cache_error: previous.as_ref().and_then(|p| p.cache_error.clone()),
+                refresh_error: previous.as_ref().and_then(|p| p.refresh_error.clone()),
                 generation,
             };
             status.insert(drive.letter, st.clone());
@@ -293,11 +296,15 @@ impl Job {
                     s.skipped = skipped.load(Ordering::Relaxed);
                     s.not_followed = not_followed.load(Ordering::Relaxed);
                     s.cache_error = cache_error;
+                    s.refresh_error = None;
                 });
             }
             Err(e) => self.update(|s| {
                 s.refreshing = false;
-                if !have_index {
+                if have_index {
+                    // The previous index stays searchable, marked as out of date.
+                    s.refresh_error = Some(e.to_string());
+                } else {
                     s.phase = Phase::Failed(e.to_string());
                 }
             }),
@@ -448,6 +455,7 @@ mod tests {
             skipped: 0,
             not_followed: 0,
             cache_error: None,
+            refresh_error: None,
             generation: 2,
         };
         indexer.status.lock().unwrap().insert('C', current);
