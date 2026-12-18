@@ -83,7 +83,8 @@ enum Test {
     Text { finder: memmem::Finder<'static>, path: bool },
     Wildcard { glob: GlobMatcher, path: bool },
     Regex { re: Regex, path: bool },
-    Ext(Vec<String>),
+    /// Extensions, lowercased unless `case` (Match case), which compares them as written.
+    Ext { exts: Vec<String>, case: bool },
     Folder,
     File,
     Size(Cmp),
@@ -227,10 +228,11 @@ fn parse_term(term: &str, opts: SearchOptions, case: bool) -> Result<Vec<Test>, 
             "ext" => {
                 let exts = value
                     .split([';', ',', '|'])
-                    .map(|e| e.trim().trim_start_matches('.').to_lowercase())
+                    .map(|e| e.trim().trim_start_matches('.'))
                     .filter(|e| !e.is_empty())
+                    .map(|e| if case { e.to_string() } else { e.to_lowercase() })
                     .collect();
-                return Ok(vec![Test::Ext(exts)]);
+                return Ok(vec![Test::Ext { exts, case }]);
             }
             "size" => return Ok(vec![Test::Size(parse_size_cmp(value)?)]),
             "dm" | "datemodified" | "modified" => return Ok(vec![Test::Modified(parse_date_cmp(value)?)]),
@@ -331,7 +333,8 @@ fn parse_date_cmp(value: &str) -> Result<Cmp, String> {
     // Days are calendar days: each ends at the next date's midnight, not 24 hours after its own,
     // so a day with a daylight-saving change (23 or 25 hours) keeps its true end.
     match v.as_str() {
-        "today" => return Ok(Cmp::Ge(local_midnight_today())),
+        // Up to the next midnight: a file dated in the future was not modified today.
+        "today" => return Ok(Cmp::Range(local_midnight_today(), midnight(add_days(local_today(), 1)))),
         "yesterday" => return Ok(Cmp::Range(midnight(add_days(local_today(), -1)), local_midnight_today())),
         _ => {}
     }
@@ -368,8 +371,10 @@ fn parse_date_cmp(value: &str) -> Result<Cmp, String> {
         .checked_mul(secs)
         .and_then(|s| s.checked_mul(TICKS_PER_SEC))
         .ok_or_else(|| format!("date interval `{value}` out of range"))?;
-    // A span reaching back before 1601 (FILETIME zero) simply means "any date".
-    Ok(Cmp::Ge(now_filetime().saturating_sub(span).max(0)))
+    // A span reaching back before 1601 (FILETIME zero) simply means "any date". The last N
+    // hours end now: a file dated in the future is not among them.
+    let now = now_filetime();
+    Ok(Cmp::Range(now.saturating_sub(span).max(0), now.saturating_add(1)))
 }
 
 fn day(s: &str) -> Result<(i64, u32, u32), String> {
@@ -502,11 +507,11 @@ impl Query {
                     re.is_match(v.name(idx))
                 }
             }
-            Test::Ext(exts) => {
+            Test::Ext { exts, case } => {
                 if v.entry(idx).is_dir() {
                     return false;
                 }
-                let name = v.lower_name(idx);
+                let name = if *case { v.name(idx) } else { v.lower_name(idx) };
                 match name.rfind('.') {
                     Some(dot) if dot > 0 => exts.iter().any(|e| *e == name[dot + 1..]),
                     _ => exts.iter().any(|e| e.is_empty()),
@@ -1238,6 +1243,30 @@ mod tests {
         assert!(matches!(parse_date_cmp(">2026-03-31").unwrap(), Cmp::Ge(t) if t == m(2026, 4, 1)));
         assert!(matches!(parse_date_cmp("<=2026-02-28").unwrap(), Cmp::Lt(t) if t == m(2026, 3, 1)));
         assert!(matches!(parse_date_cmp("<2026-02-28").unwrap(), Cmp::Lt(t) if t == m(2026, 2, 28)));
+    }
+
+    /// With Match case, `ext:` compared lowercased extensions anyway: `ext:txt` found
+    /// `Notes.TXT`. Without it, extensions still match in any case.
+    #[test]
+    fn extensions_follow_match_case() {
+        let case = SearchOptions { match_case: true, ..Default::default() };
+        assert!(run("ext:txt", case, Sort::default()).unwrap().is_empty());
+        assert_eq!(run("ext:TXT", case, Sort::default()).unwrap(), ["Notes.TXT"]);
+        assert_eq!(run("ext:txt", SearchOptions::default(), Sort::default()).unwrap(), ["Notes.TXT"]);
+    }
+
+    /// `dm:today` and `dm:24h` had no end, so files dated in the future matched them too.
+    #[test]
+    fn date_filters_end_today_and_now() {
+        let (y, m, d) = local_today();
+        let (ny, nm, nd) = add_days((y, m, d), 1);
+        assert!(matches!(
+            parse_date_cmp("today").unwrap(),
+            Cmp::Range(lo, hi) if lo == local_midnight(y, m, d) && hi == local_midnight(ny, nm, nd)
+        ));
+        let Cmp::Range(_, end) = parse_date_cmp("24h").unwrap() else { panic!("24h has no end") };
+        let next_year = now_filetime() + 365 * 86_400 * TICKS_PER_SEC;
+        assert!(end <= now_filetime() + 1 && !Cmp::Range(0, end).matches(next_year));
     }
 
     #[test]

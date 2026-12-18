@@ -122,6 +122,9 @@ All notable changes to this project are documented here. The format follows
 - Fast NTFS indexing: a drive whose names exceed the reader's 4 GiB name space now falls back to
   the folder scan instead of silently dropping the remaining names (and every folder below a
   dropped one).
+- Search: `ext:` follows **Match case** like every other term (`ext:txt` no longer finds
+  `Notes.TXT` with it on). `dm:today` ends at midnight and `dm:24h`, `dm:7d` and the like end now,
+  so files dated in the future no longer match them.
 
 
 ### Added
