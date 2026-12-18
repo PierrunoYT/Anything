@@ -1018,10 +1018,12 @@ impl AnythingApp {
         if f5 {
             self.rescan();
         }
-        if find {
+        // Not from Settings: its fields would lose the focus to the search box behind it.
+        if find && !self.show_settings {
             self.focus_search = true;
         }
-        if save && self.preview.as_ref().is_some_and(|p| p.editing) {
+        // Like the Save button: nothing to write without changes, so no backup and rewrite.
+        if save && self.preview.as_ref().is_some_and(|p| p.editing && p.dirty) {
             self.save_edit(false, None, ctx);
         }
         if esc {

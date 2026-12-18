@@ -50,6 +50,8 @@ All notable changes to this project are documented here. The format follows
   Anything kept running) showed an hour off.
 - Inline editing: the mixed line endings warning goes away once a save has written one style
   throughout.
+- Shortcuts: Ctrl+S no longer rewrites (and backs up) an unchanged file, like the disabled
+  **Save** button; Ctrl+F no longer moves the focus out of a **Settings** field to the search box.
 
 
 ### Added
