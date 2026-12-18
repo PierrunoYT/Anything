@@ -14,6 +14,7 @@ use crossbeam_channel::Sender;
 use eframe::egui::{self, Align2, FontId, Key, Modifiers, RichText};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// The title identifies the window to `hotkey::platform`, which shows and hides it.
 pub const TITLE: &str = "Anything Quick Search";
@@ -27,6 +28,9 @@ const MAX_ROWS: usize = 8;
 /// How many hits are ranked. Beyond this a query matches so much that ranking all of it would take
 /// longer than the next keystroke does to arrive, and it would not narrow things down anyway.
 const RANK_LIMIT: usize = 500_000;
+/// How long an opened bar waits to appear on screen before it gives up and counts as closed, so a
+/// show that was undone (or never came) does not keep the bar repainting forever.
+const FOREGROUND_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub fn viewport_id() -> egui::ViewportId {
     egui::ViewportId::from_hash_of("quick-search-bar")
@@ -179,8 +183,9 @@ pub struct QuickBar {
     signals: Arc<BarSignals>,
     is_open: bool,
     focus_input: bool,
-    /// The bar has opened and still has to take the foreground, which it can only once it shows.
-    take_foreground: bool,
+    /// The bar has opened and still has to take the foreground, which it can only once it shows:
+    /// when it opened, until it has.
+    take_foreground: Option<Instant>,
     /// The window has had the focus since it opened. Until then it not being focused says nothing.
     was_focused: bool,
     /// Where "show in Anything" sends the query.
@@ -218,7 +223,7 @@ impl QuickBar {
             signals,
             is_open: false,
             focus_input: false,
-            take_foreground: false,
+            take_foreground: None,
             was_focused: false,
             to_main,
             shell_errors,
@@ -250,7 +255,7 @@ impl QuickBar {
     fn hide(&mut self) {
         hotkey::hide_bar();
         self.is_open = false;
-        self.take_foreground = false;
+        self.take_foreground = None;
         self.query.clear();
         self.needs_search = false;
         self.clear_results();
@@ -258,8 +263,11 @@ impl QuickBar {
 
     /// The bar closes itself: the next hotkey press opens it again.
     fn close(&mut self) {
-        self.signals.closed();
+        // Hide first: a hotkey press after `closed` queues its show behind this hide, so the
+        // window opens. The other order let a press in between queue its show first, and the hide
+        // then left the bar marked open but off screen.
         self.hide();
+        self.signals.closed();
     }
 
     fn poll(&mut self) {
@@ -437,7 +445,7 @@ impl QuickBar {
             }
             self.is_open = true;
             self.focus_input = true;
-            self.take_foreground = true;
+            self.take_foreground = Some(Instant::now());
             self.was_focused = false;
         }
     }
@@ -447,11 +455,14 @@ impl QuickBar {
         // Alt+F4 and the like: eframe leaves closing a secondary window to the viewport's owner.
         let close_requested = ctx.input(|i| i.viewport().close_requested());
         self.follow(close_requested, self.signals.take());
-        if self.take_foreground {
+        if let Some(since) = self.take_foreground {
             if hotkey::focus_bar() {
-                self.take_foreground = false;
+                self.take_foreground = None;
+            } else if since.elapsed() > FOREGROUND_TIMEOUT {
+                // It never showed: count it closed, so the next press opens it again.
+                self.close();
             } else {
-                ctx.request_repaint();
+                ctx.request_repaint_after(Duration::from_millis(15));
             }
         }
         match ctx.input(|i| i.viewport().focused) {

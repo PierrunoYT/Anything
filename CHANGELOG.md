@@ -19,6 +19,9 @@ All notable changes to this project are documented here. The format follows
 - Inline editing: saving a file whose name is near the 255-character limit no longer fails, and
   names ending in a dot or space no longer produce a mangled backup on Windows. The temporary
   backup kept during a save is now named `{pid}-{n}.bak` instead of embedding the file name.
+- Quick search bar: pressing the hotkey just as the bar closed itself could leave it hidden but
+  marked open, repainting nonstop. It now hides before marking itself closed, and an opened bar
+  that does not appear within 2 seconds counts as closed.
 
 
 ### Added
