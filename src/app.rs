@@ -618,7 +618,8 @@ impl AnythingApp {
             }
             None => {
                 self.selected_path = None;
-                if !self.preview.as_ref().is_some_and(|p| p.dirty) {
+                // Unsaved changes and conflicts stay reachable in the preview pane.
+                if !self.preview.as_ref().is_some_and(|p| p.editing && (p.dirty || p.conflict.is_some())) {
                     self.preview = None;
                     self.preview_request = None;
                     self.edit_when_ready = false;
@@ -1366,27 +1367,32 @@ impl AnythingApp {
     }
 
     fn preview_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let Some(hit) = self.selected else {
+        // An edit with unsaved changes (or a conflict) whose result has left the list (another
+        // query, an excluded drive, a re-index after a rename) stays here with its own path, so
+        // it can still be saved, overwritten, reloaded or discarded.
+        let detached = self.selected.is_none() && self.preview.as_ref().is_some_and(|p| p.editing);
+        let (path, is_dir) = if let Some(hit) = self.selected {
+            self.load_preview();
+            let v = self.shown.volume(hit.vol);
+            let e = *v.entry(hit.idx);
+            let path = v.full_path(hit.idx);
+            ui.add_space(6.0);
+            ui.add(egui::Label::new(RichText::new(v.name(hit.idx)).heading()).wrap());
+            ui.add(egui::Label::new(RichText::new(&path).small().weak()).wrap());
+            ui.weak(format!("{} · {} · indexed by {}", format_size(e.size), format_local(e.mtime), v.source.label()));
+            (fs_path(&path), e.is_dir())
+        } else if let Some(p) = self.preview.as_ref().filter(|_| detached) {
+            let name = p.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            ui.add_space(6.0);
+            ui.add(egui::Label::new(RichText::new(name).heading()).wrap());
+            ui.add(egui::Label::new(RichText::new(p.path.display().to_string()).small().weak()).wrap());
+            ui.weak("No longer in the results. Save or discard your changes.");
+            (p.path.clone(), false)
+        } else {
             ui.add_space(12.0);
             ui.weak("Select a result to preview it here.");
             return;
         };
-        self.load_preview();
-        let v = self.shown.volume(hit.vol);
-        let e = *v.entry(hit.idx);
-        let name = v.name(hit.idx).to_string();
-        let path = v.full_path(hit.idx);
-        let source = v.source;
-
-        ui.add_space(6.0);
-        ui.add(egui::Label::new(RichText::new(&name).heading()).wrap());
-        ui.add(egui::Label::new(RichText::new(&path).small().weak()).wrap());
-        ui.weak(format!(
-            "{} · {} · indexed by {}",
-            format_size(e.size),
-            format_local(e.mtime),
-            source.label()
-        ));
         ui.add_space(4.0);
 
         let mut action = None;
@@ -1396,6 +1402,9 @@ impl AnythingApp {
         let not_editable = self.preview.as_ref().and_then(|p| p.not_editable.clone());
 
         ui.horizontal_wrapped(|ui| {
+            if detached {
+                return;
+            }
             if ui.button("Open").clicked() {
                 action = Some(RowAction::Open);
             }
@@ -1405,7 +1414,7 @@ impl AnythingApp {
             if ui.button("Copy path").clicked() {
                 action = Some(RowAction::CopyPath);
             }
-            if !e.is_dir() {
+            if !is_dir {
                 if !editing {
                     let resp = ui.add_enabled(can_edit, egui::Button::new("✏ Edit"));
                     let resp = match &not_editable {
@@ -1500,9 +1509,12 @@ impl AnythingApp {
         }
         if cancel && let Some(p) = self.preview.as_mut() {
             p.cancel_edit();
+            if detached {
+                self.preview = None;
+            }
         }
         if reload {
-            self.request_preview(fs_path(&path), e.is_dir());
+            self.request_preview(path, is_dir);
         }
         if let Some(a) = action {
             self.run_action(a, ctx);

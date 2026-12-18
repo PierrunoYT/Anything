@@ -87,6 +87,10 @@ All notable changes to this project are documented here. The format follows
   every other NTFS drive forever. The helper kept reporting in, which counted as alive; now a read
   whose progress stays the same for 2 minutes is given up on, the helper is retired, and the
   remaining drives are indexed with the folder scan.
+- Inline editing: unsaved changes (or a save conflict) stay in the preview pane when their file
+  leaves the results, for example after changing the query, excluding its drive or re-indexing
+  after a rename. The pane said "Select a result" and the edit could no longer be saved,
+  overwritten, reloaded or discarded.
 
 
 ### Added
