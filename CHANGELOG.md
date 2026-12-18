@@ -77,6 +77,9 @@ All notable changes to this project are documented here. The format follows
   query is invalid; like the quick search bar, the key is ignored until the results are current.
 - Inline editing: each edit session starts with its own undo history. Undo in a newly edited
   file could bring back text from the file edited before it, which a save then wrote.
+- Folder scan on Linux and macOS: a name that is not valid UTF-8 is left out (and counted as
+  skipped) instead of being indexed as `?`. `?` is an ordinary name there, so previewing,
+  opening or editing such an entry reached the file actually named `?`.
 
 
 ### Added

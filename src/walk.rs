@@ -182,8 +182,14 @@ fn read_one_dir(
         // A name that is not valid Unicode (an NTFS name with an unpaired surrogate) cannot be
         // stored exactly: it is indexed as `?`, as the NTFS index does, counted as skipped, and a
         // folder with such a name is not entered because its children's paths would be wrong.
+        // `?` cannot name a real file on Windows. Elsewhere it can, so a name that is not UTF-8
+        // is left out entirely: as `?` its actions would reach another file of that name.
         let file_name = entry.file_name();
         let lossy = file_name.to_str().is_none();
+        if lossy && cfg!(not(windows)) {
+            shared.skipped.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
         let name = if lossy { "?".to_owned() } else { file_name.to_string_lossy().into_owned() };
         // On Windows this metadata comes from the directory listing itself (no extra syscall).
         let Ok(meta) = entry.metadata() else {
@@ -460,6 +466,42 @@ mod tests {
         // Not entered because of its name, not because it is a reparse point.
         assert_eq!(not_followed.load(Ordering::Relaxed), 0);
         assert!(rx.try_recv().is_err());
+    }
+
+    /// On Unix a name that is not UTF-8 was indexed as `?`, a real name there: opening or
+    /// editing it reached the file actually named `?`. It is now left out and counted.
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_names_are_left_out() {
+        use std::os::unix::ffi::OsStringExt;
+        let dir = std::env::temp_dir().join(format!("anything-walk-non-utf8-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Some file systems (macOS APFS) refuse such names: nothing to test there.
+        if std::fs::write(dir.join(std::ffi::OsString::from_vec(b"a\xFF".to_vec())), "").is_err() {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        std::fs::write(dir.join("?"), "").unwrap();
+        let (skipped, not_followed) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let (tx, _rx) = unbounded();
+        let shared = Shared {
+            next_id: AtomicU32::new(1),
+            out_of_ids: AtomicBool::new(false),
+            pending: AtomicUsize::new(1),
+            skipped: &skipped,
+            not_followed: &not_followed,
+            cancel: &AtomicBool::new(false),
+            visited: Default::default(),
+        };
+        let (out_tx, out_rx) = unbounded();
+        read_one_dir(&dir, 0, &shared, &mut Vec::new(), &tx, &out_tx);
+        drop(out_tx);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let names: Vec<String> = out_rx.iter().flatten().map(|r| r.name).collect();
+        assert_eq!(names, ["?"], "only the file really named `?`");
+        assert_eq!(skipped.load(Ordering::Relaxed), 1);
     }
 
     /// MIN-02: unreadable folders are counted instead of silently missing.
