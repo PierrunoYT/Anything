@@ -68,6 +68,10 @@ All notable changes to this project are documented here. The format follows
   clipboard support was turned off, so copies only reached Anything itself.
 - Linux: the window opens on Wayland sessions too. Wayland was enabled indirectly without the
   graphics support for it, so window creation could fail; both Wayland and X11 are now built in.
+- Inline editing: **Overwrite** applies only to the conflict it was shown for. If the file was
+  deleted and another program created a new one at that path before Overwrite was clicked, or
+  another file replaced the one shown, the save stops with a new conflict instead of writing
+  into that file.
 
 
 ### Added

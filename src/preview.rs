@@ -83,7 +83,7 @@ impl Conflict {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct FileVersion {
     /// Volume and file id (device and inode elsewhere): a replaced file gets a new one.
-    id: (u64, u128),
+    id: FileId,
     /// Content length and hash. The hash (SipHash with fixed keys) is meant to catch accidental
     /// changes, not a deliberately crafted collision; the length must match as well.
     len: u64,
@@ -98,10 +98,13 @@ impl FileVersion {
     }
 }
 
+/// Volume serial and file id (device and inode elsewhere).
+type FileId = (u64, u128);
+
 /// The file's volume serial number and file id. Uses the full 64-bit serial and 128-bit id
 /// (`FileIdInfo`): ReFS ids do not fit the 64-bit index of `GetFileInformationByHandle`, which
 /// is only the fallback for file systems without `FileIdInfo` (MIN-04).
-fn file_id(file: &fs::File) -> io::Result<(u64, u128)> {
+fn file_id(file: &fs::File) -> io::Result<FileId> {
     #[cfg(windows)]
     {
         use std::os::windows::io::AsRawHandle;
@@ -148,6 +151,9 @@ pub struct Preview {
     pub dirty: bool,
     /// Set when the last save stopped because the file differs on disk.
     pub conflict: Option<Conflict>,
+    /// The file that had this name when `conflict` was found (`None` if nothing had it):
+    /// Overwrite writes only into that one.
+    conflict_file: Option<FileId>,
     /// Why the file cannot be edited inline, if it cannot.
     pub not_editable: Option<String>,
     /// The complete file as it was read; `None` until the whole file has been read.
@@ -243,6 +249,7 @@ impl Preview {
             buffer: String::new(),
             dirty: false,
             conflict: None,
+            conflict_file: None,
             not_editable: None,
             loaded: None,
             edit_text: None,
@@ -433,6 +440,8 @@ impl Preview {
     /// Everything a save needs, detached from the preview so it can run on another thread. The
     /// job holds the bytes to write, but not a second copy of the buffer: only what the preview
     /// shows afterwards and a fingerprint to tell whether the buffer changed while it ran.
+    /// `force` (Overwrite) confirms the current [`Preview::conflict`] only: if the file on disk
+    /// has changed identity again since, the save stops with a new conflict instead.
     pub fn save_job(&self, force: bool) -> SaveJob {
         let mut out = Vec::with_capacity(self.buffer.len() + 3);
         if self.bom {
@@ -456,7 +465,8 @@ impl Preview {
             shown: truncate_at_char(&self.buffer, PREVIEW_BYTES),
             truncated,
         };
-        SaveJob { path: self.path.clone(), out, saved, loaded: self.loaded, force }
+        let confirmed = if force { self.conflict.map(|kind| (kind, self.conflict_file)) } else { None };
+        SaveJob { path: self.path.clone(), out, saved, loaded: self.loaded, confirmed }
     }
 
     /// Applies a finished save. Edits made while it ran keep the buffer dirty.
@@ -478,6 +488,7 @@ impl Preview {
             Err(e) => {
                 if let SaveError::Conflict(kind) = e {
                     self.conflict = Some(kind);
+                    self.conflict_file = done.seen;
                 }
                 Err(e)
             }
@@ -508,7 +519,8 @@ pub struct SaveJob {
     out: Vec<u8>,
     saved: SavedText,
     loaded: Option<FileVersion>,
-    force: bool,
+    /// The conflict Overwrite was confirmed for, with the file that had the name then.
+    confirmed: Option<(Conflict, Option<FileId>)>,
 }
 
 /// The outcome of a [`SaveJob`], for [`Preview::finish_save`].
@@ -516,6 +528,8 @@ pub struct SaveDone {
     path: PathBuf,
     saved: SavedText,
     result: Result<FileVersion, SaveError>,
+    /// The file that had the name when a conflict was found.
+    seen: Option<FileId>,
 }
 
 impl SaveDone {
@@ -527,31 +541,50 @@ impl SaveDone {
 
 impl SaveJob {
     /// Writes the file. Refuses when it was changed, replaced or deleted on disk since it was
-    /// loaded, unless `force`. The file is checked and written through one handle, so swapping
-    /// the path (rename, link, junction) in between cannot redirect the write. Memory stays
+    /// loaded, unless Overwrite confirmed that very conflict: the file must still be the one
+    /// the conflict was about, and a confirmed deletion only ever creates a new file (a file
+    /// that appeared since is a new conflict). The file is checked and written through one
+    /// handle, so swapping the path (rename, link, junction) in between cannot redirect the write. Memory stays
     /// within the loaded size: a different length is a conflict found without reading, and
     /// Overwrite streams the backup however large the file has grown (FC-13).
     pub fn run(self) -> SaveDone {
-        let result = self.write();
-        SaveDone { path: self.path, saved: self.saved, result }
+        let mut seen = None;
+        let result = self.write(&mut seen);
+        SaveDone { path: self.path, saved: self.saved, result, seen }
     }
 
-    fn write(&self) -> Result<FileVersion, SaveError> {
+    fn write(&self, seen: &mut Option<FileId>) -> Result<FileVersion, SaveError> {
         let io_err = |e: io::Error| SaveError::Io(e.to_string());
+        let replaced = Err(SaveError::Conflict(Conflict::Replaced));
+        let recreate = matches!(self.confirmed, Some((Conflict::Deleted, _)));
         let file = match open_for_save(&self.path) {
             Ok(mut file) => {
-                if !self.force {
-                    self.check_unchanged(&file)?;
+                let id = file_id(&file).map_err(io_err)?;
+                *seen = Some(id);
+                match self.confirmed {
+                    None => self.check_unchanged(&file, id)?,
+                    // Overwrite was confirmed for this very file.
+                    Some((Conflict::Changed | Conflict::Replaced, Some(confirmed))) if confirmed == id => {}
+                    // A file appeared, or another one took the name, after the conflict shown.
+                    Some(_) => return replaced,
                 }
                 write_in_place(&mut file, &self.out, &backup_dir()).map_err(io_err)?;
                 file
             }
-            // Deleted on disk: only an explicit Overwrite recreates it.
-            Err(e) if e.kind() == io::ErrorKind::NotFound && !self.force => {
+            // Deleted on disk: only an Overwrite confirmed for that deletion recreates it.
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !recreate => {
                 return Err(SaveError::Conflict(Conflict::Deleted));
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                let mut file = fs::File::options().write(true).create_new(true).open(&self.path).map_err(io_err)?;
+                let mut file = match fs::File::options().write(true).create_new(true).open(&self.path) {
+                    Ok(file) => file,
+                    // Created by someone else just now: never written into unconfirmed.
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                        *seen = fs::File::open(&self.path).and_then(|f| file_id(&f)).ok();
+                        return replaced;
+                    }
+                    Err(e) => return Err(io_err(e)),
+                };
                 file.write_all(&self.out).and_then(|()| file.sync_all()).map_err(io_err)?;
                 file
             }
@@ -562,11 +595,11 @@ impl SaveJob {
 
     /// A conflict when the open file is not the version that was loaded. The content is read
     /// only when the identity and length match, so never more than the loaded size.
-    fn check_unchanged(&self, file: &fs::File) -> Result<(), SaveError> {
+    fn check_unchanged(&self, file: &fs::File, id: FileId) -> Result<(), SaveError> {
         let io = |e: io::Error| SaveError::Io(e.to_string());
         let conflict = |kind| Err(SaveError::Conflict(kind));
         let Some(loaded) = self.loaded else { return conflict(Conflict::Changed) };
-        if file_id(file).map_err(io)? != loaded.id {
+        if id != loaded.id {
             return conflict(Conflict::Replaced);
         }
         if file.metadata().map_err(io)?.len() != loaded.len {
@@ -1059,6 +1092,31 @@ mod tests {
         assert!(!path.exists());
         assert!(p.save(true).is_ok());
         assert_eq!(fs::read_to_string(&path).unwrap(), "replacement");
+    }
+
+    /// Overwrite confirmed for a deletion wrote into whatever file had appeared at the path by
+    /// the time it was clicked; confirmed for one file, it wrote into any other that replaced it.
+    #[test]
+    fn overwrite_applies_only_to_the_conflict_shown() {
+        let path = temp("overwrite-bound.txt", b"original");
+        let mut p = Preview::load(&path, false);
+        p.begin_edit().unwrap();
+        p.buffer = "mine".into();
+        fs::remove_file(&path).unwrap();
+        assert!(matches!(p.save(false), Err(SaveError::Conflict(Conflict::Deleted))));
+
+        fs::write(&path, b"created elsewhere").unwrap();
+        assert!(matches!(p.save(true), Err(SaveError::Conflict(Conflict::Replaced))));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "created elsewhere");
+
+        // Shown that file, but another replaced it before Overwrite: not written either.
+        let other = temp("overwrite-bound-other.txt", b"another file");
+        fs::rename(&other, &path).unwrap();
+        assert!(matches!(p.save(true), Err(SaveError::Conflict(Conflict::Replaced))));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "another file");
+        // Overwrite confirmed for the file now there writes into it.
+        assert!(p.save(true).is_ok());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "mine");
     }
 
     /// FC-04: keeping the modification time does not hide a rewritten or replaced file.
