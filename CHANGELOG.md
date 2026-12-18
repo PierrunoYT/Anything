@@ -64,6 +64,10 @@ All notable changes to this project are documented here. The format follows
   `$Extend`) keeps its other links in ordinary folders; they used to be dropped with it.
 - Status bar messages disappear on time even when the window's scheduled repaint came slightly
   early; they could stay until the next mouse move or key press.
+- Copying a path (and pasting into the search box) uses the system clipboard again: eframe's
+  clipboard support was turned off, so copies only reached Anything itself.
+- Linux: the window opens on Wayland sessions too. Wayland was enabled indirectly without the
+  graphics support for it, so window creation could fail; both Wayland and X11 are now built in.
 
 
 ### Added

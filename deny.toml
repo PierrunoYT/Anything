@@ -31,6 +31,8 @@ allow = [
     "Apache-2.0",
     "BSD-2-Clause",
     "BSD-3-Clause",
+    # clipboard-win and error-code (the Windows clipboard).
+    "BSL-1.0",
     "ISC",
     "MIT",
     "Unicode-3.0",
