@@ -609,18 +609,38 @@ pub fn ensure_own_dir(dir: &Path) -> io::Result<()> {
     ensure_own_dir_in(dir, &data_dir())
 }
 
-/// [`ensure_own_dir`] with the data folder `base`. The folders are checked from the outermost
-/// down, and each missing one is created only once its parent passed, so nothing is ever created
-/// through a link (creating `dir` first made its missing folders inside the link's target).
+/// Deletes `dir` and everything in it, after the same checks as [`ensure_own_dir`] but without
+/// creating anything: a junction on it or on a folder above it inside [`data_dir`] would
+/// otherwise make the deletion empty the junction's target (FC-18). A missing folder is fine.
+pub fn remove_own_dir(dir: &Path) -> io::Result<()> {
+    remove_own_dir_in(dir, &data_dir())
+}
+
+fn remove_own_dir_in(dir: &Path, base: &Path) -> io::Result<()> {
+    match check_own_dir_in(dir, base, false) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        checked => checked.and_then(|()| fs::remove_dir_all(dir)),
+    }
+}
+
+/// [`ensure_own_dir`] with the data folder `base`.
 fn ensure_own_dir_in(dir: &Path, base: &Path) -> io::Result<()> {
+    check_own_dir_in(dir, base, true)
+}
+
+/// Checks `dir` and its ancestors inside `base` from the outermost down. With `create`, each
+/// missing one is created only once its parent passed, so nothing is ever created through a link
+/// (creating `dir` first made its missing folders inside the link's target); without, a missing
+/// one is a `NotFound` error.
+fn check_own_dir_in(dir: &Path, base: &Path, create: bool) -> io::Result<()> {
     let chain: Vec<&Path> = std::iter::once(dir).chain(dir.ancestors().skip(1).take_while(|d| d.starts_with(base))).collect();
     // The folders above the checked ones (such as `%LOCALAPPDATA%`) are not Anything's.
-    if let Some(above) = chain.last().and_then(|d| d.parent()) {
+    if create && let Some(above) = chain.last().and_then(|d| d.parent()) {
         fs::create_dir_all(above)?;
     }
     for d in chain.into_iter().rev() {
         let meta = match fs::symlink_metadata(d) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            Err(e) if e.kind() == io::ErrorKind::NotFound && create => {
                 if let Err(e) = fs::create_dir(d)
                     && e.kind() != io::ErrorKind::AlreadyExists
                 {
@@ -1237,6 +1257,40 @@ pub mod tests {
         assert!(err.to_string().contains("link or junction"), "{err}");
         assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
         fs::remove_dir(&base).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// "Delete cached indexes" removed `<data folder>\index` through a junction on the data
+    /// folder, emptying the junction's target.
+    #[cfg(windows)]
+    #[test]
+    fn cache_deletion_does_not_follow_a_junction() {
+        let dir = cache_dir("junction-remove");
+        let target = dir.join("target");
+        fs::create_dir_all(target.join("index")).unwrap();
+        fs::write(target.join("index").join("keep.txt"), b"x").unwrap();
+        let base = dir.join("Anything");
+        junction(&base, &target);
+
+        let err = remove_own_dir_in(&base.join("index"), &base).unwrap_err();
+        assert!(err.to_string().contains("link or junction"), "{err}");
+        assert!(target.join("index").join("keep.txt").exists());
+        fs::remove_dir(&base).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A real cache folder is deleted; a missing one is not an error and is not created.
+    #[test]
+    fn cache_deletion_removes_own_folder() {
+        let dir = cache_dir("own-remove");
+        let base = dir.join("Anything");
+        fs::create_dir_all(base.join("index")).unwrap();
+        fs::write(base.join("index").join("C.idx"), b"x").unwrap();
+        remove_own_dir_in(&base.join("index"), &base).unwrap();
+        assert!(!base.join("index").exists());
+        fs::remove_dir_all(&base).unwrap();
+        remove_own_dir_in(&base.join("index"), &base).unwrap();
+        assert!(!base.exists());
         fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -166,10 +166,10 @@ first frame.
   command in a session shows the command and its program and asks before running it. Confirming
   runs exactly the program shown; if the command later resolves to a different program, Anything
   asks again.
-- Anything refuses to save its cache or a backup copy when its data folder
-  (`%LOCALAPPDATA%\Anything`, `index` or `backup`) is a junction or symbolic link, so those
-  writes cannot be redirected to another folder; it does not create a missing folder through one
-  either.
+- Anything refuses to save its cache or a backup copy, or to delete cached indexes, when its data
+  folder (`%LOCALAPPDATA%\Anything`, `index` or `backup`) is a junction or symbolic link, so
+  those writes and deletions cannot be redirected to another folder; it does not create a missing
+  folder through one either.
 
 ## Actions
 

@@ -1676,7 +1676,7 @@ impl AnythingApp {
             }
         }
         if clear_cache {
-            match std::fs::remove_dir_all(data_dir().join("index")) {
+            match crate::index::remove_own_dir(&data_dir().join("index")) {
                 Ok(()) => self.set_status("Deleted cached indexes; they are rebuilt on the next re-index"),
                 Err(e) => self.set_status(format!("Could not delete cache: {e}")),
             }

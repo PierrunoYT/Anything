@@ -24,6 +24,9 @@ All notable changes to this project are documented here. The format follows
   that does not appear within 2 seconds counts as closed.
 - Settings: excluding `/` on Linux and macOS is now remembered after a restart; it was saved
   but dropped again on load.
+- Settings: **Delete cached indexes** now refuses when the data folder or its `index` folder is a
+  junction or symbolic link, like cache writes and backups already did, instead of deleting the
+  `index` folder inside the link's target.
 
 
 ### Added
