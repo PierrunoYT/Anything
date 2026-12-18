@@ -773,11 +773,12 @@ fn build(letter: char, recs: &[Rec], names: &str, links: &[Link], start: Instant
         // Valid records have a valid parent.
         builder.push(name_at(r.name_off, r.name_len), ids[(r.parent & REF_MASK) as usize], attrs_of(r), size, r.mtime);
     }
-    // Further hard links of indexed files, under folders that are indexed too. Pushed after
-    // every record, so the ids above still match the builder's.
+    // Further hard links of files, under folders that are indexed. Pushed after every record, so
+    // the ids above still match the builder's. The file's first name need not be indexed: when
+    // it lies somewhere unreachable (under `$Extend`), its other names are still real paths.
     for l in links {
         let parent = referenced(recs, l.parent).unwrap_or(usize::MAX);
-        let Some(r) = recs.get(l.frn).filter(|r| !r.is_dir && ids[l.frn] != NONE) else { continue };
+        let Some(r) = recs.get(l.frn).filter(|r| !r.is_dir && r.in_use && r.has_name && l.frn >= FIRST_USER_RECORD) else { continue };
         let Some(&parent_id) = ids.get(parent).filter(|&&id| id != NONE && !recs[parent].bad_name) else { continue };
         builder.push(name_at(l.name_off, l.name_len), parent_id, attrs_of(r), r.size, r.mtime);
     }
@@ -1179,6 +1180,29 @@ mod tests {
         let mut paths: Vec<String> = v.by_name.iter().map(|&i| v.full_path(i)).collect();
         paths.sort();
         assert_eq!(paths, [r"C:\Users", r"C:\Users\a.txt", r"C:\b link.txt"].map(native));
+    }
+
+    /// A file whose first name was under an unreachable folder lost its other hard links too,
+    /// though they sit in ordinary folders.
+    #[test]
+    fn hard_links_survive_an_unreachable_first_name() {
+        let mut recs = vec![Rec::default(); 20];
+        let mut names = String::new();
+        let mut links = Vec::new();
+        let dir = RECORD_IN_USE | RECORD_IS_DIRECTORY;
+        let mut raw = [
+            (5, record(dir, 0, &[file_name(5, ".", 3)])),
+            (16, record(dir, 0, &[file_name(5, "Users", 3)])),
+            (17, record(RECORD_IN_USE, 0, &[file_name(11, "in extend", 1), file_name(16, "visible.txt", 1)])),
+        ];
+        for (frn, rec) in raw.iter_mut() {
+            parse_record(rec, *frn, &mut recs, &mut names, &mut links).unwrap();
+        }
+
+        let v = build('C', &recs, &names, &links, Instant::now()).unwrap();
+        let mut paths: Vec<String> = v.by_name.iter().map(|&i| v.full_path(i)).collect();
+        paths.sort();
+        assert_eq!(paths, [r"C:\Users", r"C:\Users\visible.txt"].map(native));
     }
 
     /// A name with an unpaired surrogate was decoded with U+FFFD, a valid name character, so the
