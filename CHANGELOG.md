@@ -5,6 +5,11 @@ All notable changes to this project are documented here. The format follows
 [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
+### Fixed
+
+- Dependencies: replaced yanked `pin-project-lite` 0.2.17 and `serde`/`serde_core`/`serde_derive`
+  1.0.229 in `Cargo.lock` (now 0.2.19 and 1.0.230) so `cargo deny check` passes.
+
 
 ### Added
 
