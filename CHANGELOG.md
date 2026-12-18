@@ -38,6 +38,9 @@ All notable changes to this project are documented here. The format follows
 - Fast NTFS indexing: a name that is not valid UTF-16 (an unpaired surrogate) is now indexed as
   `?` with its folder's contents left out, as the folder scan does. It was indexed with U+FFFD,
   so the entry and everything under it had paths that named nothing or another file.
+- External editor: clearing the editor in **Settings** now uses the platform's default editor
+  (`open -t` on macOS, `xdg-open` on Linux, Notepad on Windows) instead of always Notepad, which
+  failed to start on Linux and macOS.
 
 
 ### Added

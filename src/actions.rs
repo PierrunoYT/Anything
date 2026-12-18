@@ -306,7 +306,7 @@ pub fn default_editor() -> String {
 /// The program `editor` starts. It is resolved once: [`edit_with`] runs exactly this file, so
 /// the program shown for confirmation is the one that runs.
 pub fn editor_program(editor: &str) -> io::Result<std::path::PathBuf> {
-    let program = split_command_line(editor).into_iter().next().unwrap_or_else(|| "notepad".to_string());
+    let program = editor_words(editor).into_iter().next().ok_or_else(|| io::Error::other("no editor is set"))?;
     #[cfg(windows)]
     {
         resolve_program(&program)
@@ -315,6 +315,12 @@ pub fn editor_program(editor: &str) -> io::Result<std::path::PathBuf> {
     {
         Ok(program.into())
     }
+}
+
+/// The words of the editor command line; an empty setting means this platform's
+/// [`default_editor`], program and arguments both (`open -t` keeps its `-t`).
+fn editor_words(editor: &str) -> Vec<String> {
+    if editor.trim().is_empty() { split_command_line(&default_editor()) } else { split_command_line(editor) }
 }
 
 /// Launches `program`, as [`editor_program`] resolved it for `editor` (a command line such as
@@ -327,7 +333,7 @@ pub fn edit_with(program: &Path, editor: &str, path: &Path) -> io::Result<()> {
 /// the editor runs directly instead of through `cmd /C`, so names like `a&calc&.txt` stay literal.
 fn editor_command(program: &Path, editor: &str, path: &Path) -> Command {
     let mut cmd = Command::new(program);
-    cmd.args(split_command_line(editor).into_iter().skip(1)).arg(path);
+    cmd.args(editor_words(editor).into_iter().skip(1)).arg(path);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
