@@ -754,12 +754,13 @@ pub struct Response {
 pub type Ranker = Box<dyn Fn(&Index, &[Hit], &str) -> Vec<Hit> + Send>;
 
 /// Unfiltered result lists for the snapshot they were computed on, for the last
-/// [`EverythingCache::KEEP`] sort orders used. The snapshot's volumes are held, not just their
-/// addresses: once a volume is freed its address can be reused by a newer one, which would then
-/// be served the old results (MIN-04).
+/// [`EverythingCache::KEEP`] sort orders used. The snapshot's volumes are referenced weakly,
+/// not by address: a weak reference keeps the allocation from being reused by a newer volume,
+/// which would then be served the old results (MIN-04), without keeping the index itself alive.
+/// A strong one kept a whole replaced index in memory for as long as the quick bar stayed closed.
 #[derive(Default)]
 struct EverythingCache {
-    snapshot: Vec<Arc<VolumeIndex>>,
+    snapshot: Vec<std::sync::Weak<VolumeIndex>>,
     /// Least recently used first.
     lists: Vec<(Sort, Arc<Vec<Hit>>)>,
 }
@@ -771,9 +772,10 @@ impl EverythingCache {
 
     /// Forgets the cached lists unless `volumes` is the snapshot they belong to.
     fn use_snapshot(&mut self, volumes: &[Arc<VolumeIndex>]) {
-        let same = self.snapshot.len() == volumes.len() && self.snapshot.iter().zip(volumes).all(|(a, b)| Arc::ptr_eq(a, b));
+        let same = self.snapshot.len() == volumes.len()
+            && self.snapshot.iter().zip(volumes).all(|(a, b)| std::ptr::eq(a.as_ptr(), Arc::as_ptr(b)));
         if !same {
-            self.snapshot = volumes.to_vec();
+            self.snapshot = volumes.iter().map(Arc::downgrade).collect();
             self.lists.clear();
         }
     }
@@ -1078,22 +1080,24 @@ mod tests {
         }
     }
 
-    /// MIN-04: the cache keeps its snapshot alive (so its address cannot be reused by a newer
-    /// one) and drops the cached lists when a different snapshot arrives.
+    /// MIN-04: the cache keeps its snapshot's allocation (so its address cannot be reused by a
+    /// newer one) and drops the cached lists when a different snapshot arrives. It does not keep
+    /// the index itself: a replaced index stayed in memory while the quick bar was closed.
     #[test]
-    fn unfiltered_cache_holds_its_snapshot() {
+    fn unfiltered_cache_tracks_its_snapshot_without_keeping_it() {
         let old = Arc::new(sample());
         let mut cache = EverythingCache::default();
         cache.use_snapshot(std::slice::from_ref(&old));
         cache.insert(Sort::default(), Arc::new(Vec::new()));
-        assert_eq!(Arc::strong_count(&old), 2, "the cache must hold the snapshot");
+        assert_eq!(Arc::strong_count(&old), 1, "the cache must not keep the index alive");
+        assert_eq!(Arc::weak_count(&old), 1, "but must keep its allocation");
         cache.use_snapshot(std::slice::from_ref(&old));
         assert!(cache.get(Sort::default()).is_some());
 
+        drop(old);
         let new = Arc::new(sample());
         cache.use_snapshot(std::slice::from_ref(&new));
         assert!(cache.get(Sort::default()).is_none());
-        assert_eq!(Arc::strong_count(&old), 1);
     }
 
     /// The cache kept one full list per sort order it had seen (up to eight), hundreds of MB on

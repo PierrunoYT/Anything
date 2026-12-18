@@ -114,6 +114,9 @@ All notable changes to this project are documented here. The format follows
 - Folder scan: if the system refuses to start one of its threads (resources exhausted), the scan
   continues with the threads it has instead of hanging for good; with none, the drive reports an
   error.
+- Memory: the search thread's cache of unfiltered results no longer keeps the index it was built
+  on alive. After a re-index, the quick search bar's searcher held the whole replaced index until
+  the bar was searched again.
 
 
 ### Added
