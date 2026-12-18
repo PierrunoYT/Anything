@@ -56,6 +56,8 @@ All notable changes to this project are documented here. The format follows
   exFAT, FAT32 and ReFS drives are no longer scanned again for nothing.
 - Search: a path query (such as `C:\Users\`) sorted by anything but path no longer scans every
   other drive's whole index to re-sort its empty result.
+- NTFS helper: the finished index is streamed to the window instead of first being copied into
+  one buffer, which roughly halves the helper's peak memory on large drives.
 
 
 ### Added

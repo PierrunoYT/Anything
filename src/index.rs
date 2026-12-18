@@ -731,6 +731,24 @@ impl VolumeIndex {
         w.into_inner().map_err(|e| e.into_error())?.sync_all()
     }
 
+    /// How many bytes [`VolumeIndex::serialize`] writes, without writing them: the NTFS helper
+    /// sends the length first and then streams the index, instead of holding a second copy.
+    pub fn serialized_len(&self) -> u64 {
+        let orders: u64 = [&self.by_name, &self.by_path, &self.by_size, &self.by_date].iter().map(|o| 8 + 4 * o.len() as u64).sum();
+        CACHE_MAGIC.len() as u64
+            + 4
+            + 1
+            + 8
+            + 8
+            + 8
+            + self.names.len() as u64
+            + 8
+            + self.lower.len() as u64
+            + 8
+            + self.entries.len() as u64 * ENTRY_BYTES as u64
+            + orders
+    }
+
     /// Writes the index in the cache format (also sent by the NTFS helper, see `mft_helper`).
     pub fn serialize(&self, w: &mut impl Write) -> io::Result<()> {
         {
@@ -1193,6 +1211,12 @@ pub mod tests {
         let main = loaded.by_name[2];
         assert_eq!(loaded.full_path(main), native(r"C:\src\main.rs"));
         assert_eq!(loaded.entry(main).size, 300);
+    }
+
+    #[test]
+    fn serialized_len_matches_what_serialize_writes() {
+        let v = sample();
+        assert_eq!(v.serialized_len(), cache_bytes(&v).len() as u64);
     }
 
     fn cache_bytes(v: &VolumeIndex) -> Vec<u8> {

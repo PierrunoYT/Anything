@@ -123,11 +123,12 @@ fn serve(conn: &mut (impl Read + Write + Pending), read_volume: &ReadVolume) -> 
         })?;
         match result {
             Ok(Ok(v)) => {
-                let mut bytes = Vec::new();
-                v.serialize(&mut bytes)?;
+                // Streamed: a serialized copy next to `v` doubled the helper's peak memory.
                 conn.write_all(b"D")?;
-                conn.write_all(&(bytes.len() as u64).to_le_bytes())?;
-                conn.write_all(&bytes)?;
+                conn.write_all(&v.serialized_len().to_le_bytes())?;
+                let mut w = io::BufWriter::with_capacity(1 << 20, &mut *conn);
+                v.serialize(&mut w)?;
+                w.flush()?;
             }
             Ok(Err(e)) => send_error(conn, &e.to_string())?,
             Err(_) => send_error(conn, "the NTFS reader panicked")?,
