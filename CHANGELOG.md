@@ -72,6 +72,9 @@ All notable changes to this project are documented here. The format follows
   deleted and another program created a new one at that path before Overwrite was clicked, or
   another file replaced the one shown, the save stops with a new conflict instead of writing
   into that file.
+- Enter (and the other result shortcuts) in the main window no longer act on the previous
+  query's results when pressed right after typing, while a search is still running, or while the
+  query is invalid; like the quick search bar, the key is ignored until the results are current.
 
 
 ### Added

@@ -937,7 +937,9 @@ impl AnythingApp {
 
     // ── Keyboard ──
 
-    fn handle_keys(&mut self, ctx: &egui::Context) {
+    /// Takes this frame's key presses. A row action (Enter and the like) is returned, to run
+    /// with [`AnythingApp::run_key_action`] once the search box has taken this frame's typing.
+    fn handle_keys(&mut self, ctx: &egui::Context) -> Option<RowAction> {
         // Settings and Help keep egui's Tab order between their own fields.
         if !self.show_settings && !self.show_help {
             match take_tab(ctx) {
@@ -1053,12 +1055,20 @@ impl AnythingApp {
                 None => {}
             }
         }
-        if let Some(a) = action {
-            if self.selected.is_none() && len > 0 && matches!(a, RowAction::Open) {
-                self.request_select(0);
-            }
-            self.run_action(a, ctx);
+        action
+    }
+
+    /// Runs a row action from the keyboard, unless the rows shown are not those of the query in
+    /// the box: typed in this same frame, still being searched, or invalid (an invalid query
+    /// keeps the previous results visible). Acting then would open a result of another query.
+    fn run_key_action(&mut self, a: RowAction, ctx: &egui::Context) {
+        if self.searching || self.needs_search || self.search_error.is_some() {
+            return;
         }
+        if self.selected.is_none() && !self.hits.is_empty() && matches!(a, RowAction::Open) {
+            self.request_select(0);
+        }
+        self.run_action(a, ctx);
     }
 
     // ── Panels ──
@@ -1925,9 +1935,8 @@ impl eframe::App for AnythingApp {
         if self.background.is_some() {
             quick_bar::register(&ctx, &self.quick_bar);
         }
-        if self.pending.is_none() && self.editor_confirm.is_none() && !self.close_notice {
-            self.handle_keys(&ctx);
-        }
+        let key_action =
+            if self.pending.is_none() && self.editor_confirm.is_none() && !self.close_notice { self.handle_keys(&ctx) } else { None };
         self.poll();
         if self.indexer.is_busy() {
             ctx.request_repaint_after(Duration::from_millis(250));
@@ -1935,6 +1944,9 @@ impl eframe::App for AnythingApp {
 
         egui::Panel::top("menu").show(ui, |ui| self.menu_bar(ui, &ctx));
         egui::Panel::top("search").show(ui, |ui| self.search_bar(ui));
+        if let Some(a) = key_action {
+            self.run_key_action(a, &ctx);
+        }
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui, &ctx));
         if self.show_preview {
             egui::Panel::right("preview")
