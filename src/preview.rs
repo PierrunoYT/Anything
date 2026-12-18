@@ -319,6 +319,11 @@ impl Preview {
     }
 
     fn load_file(&mut self, meta: &fs::Metadata) -> Content {
+        // FIFOs, sockets and device nodes: opening one can block the preview thread forever.
+        if !meta.is_file() {
+            self.not_editable = Some("not a regular file".into());
+            return Content::Message("Not a regular file. Preview skipped.".into());
+        }
         let ext = self.path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         if IMAGE_EXTENSIONS.contains(&ext.as_str()) {
             self.not_editable = Some("image".into());
@@ -1174,6 +1179,22 @@ mod tests {
             _ => panic!("expected a decoded image"),
         }
         fs::remove_file(path).unwrap();
+    }
+
+    /// Opening a FIFO with no writer blocks; the preview must refuse it instead of hanging.
+    #[cfg(unix)]
+    #[test]
+    fn special_files_are_not_opened() {
+        let dir = std::env::temp_dir().join(format!("anything-fifo-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        for name in ["pipe", "pipe.png"] {
+            let fifo = dir.join(name);
+            assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+            let p = Preview::load(&fifo, false);
+            assert!(matches!(&p.content, Content::Message(m) if m.starts_with("Not a regular file")));
+            assert_eq!(p.not_editable.as_deref(), Some("not a regular file"));
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

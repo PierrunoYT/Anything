@@ -14,6 +14,8 @@ All notable changes to this project are documented here. The format follows
   (RUSTSEC-2026-0386) and yanked `async-executor` 1.14.0. The unmaintained zbus 5 helpers pulled
   in by eframe's Linux accessibility backend are ignored with a reason; the unused `BSL-1.0`
   license allowance is gone.
+- Preview: selecting a named pipe, socket or device node on Linux or macOS no longer hangs the
+  preview for the rest of the session; non-regular files show "Not a regular file" instead.
 
 
 ### Added
