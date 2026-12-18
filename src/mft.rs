@@ -437,9 +437,12 @@ fn parse_fixed_record(
                 let decoded = String::from_utf16(&units);
                 let bad_name = decoded.is_err();
                 let name = decoded.unwrap_or_else(|_| "?".to_owned());
-                if names.len() + name.len() > u32::MAX as usize {
-                    continue; // name offsets are 32-bit
-                }
+                // Name offsets are 32-bit. Skipping the name would publish a partial index (a
+                // nameless folder loses its whole subtree); failing falls back to the folder scan.
+                anyhow::ensure!(
+                    names.len() + name.len() <= u32::MAX as usize,
+                    "the drive's names exceed 4 GiB, more than the NTFS reader can hold"
+                );
                 let name_off = names.len() as u32;
                 let name_len = name.len().min(u16::MAX as usize) as u16;
                 names.try_reserve(name.len()).map_err(|_| out_of_memory())?;

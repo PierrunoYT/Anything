@@ -119,6 +119,9 @@ All notable changes to this project are documented here. The format follows
   the bar was searched again.
 - Cache: an index over 4 GiB (possible with many long names) is reported as too large to cache
   instead of being written in full and then rejected, and rebuilt, at every start.
+- Fast NTFS indexing: a drive whose names exceed the reader's 4 GiB name space now falls back to
+  the folder scan instead of silently dropping the remaining names (and every folder below a
+  dropped one).
 
 
 ### Added
