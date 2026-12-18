@@ -75,6 +75,8 @@ All notable changes to this project are documented here. The format follows
 - Enter (and the other result shortcuts) in the main window no longer act on the previous
   query's results when pressed right after typing, while a search is still running, or while the
   query is invalid; like the quick search bar, the key is ignored until the results are current.
+- Inline editing: each edit session starts with its own undo history. Undo in a newly edited
+  file could bring back text from the file edited before it, which a save then wrote.
 
 
 ### Added

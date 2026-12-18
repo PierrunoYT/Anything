@@ -39,6 +39,9 @@ const STATUS_DURATION: Duration = Duration::from_secs(6);
 /// read-only preview text. Any other focused text field gets those keys itself.
 const SEARCH_BOX_ID: &str = "search_box";
 const PREVIEW_TEXT_ID: &str = "preview_text";
+/// The inline editor. One id for every file, its state (undo history, cursor) reset whenever
+/// an edit session starts, so Undo never brings back another file's or an earlier session's text.
+const PREVIEW_EDIT_ID: &str = "preview_edit";
 
 enum Pending {
     /// The item to select, by lower-case name and full path: rows move when the index updates.
@@ -262,6 +265,8 @@ pub struct AnythingApp {
     status: Option<(String, Instant)>,
     /// Wakes the window when the status text expires.
     egui_ctx: egui::Context,
+    /// The edit session whose state the inline editor holds ([`Preview::edit_session`]).
+    editor_session: u64,
 }
 
 impl AnythingApp {
@@ -361,6 +366,7 @@ impl AnythingApp {
             focus_search: true,
             status: None,
             egui_ctx: cc.egui_ctx.clone(),
+            editor_session: 0,
         };
         // The hotkey and tray icon exist on Windows only.
         if app.quick_search && cfg!(windows) {
@@ -1458,9 +1464,15 @@ impl AnythingApp {
 
         if let Some(p) = self.preview.as_mut() {
             if p.editing {
+                let id = egui::Id::unique(PREVIEW_EDIT_ID);
+                if self.editor_session != p.edit_session {
+                    self.editor_session = p.edit_session;
+                    ui.ctx().data_mut(|d| d.remove::<egui::text_edit::TextEditState>(id));
+                }
                 egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
                     let resp = ui.add(
                         egui::TextEdit::multiline(&mut p.buffer)
+                            .id(id)
                             .code_editor()
                             .desired_width(f32::INFINITY)
                             .desired_rows(40)

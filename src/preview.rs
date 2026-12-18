@@ -149,6 +149,9 @@ pub struct Preview {
     /// Edit buffer with `\n` line endings.
     pub buffer: String,
     pub dirty: bool,
+    /// Distinct for every edit session (each [`Preview::begin_edit`] that fills the buffer),
+    /// across all previews: the editor's undo history must not carry over between sessions.
+    pub edit_session: u64,
     /// Set when the last save stopped because the file differs on disk.
     pub conflict: Option<Conflict>,
     /// The file that had this name when `conflict` was found (`None` if nothing had it):
@@ -248,6 +251,7 @@ impl Preview {
             editing: false,
             buffer: String::new(),
             dirty: false,
+            edit_session: 0,
             conflict: None,
             conflict_file: None,
             not_editable: None,
@@ -416,6 +420,8 @@ impl Preview {
         } else {
             text.clone()
         };
+        static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
+        self.edit_session = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
         self.editing = true;
         self.dirty = false;
         self.conflict = None;
@@ -1092,6 +1098,22 @@ mod tests {
         assert!(!path.exists());
         assert!(p.save(true).is_ok());
         assert_eq!(fs::read_to_string(&path).unwrap(), "replacement");
+    }
+
+    /// The editor keeps undo history per session: every new session must be told apart, even
+    /// when the same preview is edited again, while F4 on a session in progress keeps it.
+    #[test]
+    fn every_edit_session_is_distinct() {
+        let mut a = Preview::load(&temp("session-a.txt", b"a"), false);
+        let mut b = Preview::load(&temp("session-b.txt", b"b"), false);
+        a.begin_edit().unwrap();
+        let first = a.edit_session;
+        a.begin_edit().unwrap();
+        assert_eq!(a.edit_session, first, "F4 again continues the session");
+        a.cancel_edit();
+        a.begin_edit().unwrap();
+        b.begin_edit().unwrap();
+        assert!(first != 0 && a.edit_session != first && b.edit_session != a.edit_session);
     }
 
     /// Overwrite confirmed for a deletion wrote into whatever file had appeared at the path by
