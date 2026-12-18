@@ -94,6 +94,9 @@ All notable changes to this project are documented here. The format follows
 - Inline editing: Ctrl+S includes a character typed in the same instant. The shortcut saved before
   the editor took that frame's typing, so the last character could be left out (or, in a file
   without other changes, nothing was saved).
+- Inline editing: the preview pane can no longer be hidden (F2 or **View**) while a long file is
+  being read for editing. Editing then started in the hidden pane, and both ways to show it again
+  were disabled.
 
 
 ### Added

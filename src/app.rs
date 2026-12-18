@@ -631,6 +631,12 @@ impl AnythingApp {
         }
     }
 
+    /// The preview pane cannot be hidden while it edits, or while an edit waits for the whole
+    /// file to be read: once editing started, nothing could show the pane again.
+    fn pane_locked(&self) -> bool {
+        self.edit_when_ready || self.preview.as_ref().is_some_and(|p| p.editing)
+    }
+
     fn submit_search(&mut self) {
         self.needs_search = true;
     }
@@ -1024,7 +1030,7 @@ impl AnythingApp {
             self.show_help = !self.show_help;
         }
         // Hiding the pane mid-edit would take Save and Discard away with it.
-        if f2 && !self.preview.as_ref().is_some_and(|p| p.editing) {
+        if f2 && !self.pane_locked() {
             self.show_preview = !self.show_preview;
             self.load_preview();
         }
@@ -1115,9 +1121,8 @@ impl AnythingApp {
                 }
             });
             ui.menu_button("View", |ui| {
-                let editing = self.preview.as_ref().is_some_and(|p| p.editing);
                 let item = egui::Button::selectable(self.show_preview, "Preview pane").shortcut_text("F2");
-                if ui.add_enabled(!editing, item).clicked() {
+                if ui.add_enabled(!self.pane_locked(), item).clicked() {
                     self.show_preview = !self.show_preview;
                     self.load_preview();
                     ui.close();
