@@ -708,6 +708,10 @@ impl VolumeIndex {
         if self.entries.len() > MAX_CACHE_ENTRIES {
             return Err(io::Error::other("the drive has too many entries to cache (over 64 Mi)"));
         }
+        // Long names can push a cache past the size loading accepts with fewer entries.
+        if self.serialized_len() > MAX_CACHE_BYTES {
+            return Err(io::Error::other("the drive's index is too large to cache (over 4 GiB)"));
+        }
         let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
         ensure_own_dir(dir)?;
         let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();

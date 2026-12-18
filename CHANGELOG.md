@@ -117,6 +117,8 @@ All notable changes to this project are documented here. The format follows
 - Memory: the search thread's cache of unfiltered results no longer keeps the index it was built
   on alive. After a re-index, the quick search bar's searcher held the whole replaced index until
   the bar was searched again.
+- Cache: an index over 4 GiB (possible with many long names) is reported as too large to cache
+  instead of being written in full and then rejected, and rebuilt, at every start.
 
 
 ### Added
