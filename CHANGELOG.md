@@ -35,6 +35,9 @@ All notable changes to this project are documented here. The format follows
   cluster; it is now read cluster by cluster. Such records must also be in use and belong to
   `$MFT`, cluster sizes above 4 MB are rejected, and the `$ATTRIBUTE_LIST` buffer is allocated
   fallibly, so a crafted volume falls back to the folder scan instead of aborting.
+- Fast NTFS indexing: a name that is not valid UTF-16 (an unpaired surrogate) is now indexed as
+  `?` with its folder's contents left out, as the folder scan does. It was indexed with U+FFFD,
+  so the entry and everything under it had paths that named nothing or another file.
 
 
 ### Added

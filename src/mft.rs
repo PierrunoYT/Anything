@@ -50,6 +50,9 @@ struct Rec {
     seq: u16,
     name_ns: u8,
     has_name: bool,
+    /// The name is not valid UTF-16 (an unpaired surrogate) and is indexed as `?`. Like the
+    /// folder scan, such a folder's contents are left out: their paths would be wrong.
+    bad_name: bool,
     in_use: bool,
     is_dir: bool,
     attrs: u32,
@@ -429,7 +432,11 @@ fn parse_fixed_record(
                     .iter()
                     .map(|&c| u16::from_le_bytes(c))
                     .collect();
-                let name = String::from_utf16_lossy(&units);
+                // Not U+FFFD: that is a valid name character, so a path through it would look
+                // fine but name nothing (or another file). `?` cannot occur in a real name.
+                let decoded = String::from_utf16(&units);
+                let bad_name = decoded.is_err();
+                let name = decoded.unwrap_or_else(|_| "?".to_owned());
                 if names.len() + name.len() > u32::MAX as usize {
                     continue; // name offsets are 32-bit
                 }
@@ -447,6 +454,7 @@ fn parse_fixed_record(
                 rec.name_len = name_len;
                 rec.name_ns = namespace;
                 rec.has_name = true;
+                rec.bad_name = bad_name;
                 rec.parent = parent;
             }
             ATTR_DATA if attr_name_len == 0 => {
@@ -723,7 +731,7 @@ fn build(letter: char, recs: &[Rec], names: &str, links: &[Link], start: Instant
             let r = &recs[cur];
             // No depth limit: a loop ends at a VISITING record and is rejected, so deep folders
             // are indexed like the folder scan does instead of being dropped.
-            let parent = referenced(recs, r.parent);
+            let parent = referenced(recs, r.parent).filter(|&p| !recs[p].bad_name);
             let Some(parent) = parent.filter(|_| r.in_use && r.has_name && cur >= FIRST_USER_RECORD) else {
                 state[cur] = INVALID;
                 break;
@@ -770,7 +778,7 @@ fn build(letter: char, recs: &[Rec], names: &str, links: &[Link], start: Instant
     for l in links {
         let parent = referenced(recs, l.parent).unwrap_or(usize::MAX);
         let Some(r) = recs.get(l.frn).filter(|r| !r.is_dir && ids[l.frn] != NONE) else { continue };
-        let Some(&parent_id) = ids.get(parent).filter(|&&id| id != NONE) else { continue };
+        let Some(&parent_id) = ids.get(parent).filter(|&&id| id != NONE && !recs[parent].bad_name) else { continue };
         builder.push(name_at(l.name_off, l.name_len), parent_id, attrs_of(r), r.size, r.mtime);
     }
     builder.check_capacity()?;
@@ -1171,6 +1179,36 @@ mod tests {
         let mut paths: Vec<String> = v.by_name.iter().map(|&i| v.full_path(i)).collect();
         paths.sort();
         assert_eq!(paths, [r"C:\Users", r"C:\Users\a.txt", r"C:\b link.txt"].map(native));
+    }
+
+    /// A name with an unpaired surrogate was decoded with U+FFFD, a valid name character, so the
+    /// entry and everything under it got paths that name nothing. Like the folder scan, it is now
+    /// indexed as `?` and its contents are left out.
+    #[test]
+    fn invalid_utf16_names_are_indexed_as_question_marks() {
+        let mut recs = vec![Rec::default(); 20];
+        let mut names = String::new();
+        let mut links = Vec::new();
+        let dir = RECORD_IN_USE | RECORD_IS_DIRECTORY;
+        let unpaired = |parent| {
+            let mut a = file_name(parent, "xx", 1);
+            a[0x18 + 0x42..0x18 + 0x44].copy_from_slice(&0xD800u16.to_le_bytes());
+            a
+        };
+        let mut raw = [
+            (5, record(dir, 0, &[file_name(5, ".", 3)])),
+            (16, record(dir, 0, &[unpaired(5)])),
+            (17, record(RECORD_IN_USE, 0, &[file_name(16, "inside.txt", 1)])),
+            (18, record(RECORD_IN_USE, 0, &[unpaired(5), file_name(16, "link inside.txt", 1)])),
+        ];
+        for (frn, rec) in raw.iter_mut() {
+            parse_record(rec, *frn, &mut recs, &mut names, &mut links).unwrap();
+        }
+
+        let v = build('C', &recs, &names, &links, Instant::now()).unwrap();
+        let mut paths: Vec<String> = v.by_name.iter().map(|&i| v.full_path(i)).collect();
+        paths.sort();
+        assert_eq!(paths, [r"C:\?", r"C:\?"].map(native));
     }
 
     /// A parent reference carries the parent record's sequence number. When a folder is deleted
