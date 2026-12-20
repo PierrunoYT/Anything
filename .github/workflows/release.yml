@@ -32,7 +32,8 @@ jobs:
       - name: Check the tag matches Cargo.toml
         shell: bash
         run: |
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          # `.*$` also drops the carriage return of a CRLF Cargo.toml.
+          version=$(sed -n 's/^version = "\([^"]*\)".*$/\1/p' Cargo.toml | head -1)
           test "v$version" = "$GITHUB_REF_NAME" || { echo "Tag $GITHUB_REF_NAME does not match Cargo.toml version $version"; exit 1; }
       - run: cargo build --locked --release --target ${{ matrix.target }}
       - name: Package
