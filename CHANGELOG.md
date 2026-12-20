@@ -8,6 +8,101 @@ All notable changes to this project are documented here. The format follows
 
 ## [0.1.0] - 2026-12-20
 
+### Added
+
+- Development: `tools/daytona/ci.py` runs CI's Linux and macOS checks on the local working tree
+  in Daytona sandboxes, so platform-specific failures show up before pushing.
+- Releases: pushing a `vX.Y.Z` tag builds Windows x64, Linux x64 and macOS (arm64 and x64)
+  archives named `anything-vX.Y.Z-<platform>`, with `SHA256SUMS`, and publishes them as a GitHub
+  Release with the version's changelog section as notes. The README has a Download section.
+- Anything: a Windows desktop app (egui) modelled on Everything, with one search box over
+  every fixed drive.
+- App icon (an orange folder with a magnifying glass), embedded in the exe and shown in the window and taskbar.
+- Hero screenshot in `docs/media/`.
+- README: CI, platforms and license badges and a row of quick links under the tagline.
+- NTFS master file table indexing, with a parallel folder scan as the fallback. **⚡ Fast NTFS
+  indexing** starts a small elevated helper (one UAC prompt) that reads the master file tables for
+  the window, which keeps running without administrator rights (FC-18).
+- Per-drive index cache in `%LOCALAPPDATA%\Anything\index`, loaded at startup and refreshed
+  in the background when older than a configurable age (default 60 minutes); F5 re-indexes.
+- Everything-style query language: AND terms, `"phrases"`, `!negation`, `a|b`, wildcards, path
+  terms, `ext:`, `file:`, `folder:`, `size:`, `dm:`, `regex:` and `path:`, plus Match case,
+  Match path and Regex toggles.
+- Results table sortable by name, path, size (folders show their total size) and date, with
+  precomputed sort orders, parallel filtering and a cross-drive merge.
+- Preview pane for text, images, binary (hex) and folders, with an inline editor that keeps the
+  BOM and CRLF line endings, detects changes made on disk, and asks before discarding edits.
+- Open, Show in folder, Properties, Copy path and name, and External editor (`ANYTHING_EDITOR`,
+  `VISUAL` or `EDITOR`, else Notepad) from the context menu, preview pane and keyboard shortcuts.
+- Settings for the editor command, which drives to index and cache age; window size, sort and
+  search options persist between sessions.
+- User guide, architecture notes and an opt-in benchmark (`ANYTHING_BENCH_ROOT`).
+- CI on Windows (check, `clippy -D warnings`, tests) plus `cargo deny` and `cargo audit`. The
+  dependency policy in `deny.toml` checks the Windows graph, keeps advisory checks on, allows
+  only reviewed licenses and crates.io sources. A lint policy in `Cargo.toml` requires
+  `// SAFETY:` comments on `unsafe` blocks (MIN-03).
+- CI also runs the tests in the release profile (overflow checks off) and runs every week, so new
+  advisories and yanked crates show up between pushes. Third-party actions are pinned to
+  commit SHAs, and Dependabot proposes updates (MIN-04).
+- Quick search bar: a system-wide hotkey (default Alt+Space, configurable in Settings) opens a small
+  always-on-top search box that ranks programs and close name matches first. Enter opens the
+  result, Ctrl+Enter shows it in its folder, Shift+Enter shows all results in the main window.
+- Notification area icon while quick search is on: clicking it shows the window, and its menu
+  offers Open Anything, Quick search and Exit. Starting Anything again shows the running instance.
+- Linux support. Anything used to find no drives on Linux, so nothing was indexed and every search
+  came back empty. It now indexes the file system root `/` with the folder scan, including the
+  file systems mounted below it but not `/proc`, `/sys`, `/dev` and `/run`. Paths use `/`, and
+  `\` and `:` are ordinary characters of names. The cache lives in `$XDG_CACHE_HOME/anything`
+  (by default `~/.cache/anything`). The external editor defaults to `ANYTHING_EDITOR`, else
+  `xdg-open`. Fast NTFS indexing, quick search and Properties are Windows-only and hidden there.
+  CI also checks, lints and tests on Linux.
+- macOS support. As on Linux, the one volume is `/`, indexed with the folder scan. The scan does
+  not enter `/System/Volumes`, whose data volume already appears at `/` through firmlinks (it
+  would list every user file twice), or `/dev`. The cache lives in `~/Library/Caches/Anything`.
+  Open uses `open`, Show in folder selects the item in the Finder (`open -R`), and the external
+  editor defaults to `ANYTHING_EDITOR`, else the default text editor (`open -t`). `windows-sys`
+  is now a Windows-only dependency. CI also checks, lints and tests on macOS.
+- The package and GitHub repository descriptions name Windows, Linux and macOS, and the repository
+  has the topics `linux`, `macos`, `cross-platform`, `egui` and `everything`. The package has
+  crates.io keywords and categories.
+
+### Changed
+
+- Dependencies: egui, eframe and egui_extras 0.37 → 0.38.1 (together; they must share a
+  version), windows-sys 0.61 → 0.101, taiki-e/install-action 2.90.3 → 2.91.3.
+- The app is renamed Anything (it was FindCraft, and FileCraft before that): the exe, window
+  title, cache folder (%LOCALAPPDATA%\Anything, ~/Library/Caches/Anything, ~/.cache/anything),
+  settings, the ANYTHING_EDITOR and ANYTHING_BENCH_ROOT variables, the hero image and the GitHub
+  repository (github.com/PierrunoYT/Anything; the old URL redirects). Indexes and
+  settings from FindCraft are not carried over; the first start rebuilds them.
+- Anything is licensed under the GNU General Public License v3.0 or later (it was MIT). The
+  `LICENSE` file, the package's `license` field and the README's License section say so.
+- Changes are pushed straight to `main` instead of going through pull requests. The branch rule
+  that required a pull request is removed (force pushes and deleting `main` stay blocked), and
+  `AGENTS.md` and the README's Development section say so.
+- README: removed the Freewright and Discord links, and links to [pierruno.dev](https://pierruno.dev/).
+- README and user guide: the reveal action is called "Show in folder", matching the app.
+- The hero image shows the Anything name and says it runs on Windows, Linux and macOS; it was
+  still the "Pounce" render.
+- Only the rendered hero image (`docs/media/anything-hero.png`) is in the repository; its HTML
+  source and renderer in `promo/` are kept local.
+- README: rewritten with a screenshot, a query example table, a per-platform feature table and
+  separate Build and Development sections.
+- `AGENTS.md` now uses the same short guidelines as ConvertCraft.
+- With quick search on (the default), closing the window no longer exits Anything: it keeps
+  running in the notification area so that the hotkey keeps working. **Exit** (in the File menu or
+  the icon's menu) quits, and turning quick search off in Settings restores the old behaviour. The
+  first close explains this once and offers to exit instead.
+- Dependabot now also proposes weekly updates for the crates in `Cargo.lock`, not only for the
+  GitHub Actions. Fixes for crate advisories used to depend on someone running `cargo update`.
+- eframe and egui_extras updated to 0.37 together (the separate Dependabot bumps mixed two egui
+  versions and did not compile). Replaced the APIs 0.37 deprecates: `Id::new` → `Id::unique`,
+  `TextEdit::vertical_align` → `TextEdit::align`.
+- `Tab` switches between the search box and the results: from the search box it moves to the
+  results (selecting the first one if none is), and from the results it returns to the search box
+  with the query selected, so typing replaces it. It used to walk egui's focus order through the
+  option toggles, column headers and other controls.
+
 ### Fixed
 
 - Build: Linux and macOS builds pass `cargo clippy -D warnings` again; converting a timestamp to
@@ -130,107 +225,6 @@ All notable changes to this project are documented here. The format follows
 - Search: `ext:` follows **Match case** like every other term (`ext:txt` no longer finds
   `Notes.TXT` with it on). `dm:today` ends at midnight and `dm:24h`, `dm:7d` and the like end now,
   so files dated in the future no longer match them.
-
-### Changed
-
-- Dependencies: egui, eframe and egui_extras 0.37 → 0.38.1 (together; they must share a
-  version), windows-sys 0.61 → 0.101, taiki-e/install-action 2.90.3 → 2.91.3.
-
-### Added
-
-- Development: `tools/daytona/ci.py` runs CI's Linux and macOS checks on the local working tree
-  in Daytona sandboxes, so platform-specific failures show up before pushing.
-- Releases: pushing a `vX.Y.Z` tag builds Windows x64, Linux x64 and macOS (arm64 and x64)
-  archives named `anything-vX.Y.Z-<platform>`, with `SHA256SUMS`, and publishes them as a GitHub
-  Release with the version's changelog section as notes. The README has a Download section.
-- Anything: a Windows desktop app (egui) modelled on Everything, with one search box over
-  every fixed drive.
-- App icon (an orange folder with a magnifying glass), embedded in the exe and shown in the window and taskbar.
-- Hero screenshot in `docs/media/`.
-- README: CI, platforms and license badges and a row of quick links under the tagline.
-- NTFS master file table indexing, with a parallel folder scan as the fallback. **⚡ Fast NTFS
-  indexing** starts a small elevated helper (one UAC prompt) that reads the master file tables for
-  the window, which keeps running without administrator rights (FC-18).
-- Per-drive index cache in `%LOCALAPPDATA%\Anything\index`, loaded at startup and refreshed
-  in the background when older than a configurable age (default 60 minutes); F5 re-indexes.
-- Everything-style query language: AND terms, `"phrases"`, `!negation`, `a|b`, wildcards, path
-  terms, `ext:`, `file:`, `folder:`, `size:`, `dm:`, `regex:` and `path:`, plus Match case,
-  Match path and Regex toggles.
-- Results table sortable by name, path, size (folders show their total size) and date, with
-  precomputed sort orders, parallel filtering and a cross-drive merge.
-- Preview pane for text, images, binary (hex) and folders, with an inline editor that keeps the
-  BOM and CRLF line endings, detects changes made on disk, and asks before discarding edits.
-- Open, Show in folder, Properties, Copy path and name, and External editor (`ANYTHING_EDITOR`,
-  `VISUAL` or `EDITOR`, else Notepad) from the context menu, preview pane and keyboard shortcuts.
-- Settings for the editor command, which drives to index and cache age; window size, sort and
-  search options persist between sessions.
-- User guide, architecture notes and an opt-in benchmark (`ANYTHING_BENCH_ROOT`).
-- CI on Windows (check, `clippy -D warnings`, tests) plus `cargo deny` and `cargo audit`. The
-  dependency policy in `deny.toml` checks the Windows graph, keeps advisory checks on, allows
-  only reviewed licenses and crates.io sources. A lint policy in `Cargo.toml` requires
-  `// SAFETY:` comments on `unsafe` blocks (MIN-03).
-- CI also runs the tests in the release profile (overflow checks off) and runs every week, so new
-  advisories and yanked crates show up between pushes. Third-party actions are pinned to
-  commit SHAs, and Dependabot proposes updates (MIN-04).
-- Quick search bar: a system-wide hotkey (default Alt+Space, configurable in Settings) opens a small
-  always-on-top search box that ranks programs and close name matches first. Enter opens the
-  result, Ctrl+Enter shows it in its folder, Shift+Enter shows all results in the main window.
-- Notification area icon while quick search is on: clicking it shows the window, and its menu
-  offers Open Anything, Quick search and Exit. Starting Anything again shows the running instance.
-- Linux support. Anything used to find no drives on Linux, so nothing was indexed and every search
-  came back empty. It now indexes the file system root `/` with the folder scan, including the
-  file systems mounted below it but not `/proc`, `/sys`, `/dev` and `/run`. Paths use `/`, and
-  `\` and `:` are ordinary characters of names. The cache lives in `$XDG_CACHE_HOME/anything`
-  (by default `~/.cache/anything`). The external editor defaults to `ANYTHING_EDITOR`, else
-  `xdg-open`. Fast NTFS indexing, quick search and Properties are Windows-only and hidden there.
-  CI also checks, lints and tests on Linux.
-- macOS support. As on Linux, the one volume is `/`, indexed with the folder scan. The scan does
-  not enter `/System/Volumes`, whose data volume already appears at `/` through firmlinks (it
-  would list every user file twice), or `/dev`. The cache lives in `~/Library/Caches/Anything`.
-  Open uses `open`, Show in folder selects the item in the Finder (`open -R`), and the external
-  editor defaults to `ANYTHING_EDITOR`, else the default text editor (`open -t`). `windows-sys`
-  is now a Windows-only dependency. CI also checks, lints and tests on macOS.
-- The package and GitHub repository descriptions name Windows, Linux and macOS, and the repository
-  has the topics `linux`, `macos`, `cross-platform`, `egui` and `everything`. The package has
-  crates.io keywords and categories.
-
-### Changed
-
-- The app is renamed Anything (it was FindCraft, and FileCraft before that): the exe, window
-  title, cache folder (%LOCALAPPDATA%\Anything, ~/Library/Caches/Anything, ~/.cache/anything),
-  settings, the ANYTHING_EDITOR and ANYTHING_BENCH_ROOT variables, the hero image and the GitHub
-  repository (github.com/PierrunoYT/Anything; the old URL redirects). Indexes and
-  settings from FindCraft are not carried over; the first start rebuilds them.
-- Anything is licensed under the GNU General Public License v3.0 or later (it was MIT). The
-  `LICENSE` file, the package's `license` field and the README's License section say so.
-- Changes are pushed straight to `main` instead of going through pull requests. The branch rule
-  that required a pull request is removed (force pushes and deleting `main` stay blocked), and
-  `AGENTS.md` and the README's Development section say so.
-- README: removed the Freewright and Discord links, and links to [pierruno.dev](https://pierruno.dev/).
-- README and user guide: the reveal action is called "Show in folder", matching the app.
-- The hero image shows the Anything name and says it runs on Windows, Linux and macOS; it was
-  still the "Pounce" render.
-- Only the rendered hero image (`docs/media/anything-hero.png`) is in the repository; its HTML
-  source and renderer in `promo/` are kept local.
-- README: rewritten with a screenshot, a query example table, a per-platform feature table and
-  separate Build and Development sections.
-- `AGENTS.md` now uses the same short guidelines as ConvertCraft.
-- With quick search on (the default), closing the window no longer exits Anything: it keeps
-  running in the notification area so that the hotkey keeps working. **Exit** (in the File menu or
-  the icon's menu) quits, and turning quick search off in Settings restores the old behaviour. The
-  first close explains this once and offers to exit instead.
-- Dependabot now also proposes weekly updates for the crates in `Cargo.lock`, not only for the
-  GitHub Actions. Fixes for crate advisories used to depend on someone running `cargo update`.
-- eframe and egui_extras updated to 0.37 together (the separate Dependabot bumps mixed two egui
-  versions and did not compile). Replaced the APIs 0.37 deprecates: `Id::new` → `Id::unique`,
-  `TextEdit::vertical_align` → `TextEdit::align`.
-- `Tab` switches between the search box and the results: from the search box it moves to the
-  results (selecting the first one if none is), and from the results it returns to the search box
-  with the query selected, so typing replaces it. It used to walk egui's focus order through the
-  option toggles, column headers and other controls.
-
-### Fixed
-
 - On Linux and macOS, Help described a quick search hotkey and bar that only exist on Windows. That
   section is now shown on Windows only.
 - Status-bar messages such as "Copied full path" stayed up until the next mouse move or key press
