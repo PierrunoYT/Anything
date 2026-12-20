@@ -89,6 +89,8 @@ pub fn local_offset_at(ft: i64) -> i64 {
 #[cfg(not(windows))]
 pub fn local_offset_at(ft: i64) -> i64 {
     let secs = ft.saturating_sub(UNIX_EPOCH_TICKS).div_euclid(TICKS_PER_SEC);
+    // Infallible where `time_t` is 64-bit; still guards 32-bit targets.
+    #[allow(irrefutable_let_patterns)]
     let Ok(t) = libc::time_t::try_from(secs) else { return 0 };
     // SAFETY: `tm` is a plain C struct; all-zero (including a null `tm_zone`) is a valid value.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };

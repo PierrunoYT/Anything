@@ -7,6 +7,8 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 ### Fixed
 
+- Build: Linux and macOS builds pass `cargo clippy -D warnings` again; converting a timestamp to
+  `time_t` no longer trips `irrefutable_let_patterns` where `time_t` is 64-bit.
 - Dependencies: replaced yanked `pin-project-lite` 0.2.17 and `serde`/`serde_core`/`serde_derive`
   1.0.229 in `Cargo.lock` (now 0.2.19 and 1.0.230) so `cargo deny check` passes.
 - Dependencies: `cargo deny` now checks the Linux and macOS graphs as well as Windows, and
