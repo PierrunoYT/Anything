@@ -6,7 +6,7 @@
 //! is also why the state lives behind a mutex and the bar has a searcher of its own.
 
 use crate::actions;
-use crate::hotkey::{self, BarSignals};
+use crate::hotkey::{self, BarRequest, BarSignals};
 use crate::index::{ATTR_HIDDEN, ATTR_SYSTEM, Index, VolumeIndex};
 use crate::search::{Hit, SearchOptions, Searcher, Sort};
 use crate::util::{group_digits, win32_alias};
@@ -14,9 +14,10 @@ use crossbeam_channel::Sender;
 use eframe::egui::{self, Align2, FontId, Key, Modifiers, RichText};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// The title identifies the window to `hotkey::platform`, which shows and hides it.
-pub const TITLE: &str = "FileCraft Quick Search";
+pub const TITLE: &str = "Anything Quick Search";
 
 const WIDTH: f32 = 640.0;
 const INPUT_HEIGHT: f32 = 52.0;
@@ -27,6 +28,9 @@ const MAX_ROWS: usize = 8;
 /// How many hits are ranked. Beyond this a query matches so much that ranking all of it would take
 /// longer than the next keystroke does to arrive, and it would not narrow things down anyway.
 const RANK_LIMIT: usize = 500_000;
+/// How long an opened bar waits to appear on screen before it gives up and counts as closed, so a
+/// show that was undone (or never came) does not keep the bar repainting forever.
+const FOREGROUND_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub fn viewport_id() -> egui::ViewportId {
     egui::ViewportId::from_hash_of("quick-search-bar")
@@ -179,11 +183,12 @@ pub struct QuickBar {
     signals: Arc<BarSignals>,
     is_open: bool,
     focus_input: bool,
-    /// The bar has opened and still has to take the foreground, which it can only once it shows.
-    take_foreground: bool,
+    /// The bar has opened and still has to take the foreground, which it can only once it shows:
+    /// when it opened, until it has.
+    take_foreground: Option<Instant>,
     /// The window has had the focus since it opened. Until then it not being focused says nothing.
     was_focused: bool,
-    /// Where "show in FileCraft" sends the query.
+    /// Where "show in Anything" sends the query.
     to_main: Sender<String>,
     /// Where Open and Show in folder report failures that come after the bar closed: the main
     /// window's status bar.
@@ -218,7 +223,7 @@ impl QuickBar {
             signals,
             is_open: false,
             focus_input: false,
-            take_foreground: false,
+            take_foreground: None,
             was_focused: false,
             to_main,
             shell_errors,
@@ -250,7 +255,7 @@ impl QuickBar {
     fn hide(&mut self) {
         hotkey::hide_bar();
         self.is_open = false;
-        self.take_foreground = false;
+        self.take_foreground = None;
         self.query.clear();
         self.needs_search = false;
         self.clear_results();
@@ -258,8 +263,11 @@ impl QuickBar {
 
     /// The bar closes itself: the next hotkey press opens it again.
     fn close(&mut self) {
-        self.signals.closed();
+        // Hide first: a hotkey press after `closed` queues its show behind this hide, so the
+        // window opens. The other order let a press in between queue its show first, and the hide
+        // then left the bar marked open but off screen.
         self.hide();
+        self.signals.closed();
     }
 
     fn poll(&mut self) {
@@ -302,8 +310,9 @@ impl QuickBar {
                 ctx.copy_text(full);
                 Ok(())
             }
-            // The shell would act on a different item for these, as in the main window (FC-15).
-            _ if win32_alias(&full) => Err(std::io::Error::other(
+            // The shell would act on a different item for these, as in the main window (FC-15);
+            // elsewhere such names are ordinary.
+            _ if cfg!(windows) && win32_alias(&full) => Err(std::io::Error::other(
                 "the name ends in a dot or space or is a device name, so Windows would open a different item",
             )),
             // The shell can block for seconds (slow share, placeholder, handler load), and this
@@ -419,32 +428,41 @@ impl QuickBar {
         resp.clicked()
     }
 
+    /// Closes and opens the bar as asked since the last frame: by the window itself
+    /// (`close_requested`) and by the hotkey (`request`).
+    fn follow(&mut self, close_requested: bool, request: BarRequest) {
+        if close_requested && !request.open {
+            self.close();
+        } else if close_requested || request.close {
+            // The hotkey has already marked the bar closed, and may have reopened it since. If it
+            // has, the bar stays marked open, so that the next press closes it again.
+            self.hide();
+        }
+        if request.open {
+            // Queued after any hide this bar has queued, in this frame or an earlier one: the
+            // hotkey's own show can come before a hide from a request taken just before it, and
+            // then the bar would be open but hidden. Showing a shown window again does nothing.
+            hotkey::show_bar();
+            self.is_open = true;
+            self.focus_input = true;
+            self.take_foreground = Some(Instant::now());
+            self.was_focused = false;
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         // Alt+F4 and the like: eframe leaves closing a secondary window to the viewport's owner.
         let close_requested = ctx.input(|i| i.viewport().close_requested());
-        let request = self.signals.take();
-        if close_requested {
-            self.close();
-        } else if request.close {
-            // The hotkey has already marked the bar closed, and may have reopened it since.
-            self.hide();
-        }
-        if request.open {
-            if request.close || close_requested {
-                // Queued after the hide just queued, which would otherwise undo the hotkey's show.
-                hotkey::show_bar();
-            }
-            self.is_open = true;
-            self.focus_input = true;
-            self.take_foreground = true;
-            self.was_focused = false;
-        }
-        if self.take_foreground {
+        self.follow(close_requested, self.signals.take());
+        if let Some(since) = self.take_foreground {
             if hotkey::focus_bar() {
-                self.take_foreground = false;
+                self.take_foreground = None;
+            } else if since.elapsed() > FOREGROUND_TIMEOUT {
+                // It never showed: count it closed, so the next press opens it again.
+                self.close();
             } else {
-                ctx.request_repaint();
+                ctx.request_repaint_after(Duration::from_millis(15));
             }
         }
         match ctx.input(|i| i.viewport().focused) {
@@ -468,7 +486,7 @@ impl QuickBar {
                             .hint_text("Search files, folders and programs…")
                             .font(FontId::proportional(20.0))
                             .frame(egui::Frame::NONE)
-                            .vertical_align(egui::Align::Center),
+                            .align(egui::Align2::LEFT_CENTER),
                     );
                     if std::mem::take(&mut self.focus_input) || !resp.has_focus() {
                         resp.request_focus();
@@ -499,7 +517,8 @@ impl QuickBar {
         }
         if let Some(i) = clicked {
             self.selected = i;
-            self.activate(Activate::Open, &ctx);
+            // Through `run`, like Enter: text typed this frame makes the clicked row a stale one.
+            self.run(Command::Activate(Activate::Open), &ctx);
         }
 
         let wanted = height(self.rows.len(), self.has_footer());
@@ -546,7 +565,7 @@ pub fn register(ctx: &egui::Context, bar: &Arc<Mutex<QuickBar>>) {
         .with_visible(false);
     let bar = Arc::clone(bar);
     ctx.show_viewport_deferred(viewport_id(), builder, move |ui, _class| {
-        bar.lock().unwrap().ui(ui);
+        bar.lock().unwrap_or_else(|e| e.into_inner()).ui(ui);
     });
 }
 
@@ -702,5 +721,24 @@ mod tests {
         let mut bar = bar_showing_rows();
         bar.run(copy, &ctx);
         assert!(!bar.is_open, "the bar should act on rows that match the query");
+    }
+
+    /// Alt+F4 in the frame the hotkey reopens the bar: the bar ends up open, so the next press
+    /// has to close it rather than "open" it again.
+    #[test]
+    fn a_close_request_gives_way_to_a_reopen() {
+        let mut bar = bar_showing_rows();
+        bar.is_open = false;
+        assert!(bar.signals.toggle());
+        bar.follow(true, bar.signals.take());
+        assert!(bar.is_open);
+        assert!(!bar.signals.toggle(), "the next press should close the bar");
+
+        let mut bar = bar_showing_rows();
+        assert!(bar.signals.toggle());
+        bar.follow(false, bar.signals.take());
+        bar.follow(true, bar.signals.take());
+        assert!(!bar.is_open);
+        assert!(bar.signals.toggle(), "the next press should open the closed bar");
     }
 }

@@ -14,6 +14,18 @@ const QUEUED_BATCHES: usize = 64;
 /// Folders waiting in the shared queue before a worker keeps the ones it finds on its own stack
 /// (walked depth-first), which bounds the shared queue without ever blocking a worker on it.
 const SHARED_QUEUE_LIMIT: usize = 4096;
+/// Folders below `/` that are listed but not entered. On Linux these are kernel and runtime file
+/// systems: their entries are processes, devices and settings rather than files, number in the
+/// hundreds of thousands and change all the time. On macOS `/System/Volumes` holds the data
+/// volume, whose folders (`Users`, `Applications`, …) already appear at `/` through firmlinks, so
+/// entering it would list every user file twice; `/dev` holds devices.
+const PSEUDO_FOLDERS: &[&str] = if cfg!(windows) {
+    &[]
+} else if cfg!(target_os = "macos") {
+    &["/System/Volumes", "/dev"]
+} else {
+    &["/proc", "/sys", "/dev", "/run"]
+};
 
 /// State every worker shares.
 struct Shared<'a> {
@@ -23,9 +35,31 @@ struct Shared<'a> {
     /// Folders found but not finished, wherever they wait.
     pending: AtomicUsize,
     skipped: &'a AtomicUsize,
-    /// Folders listed but not walked because they are reparse points.
+    /// Folders listed but not walked: reparse points, symbolic links, [`PSEUDO_FOLDERS`] and
+    /// folders already walked under another path.
     not_followed: &'a AtomicUsize,
     cancel: &'a AtomicBool,
+    /// `(device, inode)` of every folder walked. A bind mount can show a folder inside itself
+    /// (`mount --bind / /mnt/root`), which would be walked forever; Windows has no such loops,
+    /// since reparse points are never entered.
+    #[cfg(unix)]
+    visited: std::sync::Mutex<std::collections::HashSet<(u64, u64)>>,
+}
+
+impl Shared<'_> {
+    /// Whether the folder with this metadata (not followed) is walked for the first time; marks
+    /// it walked.
+    #[cfg(unix)]
+    fn first_visit(&self, meta: &std::fs::Metadata) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let mut visited = self.visited.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        visited.insert((meta.dev(), meta.ino()))
+    }
+
+    #[cfg(not(unix))]
+    fn first_visit(&self, _: &std::fs::Metadata) -> bool {
+        true
+    }
 }
 
 struct Raw {
@@ -40,8 +74,8 @@ struct Raw {
 /// Indexes everything under `root` (normally `X:\`). Ids are handed out by an atomic counter so
 /// workers can enqueue subdirectories with their final id while a single collector fills the table.
 /// Folders and entries that cannot be read are left out and counted in `skipped`; folders that are
-/// reparse points (junctions, symbolic links, mount points) are listed but not walked, and counted
-/// in `not_followed`.
+/// reparse points (junctions, symbolic links, mount points), symbolic links to folders and
+/// [`PSEUDO_FOLDERS`] are listed but not walked, and counted in `not_followed`.
 pub fn walk_volume(
     letter: char,
     root: &Path,
@@ -60,7 +94,11 @@ pub fn walk_volume(
         skipped,
         not_followed,
         cancel,
+        #[cfg(unix)]
+        visited: Default::default(),
     };
+    #[cfg(unix)]
+    shared.first_visit(&std::fs::metadata(root)?);
     let (work_tx, work_rx) = unbounded::<(PathBuf, u32)>();
     let (out_tx, out_rx) = bounded::<Vec<Raw>>(QUEUED_BATCHES);
     work_tx.send((root.to_path_buf(), 0))?;
@@ -68,13 +106,17 @@ pub fn walk_volume(
     let threads = (thread_count() / 2).max(2);
     let mut builder = VolumeBuilder::new(letter);
 
+    // Workers are started fallibly: a failed `spawn` used to panic out of the scope before the
+    // collector ran, while the workers already started blocked forever on the full output
+    // channel, so the scope never ended. The walk goes on with the workers it has.
+    let mut started = 0;
     std::thread::scope(|s| {
         for _ in 0..threads {
             let work_tx = work_tx.clone();
             let work_rx = work_rx.clone();
             let out_tx = out_tx.clone();
             let shared = &shared;
-            s.spawn(move || {
+            let worker = std::thread::Builder::new().name("folder-scan".into()).spawn_scoped(s, move || {
                 let mut local = Vec::new();
                 loop {
                     let (dir, dir_id) = match local.pop() {
@@ -96,6 +138,10 @@ pub fn walk_volume(
                     shared.pending.fetch_sub(1, Ordering::AcqRel);
                 }
             });
+            if worker.is_err() {
+                break;
+            }
+            started += 1;
         }
         drop(out_tx);
 
@@ -110,6 +156,7 @@ pub fn walk_volume(
     if cancel.load(Ordering::Relaxed) {
         anyhow::bail!("cancelled");
     }
+    anyhow::ensure!(started > 0, "could not start a folder scan thread");
     if shared.out_of_ids.load(Ordering::Relaxed) {
         anyhow::bail!("the drive has more than {} entries", NONE - 1);
     }
@@ -144,8 +191,14 @@ fn read_one_dir(
         // A name that is not valid Unicode (an NTFS name with an unpaired surrogate) cannot be
         // stored exactly: it is indexed as `?`, as the NTFS index does, counted as skipped, and a
         // folder with such a name is not entered because its children's paths would be wrong.
+        // `?` cannot name a real file on Windows. Elsewhere it can, so a name that is not UTF-8
+        // is left out entirely: as `?` its actions would reach another file of that name.
         let file_name = entry.file_name();
         let lossy = file_name.to_str().is_none();
+        if lossy && cfg!(not(windows)) {
+            shared.skipped.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
         let name = if lossy { "?".to_owned() } else { file_name.to_string_lossy().into_owned() };
         // On Windows this metadata comes from the directory listing itself (no extra syscall).
         let Ok(meta) = entry.metadata() else {
@@ -160,15 +213,20 @@ fn read_one_dir(
         if lossy {
             shared.skipped.fetch_add(1, Ordering::Relaxed);
         }
-        if !lossy && attrs & ATTR_DIRECTORY != 0 && attrs & ATTR_REPARSE_POINT == 0 {
+        let path = entry.path();
+        let pseudo = PSEUDO_FOLDERS.iter().any(|p| path == Path::new(p));
+        let is_dir = attrs & ATTR_DIRECTORY != 0;
+        let reparse = attrs & ATTR_REPARSE_POINT != 0;
+        if !lossy && !pseudo && is_dir && !reparse && shared.first_visit(&meta) {
             shared.pending.fetch_add(1, Ordering::AcqRel);
-            let job = (entry.path(), idx);
+            let job = (path, idx);
             if work_tx.len() < SHARED_QUEUE_LIMIT {
                 let _ = work_tx.send(job);
             } else {
                 local.push(job);
             }
-        } else if attrs & ATTR_DIRECTORY != 0 && attrs & ATTR_REPARSE_POINT != 0 {
+        } else if (is_dir && (!lossy || reparse)) || links_to_folder(&meta, &path) {
+            // Listed but not entered (a folder with a lossy name is counted as skipped instead).
             shared.not_followed.fetch_add(1, Ordering::Relaxed);
         }
         batch.push(Raw { idx, parent: dir_id, name, attrs, size, mtime });
@@ -208,14 +266,22 @@ pub(crate) fn attributes(meta: &std::fs::Metadata) -> (u32, u64, i64) {
 }
 
 #[cfg(not(windows))]
-pub(crate) fn attributes(meta: &std::fs::Metadata) -> (u32, u64, i64) {
+fn attributes(meta: &std::fs::Metadata) -> (u32, u64, i64) {
     let attrs = if meta.is_dir() { ATTR_DIRECTORY } else { 0 };
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |d| (d.as_nanos() / 100) as i64 + 116_444_736_000_000_000);
+    let mtime = meta.modified().map_or(0, crate::util::to_filetime);
     (attrs, if meta.is_dir() { 0 } else { meta.len() }, mtime)
+}
+
+/// Whether an entry is a symbolic link to a folder outside Windows, where its own metadata (not
+/// followed) does not say so. On Windows such a link is a folder reparse point.
+#[cfg(not(windows))]
+fn links_to_folder(meta: &std::fs::Metadata, path: &Path) -> bool {
+    meta.file_type().is_symlink() && std::fs::metadata(path).is_ok_and(|m| m.is_dir())
+}
+
+#[cfg(windows)]
+fn links_to_folder(_: &std::fs::Metadata, _: &Path) -> bool {
+    false
 }
 
 #[cfg(test)]
@@ -224,7 +290,7 @@ mod tests {
 
     #[test]
     fn walks_a_directory_tree() {
-        let root = std::env::temp_dir().join(format!("filecraft-walk-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("anything-walk-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("a").join("b")).unwrap();
         std::fs::write(root.join("a").join("one.txt"), "hello").unwrap();
@@ -237,7 +303,7 @@ mod tests {
         assert_eq!(v.len(), 4);
         assert_eq!(skipped.load(Ordering::Relaxed), 0);
         let two = v.by_name.iter().copied().find(|&i| v.name(i) == "two.rs").unwrap();
-        assert_eq!(v.full_path(two), r"T:\a\b\two.rs");
+        assert_eq!(v.full_path(two), crate::util::native(r"T:\a\b\two.rs"));
         let a = v.by_name.iter().copied().find(|&i| v.name(i) == "a").unwrap();
         assert_eq!(v.entry(a).size, 17);
     }
@@ -247,7 +313,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn trailing_dot_folders_are_walked_themselves() {
-        let plain = std::env::temp_dir().join(format!("filecraft-walk-dots-{}", std::process::id()));
+        let plain = std::env::temp_dir().join(format!("anything-walk-dots-{}", std::process::id()));
         let root = crate::util::fs_path(&plain.to_string_lossy());
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("sub.")).unwrap();
@@ -276,7 +342,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn reparse_folders_are_counted() {
-        let root = std::env::temp_dir().join(format!("filecraft-walk-junction-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("anything-walk-junction-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("real")).unwrap();
         std::fs::write(root.join("real").join("file.txt"), "").unwrap();
@@ -300,6 +366,26 @@ mod tests {
         assert_eq!(skipped.load(Ordering::Relaxed), 0);
     }
 
+    /// A symbolic link to a folder is listed but not entered, and counted like a junction on
+    /// Windows. It used to be left out of the count, so the index looked complete.
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_folders_are_counted() {
+        let root = std::env::temp_dir().join(format!("anything-walk-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("real")).unwrap();
+        std::fs::write(root.join("real").join("file.txt"), "").unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join("link")).unwrap();
+
+        let (skipped, not_followed) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let v = walk_volume('T', &root, &AtomicUsize::new(0), &skipped, &not_followed, &AtomicBool::new(false)).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(v.len(), 3);
+        assert_eq!(not_followed.load(Ordering::Relaxed), 1);
+        assert_eq!(skipped.load(Ordering::Relaxed), 0);
+    }
+
     /// Runs `read_one_dir` alone and returns the batches it sent.
     fn read_alone(dir: &Path, skipped: &AtomicUsize, cancel: &AtomicBool) -> Vec<Vec<Raw>> {
         read_alone_from(dir, 1, skipped, cancel).0
@@ -314,6 +400,8 @@ mod tests {
             skipped,
             not_followed: &AtomicUsize::new(0),
             cancel,
+            #[cfg(unix)]
+            visited: Default::default(),
         };
         let (work_tx, _work_rx) = unbounded();
         let (out_tx, out_rx) = unbounded();
@@ -326,7 +414,7 @@ mod tests {
     /// entries; it now stops at the last valid id and the walk fails.
     #[test]
     fn ids_never_wrap_to_the_root() {
-        let dir = std::env::temp_dir().join(format!("filecraft-walk-ids-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("anything-walk-ids-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         for i in 0..5 {
@@ -360,7 +448,7 @@ mod tests {
     #[test]
     fn invalid_unicode_names_are_counted_and_not_entered() {
         use std::os::windows::ffi::OsStringExt;
-        let dir = std::env::temp_dir().join(format!("filecraft-walk-lossy-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("anything-walk-lossy-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let bad = dir.join(std::ffi::OsString::from_wide(&[0x61, 0xD800]));
         std::fs::create_dir_all(&bad).unwrap();
@@ -374,6 +462,8 @@ mod tests {
             skipped: &skipped,
             not_followed: &not_followed,
             cancel: &AtomicBool::new(false),
+            #[cfg(unix)]
+            visited: Default::default(),
         };
         let (out_tx, out_rx) = unbounded();
         read_one_dir(&dir, 0, &shared, &mut Vec::new(), &tx, &out_tx);
@@ -388,11 +478,47 @@ mod tests {
         assert!(rx.try_recv().is_err());
     }
 
+    /// On Unix a name that is not UTF-8 was indexed as `?`, a real name there: opening or
+    /// editing it reached the file actually named `?`. It is now left out and counted.
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_names_are_left_out() {
+        use std::os::unix::ffi::OsStringExt;
+        let dir = std::env::temp_dir().join(format!("anything-walk-non-utf8-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Some file systems (macOS APFS) refuse such names: nothing to test there.
+        if std::fs::write(dir.join(std::ffi::OsString::from_vec(b"a\xFF".to_vec())), "").is_err() {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        std::fs::write(dir.join("?"), "").unwrap();
+        let (skipped, not_followed) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let (tx, _rx) = unbounded();
+        let shared = Shared {
+            next_id: AtomicU32::new(1),
+            out_of_ids: AtomicBool::new(false),
+            pending: AtomicUsize::new(1),
+            skipped: &skipped,
+            not_followed: &not_followed,
+            cancel: &AtomicBool::new(false),
+            visited: Default::default(),
+        };
+        let (out_tx, out_rx) = unbounded();
+        read_one_dir(&dir, 0, &shared, &mut Vec::new(), &tx, &out_tx);
+        drop(out_tx);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let names: Vec<String> = out_rx.iter().flatten().map(|r| r.name).collect();
+        assert_eq!(names, ["?"], "only the file really named `?`");
+        assert_eq!(skipped.load(Ordering::Relaxed), 1);
+    }
+
     /// MIN-02: unreadable folders are counted instead of silently missing.
     #[test]
     fn unreadable_folders_are_counted() {
         let skipped = AtomicUsize::new(0);
-        let missing = std::env::temp_dir().join(format!("filecraft-walk-missing-{}", std::process::id()));
+        let missing = std::env::temp_dir().join(format!("anything-walk-missing-{}", std::process::id()));
         assert!(read_alone(&missing, &skipped, &AtomicBool::new(false)).is_empty());
         assert_eq!(skipped.load(Ordering::Relaxed), 1);
     }
@@ -401,7 +527,7 @@ mod tests {
     /// listing part-way instead of after the whole folder.
     #[test]
     fn big_folders_are_streamed_and_cancellable() {
-        let dir = std::env::temp_dir().join(format!("filecraft-walk-big-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("anything-walk-big-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         for i in 0..3 * BATCH + 1 {
@@ -425,18 +551,18 @@ mod bench {
     use crate::search::{Query, SearchOptions, Sort, search};
     use std::sync::Arc;
 
-    /// `FILECRAFT_BENCH_ROOT=D:\ cargo test --release bench_real_drive -- --ignored --nocapture`
+    /// `ANYTHING_BENCH_ROOT=D:\ cargo test --release bench_real_drive -- --ignored --nocapture`
     #[test]
     #[ignore]
     fn bench_real_drive() {
-        let root = std::env::var("FILECRAFT_BENCH_ROOT").unwrap_or_else(|_| r"D:\".into());
+        let root = std::env::var("ANYTHING_BENCH_ROOT").unwrap_or_else(|_| r"D:\".into());
         let letter = root.chars().next().unwrap().to_ascii_uppercase();
         let t = Instant::now();
         let v = walk_volume(letter, Path::new(&root), &AtomicUsize::new(0), &AtomicUsize::new(0), &AtomicUsize::new(0), &AtomicBool::new(false))
             .unwrap();
         eprintln!("walk: {} entries in {:.2?} (build incl. sorting {:.2?})", v.len(), t.elapsed(), v.build_time);
 
-        let path = std::env::temp_dir().join("filecraft-bench.idx");
+        let path = std::env::temp_dir().join("anything-bench.idx");
         let t = Instant::now();
         v.save(&path).unwrap();
         let size = std::fs::metadata(&path).unwrap().len();

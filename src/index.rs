@@ -1,6 +1,7 @@
 //! In-memory file index: one [`VolumeIndex`] per drive, stored as compact arrays so that
 //! millions of entries can be scanned per keystroke.
 
+use crate::util::{SEP, volume_name};
 use std::cmp::Ordering;
 use std::fs;
 use std::io::{self, BufWriter, Read, Write};
@@ -8,6 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+/// Live updates follow the drive's changes on Windows only.
+#[cfg(windows)]
 pub mod patch;
 
 /// Parent value of a volume's root entry.
@@ -21,11 +24,15 @@ pub const ATTR_REPARSE_POINT: u32 = 0x400;
 /// Path depth that [`VolumeIndex::write_path`] handles without allocating.
 const CHAIN_STACK: usize = 512;
 
-/// `idx` and its ancestors up to, but not including, the root. The count bound only matters if
-/// the links were corrupt; it stops a loop rather than truncating a valid path.
+/// `idx` and its ancestors up to, but not including, the root. A chain detached from the root
+/// (it reaches an entry with no parent, such as a slot `VolumeBuilder::set` never filled) ends
+/// at that entry, as it does in `write_path`'s first loop. The count bound only matters if the
+/// links were corrupt; it stops a loop rather than truncating a valid path.
 fn ancestors(entries: &[Entry], idx: u32) -> impl Iterator<Item = u32> + '_ {
-    std::iter::successors(Some(idx), |&i| Some(entries[i as usize].parent))
-        .take_while(|&i| i != 0 && i != NONE)
+    // `successors` computes the next item as it yields the current one, so the parent of every
+    // yielded id is looked up, including `NONE`, which `get` turns into the end.
+    std::iter::successors(Some(idx), |&i| entries.get(i as usize).map(|e| e.parent))
+        .take_while(|&i| i != 0 && (i as usize) < entries.len())
         .take(entries.len())
 }
 
@@ -71,6 +78,10 @@ impl Source {
 #[derive(Clone)]
 pub struct VolumeIndex {
     pub letter: char,
+    /// Which volume the index was built from (its serial number; on Linux and macOS the root's
+    /// device), 0 if unknown. A cache is only used for the volume it was built from, not for
+    /// another one that now has the same letter.
+    pub volume_id: u64,
     pub source: Source,
     /// When the scan this index comes from started; live updates (see [`patch`]) keep it.
     pub built_at: SystemTime,
@@ -84,6 +95,7 @@ pub struct VolumeIndex {
     pub by_size: Vec<u32>,
     pub by_date: Vec<u32>,
     /// Bytes of the name arenas that no entry uses any more (renamed or removed by live updates).
+    #[cfg_attr(not(windows), allow(dead_code))]
     dead_name_bytes: usize,
 }
 
@@ -116,7 +128,8 @@ impl VolumeIndex {
     }
 
     /// Appends the full path of `idx` (e.g. `C:\Users\me\file.txt`) to `buf`, however deep.
-    /// Parent links are acyclic and end at the root (checked when a cache is loaded).
+    /// Parent links are acyclic and end at the root (checked when a cache is loaded); a chain
+    /// detached from the root is written from its topmost entry, however deep.
     pub fn write_path(&self, idx: u32, buf: &mut String, lowercase: bool) {
         let mut stack = [0u32; CHAIN_STACK];
         let mut depth = 0;
@@ -133,13 +146,15 @@ impl VolumeIndex {
             heap.extend(ancestors(&self.entries, cur));
         }
         let chain = if heap.is_empty() { &stack[..depth] } else { &heap[..] };
-        buf.push(if lowercase { self.letter.to_ascii_lowercase() } else { self.letter });
-        buf.push(':');
+        if cfg!(windows) {
+            buf.push(if lowercase { self.letter.to_ascii_lowercase() } else { self.letter });
+            buf.push(':');
+        }
         if chain.is_empty() {
-            buf.push('\\');
+            buf.push(SEP);
         }
         for &id in chain.iter().rev() {
-            buf.push('\\');
+            buf.push(SEP);
             buf.push_str(if lowercase { self.lower_name(id) } else { self.name(id) });
         }
     }
@@ -236,8 +251,7 @@ impl VolumeBuilder {
             arena_limit: u32::MAX as usize,
             full: false,
         };
-        let root = format!("{letter}:");
-        b.push(&root, NONE, ATTR_DIRECTORY, 0, 0);
+        b.push(&volume_name(letter), NONE, ATTR_DIRECTORY, 0, 0);
         b
     }
 
@@ -245,6 +259,8 @@ impl VolumeBuilder {
         self.entries.len()
     }
 
+    /// Only the NTFS reader knows its entry count up front, and it runs on Windows only.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn reserve(&mut self, entries: usize) {
         self.entries.reserve(entries);
         self.names.reserve(entries * 16);
@@ -316,8 +332,10 @@ impl VolumeBuilder {
 
         // One sort at a time: each already uses every core, and running them side by side
         // multiplied the threads and the merge buffers by four.
+        // Equal names are ordered by folder, so live updates find a folder's child by binary
+        // search however many items share its name.
         let mut by_name = ids.clone();
-        par_sort_by(&mut by_name, |&a, &b| lower_of(a).cmp(lower_of(b)).then(a.cmp(&b)));
+        par_sort_by(&mut by_name, |&a, &b| by_name_order(entries, &lower_of, a, b));
         let mut by_path = ids.clone();
         {
             let rank = directory_ranks(entries, &lower_of);
@@ -334,6 +352,7 @@ impl VolumeBuilder {
 
         VolumeIndex {
             letter: self.letter,
+            volume_id: 0,
             source,
             built_at: SystemTime::now(),
             build_time,
@@ -350,11 +369,13 @@ impl VolumeBuilder {
 }
 
 /// Whether `name` can be one component of a path: not empty, `.` or `..`, and without a separator,
-/// `:` or NUL. The folder scan never lists anything else, and the NTFS reader substitutes such
-/// names. A cache holding one would make a displayed name stand for a different path (FC-17):
-/// `x:y` in a folder names the stream `y` of the sibling file `x`, even through a `\\?\` path.
+/// `:` (on Windows) or NUL. The folder scan never lists anything else, and the NTFS reader
+/// substitutes such names. A cache holding one would make a displayed name stand for a different
+/// path (FC-17): `x:y` in a folder names the stream `y` of the sibling file `x`, even through a
+/// `\\?\` path. Elsewhere `\` and `:` are ordinary characters of file names.
 pub fn valid_name(name: &str) -> bool {
-    !name.is_empty() && name != "." && name != ".." && !name.contains(['\\', '/', ':', '\0'])
+    let forbidden: &[char] = if cfg!(windows) { &['\\', '/', ':', '\0'] } else { &['/', '\0'] };
+    !name.is_empty() && name != "." && name != ".." && !name.contains(forbidden)
 }
 
 /// The `len` bytes at `off` in a name arena, if they lie inside it on character boundaries.
@@ -372,8 +393,17 @@ struct StoredName {
     lower_len: u16,
 }
 
-/// The lowercase form stored for `name` (see [`store_name`]): what searches match and live
-/// updates look names up by. Cut to `u16::MAX` bytes on a character boundary.
+/// The name order: lowercase name, then parent folder, then id.
+fn by_name_order<'a>(entries: &[Entry], lower_of: &impl Fn(u32) -> &'a str, a: u32, b: u32) -> Ordering {
+    lower_of(a)
+        .cmp(lower_of(b))
+        .then(entries[a as usize].parent.cmp(&entries[b as usize].parent))
+        .then(a.cmp(&b))
+}
+
+/// The lowercase form [`store_name`] stores for `name`, which live updates look names up by.
+/// Cut to `u16::MAX` bytes on a character boundary.
+#[cfg(windows)]
 fn lower_key(name: &str) -> std::borrow::Cow<'_, str> {
     use std::borrow::Cow;
     let name = truncate_name(name);
@@ -395,23 +425,30 @@ fn lower_key(name: &str) -> std::borrow::Cow<'_, str> {
     Cow::Owned(lowered[..end].to_owned())
 }
 
-/// Appends `name` (truncated) and its [`lower_key`] to the arenas, or returns `None`, leaving them
-/// as they were, when either would grow past `limit` bytes.
+/// Appends `name` (truncated) and its lowercase form to the arenas, or returns `None`, leaving
+/// them as they were, when either would grow past `limit` bytes.
 fn store_name(names: &mut String, lower: &mut String, limit: usize, name: &str) -> Option<StoredName> {
     let name = truncate_name(name);
-    let lowered = lower_key(name);
-    if names.len() + name.len() > limit || lower.len() + lowered.len() > limit {
+    // ASCII names (nearly all) are lowercased in place, without allocating; others may change
+    // length.
+    let lowered = (!name.is_ascii()).then(|| name.to_lowercase());
+    let lowered_len = lowered.as_ref().map_or(name.len(), String::len);
+    if names.len() + name.len() > limit || lower.len() + lowered_len > limit {
         return None;
     }
-    let stored = StoredName {
-        name_off: names.len() as u32,
-        name_len: name.len() as u16,
-        lower_off: lower.len() as u32,
-        lower_len: lowered.len() as u16,
-    };
+    let name_off = names.len() as u32;
     names.push_str(name);
-    lower.push_str(&lowered);
-    Some(stored)
+    let lower_off = lower.len() as u32;
+    match &lowered {
+        Some(l) => lower.push_str(l),
+        None => lower.extend(name.bytes().map(|b| b.to_ascii_lowercase() as char)),
+    }
+    // Lowercasing can lengthen a name; cut on a character boundary so the range stays valid.
+    let mut lower_end = lower.len().min(lower_off as usize + u16::MAX as usize);
+    while !lower.is_char_boundary(lower_end) {
+        lower_end -= 1;
+    }
+    Some(StoredName { name_off, name_len: name.len() as u16, lower_off, lower_len: (lower_end - lower_off as usize) as u16 })
 }
 
 fn truncate_name(name: &str) -> &str {
@@ -597,7 +634,8 @@ where
 
 // ─── Disk cache ─────────────────────────────────────────────────────────────
 
-const CACHE_MAGIC: &[u8; 8] = b"FFSIDX\0\x02";
+/// Version 4 orders equal names by folder (see [`by_name_order`]).
+const CACHE_MAGIC: &[u8; 8] = b"FFSIDX\0\x04";
 /// Largest cache file that is read: about 40 million entries at roughly 100 bytes each.
 const MAX_CACHE_BYTES: u64 = 4 << 30;
 /// Most entries a cache may hold, the NTFS reader's record limit. The file size alone allowed
@@ -606,11 +644,26 @@ const MAX_CACHE_ENTRIES: usize = 64 << 20;
 /// Serialized size of one [`Entry`].
 const ENTRY_BYTES: usize = 36;
 
+/// `%LOCALAPPDATA%\Anything` on Windows, `~/Library/Caches/Anything` on macOS, elsewhere
+/// `$XDG_CACHE_HOME/anything`, by default `~/.cache/anything`, rather than the shared temporary
+/// folder other users can write to.
 pub fn data_dir() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("FileCraft")
+    #[cfg(windows)]
+    let (base, name) = (std::env::var_os("LOCALAPPDATA").map(PathBuf::from), "Anything");
+    #[cfg(target_os = "macos")]
+    let (base, name) = (
+        std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Library").join("Caches")),
+        "Anything",
+    );
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let (base, name) = (
+        std::env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache"))),
+        "anything",
+    );
+    base.unwrap_or_else(std::env::temp_dir).join(name)
 }
 
 /// Creates `dir` if needed and checks that neither it nor any of its ancestors inside
@@ -618,22 +671,60 @@ pub fn data_dir() -> PathBuf {
 /// by unelevated code of the same user, which could otherwise aim an elevated instance's cache
 /// writes, staging cleanup and backups at a protected folder (FC-18).
 pub fn ensure_own_dir(dir: &Path) -> io::Result<()> {
-    fs::create_dir_all(dir)?;
-    let base = data_dir();
-    let mut cur = Some(dir);
-    let mut first = true;
-    while let Some(d) = cur {
-        if !first && !d.starts_with(&base) {
-            break;
-        }
-        first = false;
-        if is_reparse_point(&fs::symlink_metadata(d)?) {
+    ensure_own_dir_in(dir, &data_dir())
+}
+
+/// Deletes `dir` and everything in it, after the same checks as [`ensure_own_dir`] but without
+/// creating anything: a junction on it or on a folder above it inside [`data_dir`] would
+/// otherwise make the deletion empty the junction's target (FC-18). A missing folder is fine.
+pub fn remove_own_dir(dir: &Path) -> io::Result<()> {
+    remove_own_dir_in(dir, &data_dir())
+}
+
+fn remove_own_dir_in(dir: &Path, base: &Path) -> io::Result<()> {
+    match check_own_dir_in(dir, base, false) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        checked => checked.and_then(|()| fs::remove_dir_all(dir)),
+    }
+}
+
+/// [`ensure_own_dir`] with the data folder `base`.
+fn ensure_own_dir_in(dir: &Path, base: &Path) -> io::Result<()> {
+    check_own_dir_in(dir, base, true)
+}
+
+/// Checks `dir` and its ancestors inside `base` from the outermost down. With `create`, each
+/// missing one is created only once its parent passed, so nothing is ever created through a link
+/// (creating `dir` first made its missing folders inside the link's target); without, a missing
+/// one is a `NotFound` error.
+fn check_own_dir_in(dir: &Path, base: &Path, create: bool) -> io::Result<()> {
+    let chain: Vec<&Path> = std::iter::once(dir).chain(dir.ancestors().skip(1).take_while(|d| d.starts_with(base))).collect();
+    // The folders above the checked ones (such as `%LOCALAPPDATA%`) are not Anything's.
+    if create && let Some(above) = chain.last().and_then(|d| d.parent()) {
+        fs::create_dir_all(above)?;
+    }
+    for d in chain.into_iter().rev() {
+        let meta = match fs::symlink_metadata(d) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound && create => {
+                if let Err(e) = fs::create_dir(d)
+                    && e.kind() != io::ErrorKind::AlreadyExists
+                {
+                    return Err(e);
+                }
+                // Checked again: something else may have created it first.
+                fs::symlink_metadata(d)?
+            }
+            meta => meta?,
+        };
+        if is_reparse_point(&meta) {
             return Err(io::Error::other(format!(
-                "{} is a link or junction; FileCraft does not write through it",
+                "{} is a link or junction; Anything does not write through it",
                 d.display()
             )));
         }
-        cur = d.parent();
+        if !meta.is_dir() {
+            return Err(io::Error::other(format!("{} is not a folder", d.display())));
+        }
     }
     Ok(())
 }
@@ -651,7 +742,8 @@ fn is_reparse_point(meta: &fs::Metadata) -> bool {
 }
 
 pub fn cache_path(letter: char) -> PathBuf {
-    data_dir().join("index").join(format!("{letter}.idx"))
+    let file = if cfg!(windows) { format!("{letter}.idx") } else { String::from("root.idx") };
+    data_dir().join("index").join(file)
 }
 
 /// Serializes the check-then-rename step of saves in this process.
@@ -676,6 +768,10 @@ impl VolumeIndex {
         if self.entries.len() > MAX_CACHE_ENTRIES {
             return Err(io::Error::other("the drive has too many entries to cache (over 64 Mi)"));
         }
+        // Long names can push a cache past the size loading accepts with fewer entries.
+        if self.serialized_len() > MAX_CACHE_BYTES {
+            return Err(io::Error::other("the drive's index is too large to cache (over 4 GiB)"));
+        }
         let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
         ensure_own_dir(dir)?;
         let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
@@ -683,7 +779,7 @@ impl VolumeIndex {
         let (tmp, file) = create_staging(dir, &stem)?;
         let result = self.write_to(file).and_then(|()| {
             let _one_at_a_time = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            if superseded() || cached_build_secs(path).is_some_and(|secs| secs > self.built_secs()) {
+            if superseded() || cached_build_secs(path, self.volume_id).is_some_and(|secs| secs > self.built_secs()) {
                 return Ok(false);
             }
             fs::rename(&tmp, path).map(|()| true)
@@ -704,11 +800,31 @@ impl VolumeIndex {
         w.into_inner().map_err(|e| e.into_error())?.sync_all()
     }
 
+    /// How many bytes [`VolumeIndex::serialize`] writes, without writing them: the NTFS helper
+    /// sends the length first and then streams the index, instead of holding a second copy.
+    pub fn serialized_len(&self) -> u64 {
+        let orders: u64 = [&self.by_name, &self.by_path, &self.by_size, &self.by_date].iter().map(|o| 8 + 4 * o.len() as u64).sum();
+        CACHE_MAGIC.len() as u64
+            + 4
+            + 8
+            + 1
+            + 8
+            + 8
+            + 8
+            + self.names.len() as u64
+            + 8
+            + self.lower.len() as u64
+            + 8
+            + self.entries.len() as u64 * ENTRY_BYTES as u64
+            + orders
+    }
+
     /// Writes the index in the cache format (also sent by the NTFS helper, see `mft_helper`).
     pub fn serialize(&self, w: &mut impl Write) -> io::Result<()> {
         {
             w.write_all(CACHE_MAGIC)?;
             w.write_all(&(self.letter as u32).to_le_bytes())?;
+            w.write_all(&self.volume_id.to_le_bytes())?;
             w.write_all(&[matches!(self.source, Source::Mft) as u8])?;
             w.write_all(&self.built_secs().to_le_bytes())?;
             w.write_all(&(self.build_time.as_millis() as u64).to_le_bytes())?;
@@ -770,6 +886,7 @@ impl VolumeIndex {
         if char::from_u32(r.u32()?) != Some(letter) {
             return Err(invalid("cache belongs to another drive"));
         }
+        let volume_id = r.u64()?;
         let source = match r.u8()? {
             0 => Source::Walk,
             1 => Source::Mft,
@@ -846,6 +963,7 @@ impl VolumeIndex {
         let by_name = orders.pop().unwrap();
         Ok(VolumeIndex {
             letter,
+            volume_id,
             source,
             built_at,
             build_time,
@@ -879,7 +997,7 @@ fn check_orders(entries: &[Entry], lower: &str, by_name: &[u32], by_path: &[u32]
     let by_lower = |a: u32, b: u32| lower_of(a).cmp(lower_of(b)).then(a.cmp(&b));
     let increasing = |order: &[u32], cmp: &dyn Fn(u32, u32) -> Ordering| order.windows(2).all(|w| cmp(w[0], w[1]) == Ordering::Less);
 
-    let sorted = increasing(by_name, &by_lower)
+    let sorted = increasing(by_name, &|a, b| by_name_order(entries, &lower_of, a, b))
         && increasing(by_size, &|a, b| entries[a as usize].size.cmp(&entries[b as usize].size).then(a.cmp(&b)))
         && increasing(by_date, &|a, b| entries[a as usize].mtime.cmp(&entries[b as usize].mtime).then(a.cmp(&b)));
     if !sorted {
@@ -934,13 +1052,16 @@ fn remove_stale_staging(dir: &Path, stem: &str) {
     }
 }
 
-/// Build time (seconds since 1970) recorded in the cache at `path`, if it is a FileCraft cache.
+/// Build time (seconds since 1970) recorded in the cache at `path`, if it is an Anything cache.
 /// A stamp further ahead of the clock than [`CLOCK_SKEW_SECS`] is not a newer snapshot (clock
 /// skew or corruption), so it is reported as absent and cannot block the save (FC-11).
-fn cached_build_secs(path: &Path) -> Option<u64> {
-    let mut header = [0u8; 21];
+/// Only a cache of the same volume counts: one left by another volume that had this letter is
+/// not a newer snapshot of this one.
+fn cached_build_secs(path: &Path, volume_id: u64) -> Option<u64> {
+    let mut header = [0u8; 29];
     fs::File::open(path).ok()?.read_exact(&mut header).ok()?;
-    let secs = (&header[..8] == CACHE_MAGIC).then(|| u64::from_le_bytes(header[13..21].try_into().unwrap()))?;
+    let same = &header[..8] == CACHE_MAGIC && u64::from_le_bytes(header[12..20].try_into().unwrap()) == volume_id;
+    let secs = same.then(|| u64::from_le_bytes(header[21..29].try_into().unwrap()))?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
     (secs <= now.saturating_add(CLOCK_SKEW_SECS)).then_some(secs)
 }
@@ -1035,6 +1156,7 @@ impl<'a> Reader<'a> {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use crate::util::native;
 
     /// C:\ with: docs\ (readme.md 100, Notes.TXT 50), src\main.rs 300, big.bin 1000
     pub fn sample() -> VolumeIndex {
@@ -1057,9 +1179,9 @@ pub mod tests {
         let v = sample();
         assert_eq!(v.len(), 6);
         let main = v.by_name.iter().copied().find(|&i| v.name(i) == "main.rs").unwrap();
-        assert_eq!(v.full_path(main), r"C:\src\main.rs");
-        assert_eq!(v.parent_path(main), r"C:\src");
-        assert_eq!(v.full_path(0), r"C:\");
+        assert_eq!(v.full_path(main), native(r"C:\src\main.rs"));
+        assert_eq!(v.parent_path(main), native(r"C:\src"));
+        assert_eq!(v.full_path(0), native(r"C:\"));
 
         let docs = v.by_name.iter().copied().find(|&i| v.name(i) == "docs").unwrap();
         assert_eq!(v.entry(docs).size, 150);
@@ -1088,12 +1210,12 @@ pub mod tests {
     #[test]
     fn name_arena_overflow_is_reported() {
         let mut b = VolumeBuilder::new('C');
-        b.arena_limit = 11; // "C:" (2 bytes) is already stored
+        b.arena_limit = b.names.len() + 9; // the root's name is already stored
         b.push("abcde", 0, 0, 1, 0);
         assert!(b.check_capacity().is_ok());
         b.push("fghij", 0, 0, 1, 0);
         assert!(b.check_capacity().is_err());
-        assert!(b.names.len() <= 11 && b.lower.len() <= 11);
+        assert!(b.names.len() <= b.arena_limit && b.lower.len() <= b.arena_limit);
     }
 
     /// FC-12: folder sizes and path ranks used to cost O(depth) per entry (quadratic on a deep
@@ -1157,22 +1279,28 @@ pub mod tests {
     #[test]
     fn cache_round_trip() {
         let v = sample();
-        let path = std::env::temp_dir().join(format!("filecraft-test-{}.idx", std::process::id()));
+        let path = std::env::temp_dir().join(format!("anything-test-{}.idx", std::process::id()));
         v.save(&path).unwrap();
         let loaded = VolumeIndex::load(&path, 'C').unwrap();
         let _ = fs::remove_file(&path);
         assert_eq!(loaded.letter, 'C');
         assert_eq!(names(&loaded, &loaded.by_path), names(&v, &v.by_path));
         let main = loaded.by_name[2];
-        assert_eq!(loaded.full_path(main), r"C:\src\main.rs");
+        assert_eq!(loaded.full_path(main), native(r"C:\src\main.rs"));
         assert_eq!(loaded.entry(main).size, 300);
+    }
+
+    #[test]
+    fn serialized_len_matches_what_serialize_writes() {
+        let v = sample();
+        assert_eq!(v.serialized_len(), cache_bytes(&v).len() as u64);
     }
 
     fn cache_bytes(v: &VolumeIndex) -> Vec<u8> {
         // Tests run in parallel, so every call gets its own file.
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("filecraft-test-bytes-{}-{n}.idx", std::process::id()));
+        let path = std::env::temp_dir().join(format!("anything-test-bytes-{}-{n}.idx", std::process::id()));
         v.save(&path).unwrap();
         let bytes = fs::read(&path).unwrap();
         let _ = fs::remove_file(&path);
@@ -1181,7 +1309,7 @@ pub mod tests {
 
     /// Loads `bytes` as a cache of drive `letter` and returns the error it must produce.
     fn load_error(label: &str, bytes: &[u8], letter: char) -> io::Error {
-        let path = std::env::temp_dir().join(format!("filecraft-test-{label}-{}.idx", std::process::id()));
+        let path = std::env::temp_dir().join(format!("anything-test-{label}-{}.idx", std::process::id()));
         fs::write(&path, bytes).unwrap();
         let result = VolumeIndex::load(&path, letter);
         let _ = fs::remove_file(&path);
@@ -1215,32 +1343,93 @@ pub mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// With the data folder itself a junction, its missing `index` subfolder was created inside
+    /// the junction's target before the junction was found and the save refused.
+    #[cfg(windows)]
+    #[test]
+    fn missing_folders_are_not_created_through_a_junction() {
+        let dir = cache_dir("junction-base");
+        let target = dir.join("target");
+        fs::create_dir_all(&target).unwrap();
+        let base = dir.join("Anything");
+        junction(&base, &target);
+
+        let err = ensure_own_dir_in(&base.join("index"), &base).unwrap_err();
+        assert!(err.to_string().contains("link or junction"), "{err}");
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
+        fs::remove_dir(&base).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// "Delete cached indexes" removed `<data folder>\index` through a junction on the data
+    /// folder, emptying the junction's target.
+    #[cfg(windows)]
+    #[test]
+    fn cache_deletion_does_not_follow_a_junction() {
+        let dir = cache_dir("junction-remove");
+        let target = dir.join("target");
+        fs::create_dir_all(target.join("index")).unwrap();
+        fs::write(target.join("index").join("keep.txt"), b"x").unwrap();
+        let base = dir.join("Anything");
+        junction(&base, &target);
+
+        let err = remove_own_dir_in(&base.join("index"), &base).unwrap_err();
+        assert!(err.to_string().contains("link or junction"), "{err}");
+        assert!(target.join("index").join("keep.txt").exists());
+        fs::remove_dir(&base).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A real cache folder is deleted; a missing one is not an error and is not created.
+    #[test]
+    fn cache_deletion_removes_own_folder() {
+        let dir = cache_dir("own-remove");
+        let base = dir.join("Anything");
+        fs::create_dir_all(base.join("index")).unwrap();
+        fs::write(base.join("index").join("C.idx"), b"x").unwrap();
+        remove_own_dir_in(&base.join("index"), &base).unwrap();
+        assert!(!base.join("index").exists());
+        fs::remove_dir_all(&base).unwrap();
+        remove_own_dir_in(&base.join("index"), &base).unwrap();
+        assert!(!base.exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Missing folders of the chain are created, outermost first.
+    #[test]
+    fn missing_data_folders_are_created() {
+        let dir = cache_dir("data-folders");
+        let base = dir.join("Anything");
+        ensure_own_dir_in(&base.join("index"), &base).unwrap();
+        assert!(base.join("index").is_dir());
+        ensure_own_dir_in(&base.join("index"), &base).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// FC-17: a cache entry whose name is a path (`..\..\Windows\win.ini`) or not a usable path
     /// component made a displayed name stand for a different file. Such caches are rejected.
     #[test]
     fn caches_with_path_like_names_are_rejected() {
-        for (label, bad) in [
-            ("traversal", r"..\..\Windows\win.ini"),
-            ("dotdot", ".."),
-            ("dot", "."),
-            ("empty", ""),
-            ("slash", "a/b"),
-            ("nul", "a\0b"),
-            ("stream", "notes.txt:payload"),
-        ] {
+        let mut bad_names = vec![("dotdot", ".."), ("dot", "."), ("empty", ""), ("slash", "a/b"), ("nul", "a\0b")];
+        // Elsewhere `\` and `:` are ordinary characters of file names.
+        if cfg!(windows) {
+            bad_names.extend([("traversal", r"..\..\Windows\win.ini"), ("stream", "notes.txt:payload")]);
+        }
+        for (label, bad) in bad_names {
             let mut b = VolumeBuilder::new('C');
             let dir = b.push("Public", 0, ATTR_DIRECTORY, 0, 0);
             b.push(bad, dir, 0, 1, 0);
             load_error(&format!("name-{label}"), &cache_bytes(&b.finish(Source::Walk, Duration::ZERO)), 'C');
         }
-        // The lowercased copy is checked too: `ab` whose lowercase name was rewritten to `a\`.
+        // The lowercased copy is checked too: `ab` whose lowercase name was rewritten to `a/`.
         let mut b = VolumeBuilder::new('C');
         b.push("ab", 0, 0, 1, 0);
         let v = b.finish(Source::Walk, Duration::ZERO);
-        let lower_at = 8 + 4 + 1 + 8 + 8 + (8 + v.names.len()) + 8;
+        // The lower arena holds the root's name (`c:`, or `/`), then `ab`.
+        let ab_at = HEADER + (8 + v.names.len()) + 8 + v.lower.len() - 2;
         let mut bytes = cache_bytes(&v);
-        assert_eq!(&bytes[lower_at..lower_at + 4], b"c:ab");
-        bytes[lower_at + 3] = b'\\';
+        assert_eq!(&bytes[ab_at..ab_at + 2], b"ab");
+        bytes[ab_at + 1] = b'/';
         load_error("lower-name", &bytes, 'C');
         // Names that are odd but valid on NTFS still load. The folder scan stores a name that is
         // not a path component as `?`, so its caches load too.
@@ -1253,7 +1442,8 @@ pub mod tests {
         v.save(&path).unwrap();
         let loaded = VolumeIndex::load(&path, 'C').unwrap();
         assert_eq!(loaded.len(), 3);
-        assert_eq!(loaded.name(3), "?");
+        // On Windows `x:y` names a stream; elsewhere a name such as `10:30 notes` is kept as is.
+        assert_eq!(loaded.name(3), if cfg!(windows) { "?" } else { "notes.txt:payload" });
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
@@ -1263,7 +1453,7 @@ pub mod tests {
     fn unsorted_cache_orders_are_rejected() {
         let v = sample();
         let good = cache_bytes(&v);
-        let entries_at = 8 + 4 + 1 + 8 + 8 + (8 + v.names.len()) + (8 + v.lower.len()) + 8;
+        let entries_at = HEADER + (8 + v.names.len()) + (8 + v.lower.len()) + 8;
         let orders_at = entries_at + v.entries.len() * ENTRY_BYTES;
         let listed = v.len();
         for (k, label) in ["name", "path", "size", "date"].iter().enumerate() {
@@ -1295,7 +1485,7 @@ pub mod tests {
     #[test]
     fn caches_with_too_many_entries_are_rejected() {
         let v = sample();
-        let count_at = 8 + 4 + 1 + 8 + 8 + (8 + v.names.len()) + (8 + v.lower.len());
+        let count_at = HEADER + (8 + v.names.len()) + (8 + v.lower.len());
         let mut bytes = cache_bytes(&v);
         assert_eq!(bytes[count_at..count_at + 8], (v.entries.len() as u64).to_le_bytes());
         bytes[count_at..count_at + 8].copy_from_slice(&(MAX_CACHE_ENTRIES as u64 + 1).to_le_bytes());
@@ -1313,11 +1503,31 @@ pub mod tests {
         load_error("overflow", &bytes, 'C');
     }
 
+    /// Bytes before the name arenas: magic, letter, volume id, source, build time, build length.
+    const HEADER: usize = 8 + 4 + 8 + 1 + 8 + 8;
+
+    /// A disk replaced by another that got the same letter: its cache belongs to the old volume
+    /// and must not block saving the new one's, which is newer only in that volume.
+    #[test]
+    fn caches_of_another_volume_do_not_count_as_newer() {
+        let path = std::env::temp_dir().join(format!("anything-test-volume-id-{}.idx", std::process::id()));
+        let mut old = sample();
+        old.volume_id = 1;
+        old.built_at = SystemTime::now();
+        old.save(&path).unwrap();
+        let mut new = sample();
+        new.volume_id = 2;
+        new.built_at = SystemTime::now() - Duration::from_secs(60);
+        assert!(new.save_unless(&path, &|| false).unwrap(), "the other volume's cache blocked the save");
+        assert_eq!(VolumeIndex::load(&path, 'C').unwrap().volume_id, 2);
+        let _ = fs::remove_file(&path);
+    }
+
     #[test]
     fn malformed_caches_are_rejected() {
         let v = sample();
         let good = cache_bytes(&v);
-        let entries_at = 8 + 4 + 1 + 8 + 8 + (8 + v.names.len()) + (8 + v.lower.len()) + 8;
+        let entries_at = HEADER + (8 + v.names.len()) + (8 + v.lower.len()) + 8;
         let entry = |i: usize| entries_at + i * ENTRY_BYTES;
         let orders_at = entry(v.entries.len());
         let patch = |at: usize, value: u32| {
@@ -1329,7 +1539,7 @@ pub mod tests {
         load_error("other-drive", &good, 'D');
         load_error("truncated", &good[..good.len() - 1], 'C');
         load_error("trailing", &[good.as_slice(), &[0]].concat(), 'C');
-        load_error("bad-source", &[&good[..12], &[7], &good[13..]].concat(), 'C');
+        load_error("bad-source", &[&good[..20], &[7], &good[21..]].concat(), 'C');
         load_error("name-range", &patch(entry(1), u32::MAX), 'C');
         load_error("parent-loop", &patch(entry(1) + 8, 1), 'C');
         load_error("root-parent", &patch(entry(0) + 8, 1), 'C');
@@ -1349,17 +1559,35 @@ pub mod tests {
         let file = b.push("victim.txt", parent, 0, 7, 0);
         let v = b.finish(Source::Walk, Duration::ZERO);
 
-        let expected = format!(r"C:{}\victim.txt", r"\d".repeat(513));
+        let expected = native(&format!(r"C:{}\victim.txt", r"\d".repeat(513)));
         assert_eq!(v.full_path(file), expected);
-        assert_eq!(v.parent_path(file), format!("C:{}", r"\d".repeat(513)));
+        assert_eq!(v.parent_path(file), native(&format!("C:{}", r"\d".repeat(513))));
         assert_eq!(v.entry(0).size, 7, "folder sizes reach the root");
         assert_eq!(v.by_path, (1..=file).collect::<Vec<_>>());
 
-        let path = std::env::temp_dir().join(format!("filecraft-test-deep-{}.idx", std::process::id()));
+        let path = std::env::temp_dir().join(format!("anything-test-deep-{}.idx", std::process::id()));
         v.save(&path).unwrap();
         let loaded = VolumeIndex::load(&path, 'C');
         let _ = fs::remove_file(&path);
         assert_eq!(loaded.unwrap().full_path(file), expected);
+    }
+
+    /// A path deeper than 512 levels whose top folder hangs off a slot that was never filled
+    /// panicked (`entries[u32::MAX]`) instead of being written from its topmost entry like a
+    /// shallow one.
+    #[test]
+    fn deep_detached_paths_do_not_panic() {
+        let path_of = |depth: u32| {
+            let mut b = VolumeBuilder::new('C');
+            // Slot 1 is never set, so it has no parent and an empty name.
+            for id in 2..2 + depth {
+                b.set(id, "d", id - 1, ATTR_DIRECTORY, 0, 0);
+            }
+            b.set(2 + depth, "f", 1 + depth, 0, 1, 0);
+            b.finish(Source::Walk, Duration::ZERO).full_path(2 + depth)
+        };
+        assert_eq!(path_of(3), native(&format!(r"C:\{}\f", r"\d".repeat(3))));
+        assert_eq!(path_of(600), native(&format!(r"C:\{}\f", r"\d".repeat(600))));
     }
 
     #[test]
@@ -1372,7 +1600,7 @@ pub mod tests {
     }
 
     fn cache_dir(label: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("filecraft-test-{label}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("anything-test-{label}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir

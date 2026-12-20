@@ -1,89 +1,165 @@
 //! Follows the changes on a drive with `ReadDirectoryChangesW`, so its index can be patched
 //! (`index::patch`) instead of going stale until the next scan. This needs no administrator
-//! rights and works on every local file system, NTFS or not.
+//! rights and works on every local file system, NTFS or not. Windows only.
 
 use crate::index::patch::{Change, Disk, Meta, Stat};
-use crossbeam_channel::{Sender, TrySendError};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
-/// What the watcher sends.
-#[derive(Debug)]
-pub enum Event {
-    /// Paths are relative to the watched folder.
-    Changes(Vec<Change>),
-    /// Changes were lost (too many at once, or the receiver fell behind): only a new scan brings
-    /// the index up to date.
-    Overflow,
-    /// Watching stopped (the drive went away, for example).
-    Failed(String),
+/// Most bytes of reported changes waiting for the receiver; more are dropped and counted as an
+/// overflow.
+const MAX_QUEUED_BYTES: usize = 8 << 20;
+
+/// What the watcher thread and its receiver share.
+#[derive(Default)]
+struct Shared {
+    stop: AtomicBool,
+    /// Changes were lost since the receiver last asked: only a new scan brings the index up to
+    /// date.
+    overflow: AtomicBool,
+    /// Bytes the changes waiting in the channel take (see [`cost`]).
+    queued: AtomicUsize,
+    /// Why watching stopped (the drive went away, for example), once it has.
+    failed: Mutex<Option<String>>,
+}
+
+/// Memory a batch of changes takes while it waits.
+fn cost(batch: &[Change]) -> usize {
+    batch
+        .iter()
+        .map(|c| {
+            std::mem::size_of::<Change>()
+                + match c {
+                    Change::Path(p) => p.len(),
+                    Change::Renamed { from, to } => from.len() + to.len(),
+                }
+        })
+        .sum()
+}
+
+/// The watcher thread's end: sends changes without ever blocking, and drops them (setting the
+/// overflow flag) once [`MAX_QUEUED_BYTES`] are waiting.
+struct Outbox {
+    events: Sender<Vec<Change>>,
+    shared: Arc<Shared>,
+    limit: usize,
+}
+
+impl Outbox {
+    fn send(&self, batch: Vec<Change>) {
+        let cost = cost(&batch);
+        if self.shared.queued.load(Ordering::Relaxed) + cost > self.limit {
+            self.overflow();
+            return;
+        }
+        self.shared.queued.fetch_add(cost, Ordering::Relaxed);
+        // The receiver lives as long as the thread: `Watcher` joins it before dropping it.
+        let _ = self.events.send(batch);
+    }
+
+    fn overflow(&self) {
+        self.shared.overflow.store(true, Ordering::Relaxed);
+    }
+
+    fn fail(&self, why: String) {
+        *self.shared.failed.lock().unwrap_or_else(|e| e.into_inner()) = Some(why);
+    }
+}
+
+/// The receiving end of an [`Outbox`].
+struct Inbox {
+    events: Receiver<Vec<Change>>,
+    shared: Arc<Shared>,
+}
+
+impl Inbox {
+    /// The next batch, waiting up to `timeout`. A watcher thread that ended without saying why
+    /// (it panicked) counts as failed, so the receiver does not wait on it for ever.
+    fn recv(&self, timeout: Duration) -> Option<Vec<Change>> {
+        match self.events.recv_timeout(timeout) {
+            Ok(batch) => {
+                self.shared.queued.fetch_sub(cost(&batch), Ordering::Relaxed);
+                Some(batch)
+            }
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => {
+                self.shared.failed.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(|| "the watcher stopped".into());
+                None
+            }
+        }
+    }
+}
+
+fn channel(limit: usize) -> (Outbox, Inbox) {
+    let (tx, rx) = unbounded();
+    let shared = Arc::new(Shared::default());
+    (Outbox { events: tx, shared: Arc::clone(&shared), limit }, Inbox { events: rx, shared })
 }
 
 /// Watches a folder and everything below it until dropped.
 pub struct Watcher {
-    stop: Arc<AtomicBool>,
+    inbox: Inbox,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Drop for Watcher {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.inbox.shared.stop.store(true, Ordering::Relaxed);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
     }
 }
 
-/// Most change batches waiting for the receiver; more are dropped and reported as an overflow.
-const QUEUED_BATCHES: usize = 4096;
-
 impl Watcher {
-    /// Starts watching `root` (normally a verbatim drive root, `\\?\X:\`), sending what changes
-    /// to `events`. Fails when the folder cannot be watched.
-    pub fn start(root: &Path, events: Sender<Event>) -> std::io::Result<Watcher> {
+    /// Starts watching `root` (normally a verbatim drive root, `\\?\X:\`). Returns once the first
+    /// read is armed, so every change made from then on is reported. Fails when the folder
+    /// cannot be watched.
+    pub fn start(root: &Path) -> std::io::Result<Watcher> {
         let dir = sys::open(root)?;
-        let stop = Arc::new(AtomicBool::new(false));
+        let (outbox, inbox) = channel(MAX_QUEUED_BYTES);
+        let (armed_tx, armed_rx) = crossbeam_channel::bounded(1);
         let thread = std::thread::Builder::new().name(format!("watch {}", root.display())).spawn({
-            let stop = Arc::clone(&stop);
             let root = root.to_path_buf();
-            move || sys::run(dir, &root, &stop, &mut Outbox { events, lost: false })
+            move || sys::run(dir, &root, &outbox, armed_tx)
         })?;
-        Ok(Watcher { stop, thread: Some(thread) })
-    }
-
-    /// The channel to pass to [`Watcher::start`].
-    pub fn channel() -> (Sender<Event>, crossbeam_channel::Receiver<Event>) {
-        crossbeam_channel::bounded(QUEUED_BATCHES)
-    }
-}
-
-/// Sends events without ever blocking the watcher: when the receiver falls behind, batches are
-/// dropped and an [`Event::Overflow`] goes out once there is room again.
-struct Outbox {
-    events: Sender<Event>,
-    lost: bool,
-}
-
-impl Outbox {
-    /// Returns false once nobody receives any more.
-    fn send(&mut self, event: Event) -> bool {
-        if self.lost {
-            match self.events.try_send(Event::Overflow) {
-                Ok(()) => self.lost = false,
-                Err(TrySendError::Full(_)) => return true,
-                Err(TrySendError::Disconnected(_)) => return false,
+        let mut watcher = Watcher { inbox, thread: Some(thread) };
+        match armed_rx.recv() {
+            Ok(Ok(())) => Ok(watcher),
+            Ok(Err(e)) => Err(e),
+            // The thread ended without a word: it panicked.
+            Err(_) => {
+                drop(watcher.thread.take().map(JoinHandle::join));
+                Err(std::io::Error::other("the watcher thread ended"))
             }
         }
-        match self.events.try_send(event) {
-            Ok(()) => true,
-            Err(TrySendError::Full(_)) => {
-                self.lost = true;
-                true
-            }
-            Err(TrySendError::Disconnected(_)) => false,
-        }
+    }
+
+    /// A watcher whose thread has already ended without a word, as one that panicked.
+    #[cfg(test)]
+    pub fn ended() -> Watcher {
+        let (_, inbox) = channel(MAX_QUEUED_BYTES);
+        Watcher { inbox, thread: None }
+    }
+
+    /// The next batch of changes, waiting up to `timeout` for one. Paths are relative to the
+    /// watched folder. Returns at once, with [`Watcher::failure`] set, once watching has ended.
+    pub fn recv(&self, timeout: Duration) -> Option<Vec<Change>> {
+        self.inbox.recv(timeout)
+    }
+
+    /// Whether changes were lost since the last call.
+    pub fn take_overflow(&self) -> bool {
+        self.inbox.shared.overflow.swap(false, Ordering::Relaxed)
+    }
+
+    /// Why watching stopped, if it has.
+    pub fn failure(&self) -> Option<String> {
+        self.inbox.shared.failed.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 }
 
@@ -100,7 +176,7 @@ fn records(buf: &[u8]) -> Vec<(u32, String)> {
     let mut at = 0usize;
     while let (Some(next), Some(action), Some(len)) = (u32_at(at), u32_at(at + 4), u32_at(at + 8)) {
         let Some(name) = buf.get(at + 12..at + 12 + len as usize) else { break };
-        let units: Vec<u16> = name.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let units: Vec<u16> = name.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
         out.push((action, String::from_utf16_lossy(&units)));
         if next == 0 {
             break;
@@ -183,15 +259,17 @@ impl Disk for LiveDisk {
     }
 }
 
-#[cfg(windows)]
 mod sys {
-    use super::{Event, Outbox, changes, records};
+    use super::{Outbox, changes, records};
+    use crossbeam_channel::Sender;
     use std::io;
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::path::Path;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use windows_sys::Win32::Foundation::{ERROR_NOTIFY_ENUM_DIR, ERROR_OPERATION_ABORTED, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
+    use std::sync::atomic::Ordering;
+    use windows_sys::Win32::Foundation::{
+        ERROR_IO_INCOMPLETE, ERROR_NOTIFY_ENUM_DIR, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_CREATION,
         FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FILE_SHARE_DELETE,
@@ -270,108 +348,167 @@ mod sys {
         }
     }
 
-    pub fn run(dir: OwnedHandle, root: &Path, stop: &AtomicBool, out: &mut Outbox) {
+    /// The `OVERLAPPED` and buffer of the reads, on the heap and only ever reached through raw
+    /// pointers: Windows writes to both while a read is outstanding, so no Rust reference to
+    /// them may exist then. Freed when dropped, which `run` only lets happen once no read is
+    /// outstanding.
+    struct Io {
+        ov: *mut OVERLAPPED,
+        buf: *mut u64,
+    }
+
+    impl Io {
+        fn new() -> Io {
+            // SAFETY: an all-zero OVERLAPPED is valid.
+            let ov = Box::into_raw(Box::new(unsafe { std::mem::zeroed::<OVERLAPPED>() }));
+            // `u64`s, so the buffer is DWORD-aligned as the function requires.
+            let buf = Box::into_raw(vec![0u64; BUFFER_BYTES / 8].into_boxed_slice()).cast::<u64>();
+            Io { ov, buf }
+        }
+    }
+
+    impl Drop for Io {
+        fn drop(&mut self) {
+            // SAFETY: both come from `Box::into_raw` in `Io::new`, with these types and length,
+            // and no read uses them any more (see `Io`).
+            unsafe {
+                drop(Box::from_raw(self.ov));
+                drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.buf, BUFFER_BYTES / 8)));
+            }
+        }
+    }
+
+    /// The result of the read started with `ov` (the bytes it wrote, or its error), once Windows
+    /// is done with `ov` and its buffer. Asks without waiting on the event, so completion is
+    /// established even when waiting on the event failed.
+    ///
+    /// # Safety
+    /// `ov` must point to the live `OVERLAPPED` of a read started on `h` whose buffer is alive.
+    unsafe fn finish(h: HANDLE, ov: *const OVERLAPPED) -> io::Result<u32> {
+        loop {
+            let mut got = 0u32;
+            // SAFETY: the caller's guarantee; not waiting (the last argument), this only reads
+            // the request's status through the pointer.
+            if unsafe { GetOverlappedResult(h, ov, &mut got, 0) } != 0 {
+                return Ok(got);
+            }
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() != Some(ERROR_IO_INCOMPLETE as i32) {
+                return Err(err);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// Cancels the read started with `ov` and returns once it has finished with its buffer.
+    ///
+    /// # Safety
+    /// As for [`finish`].
+    unsafe fn cancel(h: HANDLE, ov: *const OVERLAPPED) {
+        // SAFETY: the caller's guarantee.
+        unsafe {
+            CancelIoEx(h, ov);
+            let _ = finish(h, ov);
+        }
+    }
+
+    /// Reads changes until stopped or until watching fails. `armed` hears whether the first read
+    /// could be started.
+    pub fn run(dir: OwnedHandle, root: &Path, out: &Outbox, armed: Sender<io::Result<()>>) {
+        let mut armed = Some(armed);
+        let fail = |armed: &mut Option<Sender<io::Result<()>>>, err: io::Error| match armed.take() {
+            Some(a) => drop(a.send(Err(err))),
+            None => out.fail(err.to_string()),
+        };
         let h = dir.as_raw_handle();
         // SAFETY: null attributes and name are allowed; a manual-reset event, initially unset.
         let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
         if event.is_null() {
-            out.send(Event::Failed(io::Error::last_os_error().to_string()));
+            fail(&mut armed, io::Error::last_os_error());
             return;
         }
         // SAFETY: `event` is a valid handle that nothing else owns.
         let event = unsafe { OwnedHandle::from_raw_handle(event) };
-        // `u64`s, so the buffer is DWORD-aligned as the function requires.
-        let mut buf = vec![0u64; BUFFER_BYTES / 8];
+        // Declared after `event` and `dir`, so it is dropped before they are closed.
+        let io = Io::new();
         let filter = FILE_NOTIFY_CHANGE_FILE_NAME
             | FILE_NOTIFY_CHANGE_DIR_NAME
             | FILE_NOTIFY_CHANGE_ATTRIBUTES
             | FILE_NOTIFY_CHANGE_SIZE
             | FILE_NOTIFY_CHANGE_LAST_WRITE
             | FILE_NOTIFY_CHANGE_CREATION;
+        let stop = || out.shared.stop.load(Ordering::Relaxed);
         loop {
-            // SAFETY: an all-zero OVERLAPPED is valid.
-            let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
-            ov.hEvent = event.as_raw_handle();
+            // SAFETY: no read is outstanding, so nothing else uses `io.ov`; writing through the
+            // pointer creates no reference. An all-zero OVERLAPPED is valid.
+            unsafe { io.ov.write(OVERLAPPED { hEvent: event.as_raw_handle(), ..std::mem::zeroed() }) };
             // SAFETY: `event` is a valid event handle.
-            unsafe { ResetEvent(ov.hEvent) };
-            // SAFETY: `buf` and `ov` stay alive and unmoved until the read completes: every path
-            // below waits for completion (or cancels and then waits) before they are touched.
-            let started = unsafe {
-                ReadDirectoryChangesW(h, buf.as_mut_ptr().cast(), BUFFER_BYTES as u32, 1, filter, std::ptr::null_mut(), &mut ov, None)
-            };
+            unsafe { ResetEvent(event.as_raw_handle()) };
+            // SAFETY: `io.buf` holds `BUFFER_BYTES` bytes and `io.ov` is valid; both stay alive
+            // and are reached only through these pointers until the read completes: every path
+            // below establishes completion (`finish`, or `cancel`) before `io` can be dropped.
+            let started = unsafe { ReadDirectoryChangesW(h, io.buf.cast(), BUFFER_BYTES as u32, 1, filter, std::ptr::null_mut(), io.ov, None) };
             if started == 0 {
-                out.send(Event::Failed(io::Error::last_os_error().to_string()));
+                fail(&mut armed, io::Error::last_os_error());
                 return;
             }
-            let mut got = 0u32;
+            if let Some(a) = armed.take() {
+                let _ = a.send(Ok(()));
+            }
             loop {
-                // SAFETY: `ov.hEvent` is a valid event handle.
-                if unsafe { WaitForSingleObject(ov.hEvent, STOP_CHECK_MS) } == WAIT_OBJECT_0 {
+                // SAFETY: `event` is a valid event handle.
+                let waited = unsafe { WaitForSingleObject(event.as_raw_handle(), STOP_CHECK_MS) };
+                if waited == WAIT_OBJECT_0 {
                     break;
                 }
-                if stop.load(Ordering::Relaxed) {
-                    // SAFETY: cancels the read started above, then waits until it has finished
-                    // with `buf` and `ov`.
-                    unsafe {
-                        CancelIoEx(h, &ov);
-                        GetOverlappedResult(h, &ov, &mut got, 1);
-                    }
+                if waited != WAIT_TIMEOUT {
+                    // WAIT_FAILED: waiting again would fail again, at once, for ever.
+                    let err = io::Error::last_os_error();
+                    // SAFETY: `io.ov` belongs to the read started above, on `h`, into `io.buf`.
+                    unsafe { cancel(h, io.ov) };
+                    out.fail(err.to_string());
+                    return;
+                }
+                if stop() {
+                    // SAFETY: as above.
+                    unsafe { cancel(h, io.ov) };
                     return;
                 }
             }
-            // SAFETY: the read has completed (its event is set).
-            let ok = unsafe { GetOverlappedResult(h, &ov, &mut got, 0) };
-            if stop.load(Ordering::Relaxed) {
+            // SAFETY: as above.
+            let result = unsafe { finish(h, io.ov) };
+            if stop() {
                 return;
             }
-            if ok == 0 {
-                let err = io::Error::last_os_error();
-                match err.raw_os_error().map(|c| c as u32) {
-                    Some(ERROR_NOTIFY_ENUM_DIR) => {
-                        if !out.send(Event::Overflow) {
-                            return;
-                        }
-                        continue;
-                    }
-                    Some(ERROR_OPERATION_ABORTED) => return,
-                    _ => {
-                        out.send(Event::Failed(err.to_string()));
-                        return;
-                    }
+            let got = match result {
+                Ok(got) => got,
+                Err(err) if err.raw_os_error() == Some(ERROR_NOTIFY_ENUM_DIR as i32) => {
+                    out.overflow();
+                    continue;
                 }
-            }
+                // Anything else, cancelled reads included (nothing here cancels them unless it
+                // stops), ends watching: the job then starts it again.
+                Err(err) => {
+                    out.fail(err.to_string());
+                    return;
+                }
+            };
             if got == 0 {
                 // The changes did not fit in the buffer.
-                if !out.send(Event::Overflow) {
-                    return;
-                }
+                out.overflow();
                 continue;
             }
-            // SAFETY: the first `got` bytes of `buf` (at most its size) were written by the read;
+            // SAFETY: the read has completed, so nothing writes to the buffer while this view
+            // lives; its first `got` bytes (at most its size) were written by the read, and
             // viewing initialized `u64`s as bytes is always valid.
-            let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), (got as usize).min(BUFFER_BYTES)) };
+            let bytes = unsafe { std::slice::from_raw_parts(io.buf.cast::<u8>(), (got as usize).min(BUFFER_BYTES)) };
             let list: Vec<_> = records(bytes).into_iter().map(|(action, path)| (action, long_names(root, path))).collect();
             let found = changes(list);
-            if !found.is_empty() && !out.send(Event::Changes(found)) {
-                return;
+            if !found.is_empty() {
+                out.send(found);
             }
         }
     }
-}
-
-#[cfg(not(windows))]
-mod sys {
-    use super::Outbox;
-    use std::path::Path;
-    use std::sync::atomic::AtomicBool;
-
-    pub struct Unsupported;
-
-    pub fn open(_root: &Path) -> std::io::Result<Unsupported> {
-        Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "following changes is only supported on Windows"))
-    }
-
-    pub fn run(_dir: Unsupported, _root: &Path, _stop: &AtomicBool, _out: &mut Outbox) {}
 }
 
 #[cfg(test)]
@@ -428,31 +565,39 @@ mod tests {
         assert_eq!(got, [Change::Renamed { from: "old".into(), to: "new".into() }, p("half"), p("f"), p("lonely"), p("end")]);
     }
 
+    /// Changes beyond the byte limit are dropped and set the overflow flag, which stays set until
+    /// the receiver takes it, even when nothing else is reported after (the drive went quiet).
     #[test]
-    fn a_full_receiver_turns_into_an_overflow() {
-        let one = |p: &str| Event::Changes(vec![Change::Path(p.into())]);
-        let is = |e: Result<Event, _>, p: &str| matches!(e, Ok(Event::Changes(c)) if c == [Change::Path(p.into())]);
-        let (tx, rx) = crossbeam_channel::bounded(2);
-        let mut out = Outbox { events: tx, lost: false };
-        assert!(out.send(one("a")) && out.send(one("b")));
-        assert!(out.send(one("dropped")));
-        assert!(is(rx.try_recv(), "a") && is(rx.try_recv(), "b"));
-        assert!(out.send(one("c")));
-        assert!(matches!(rx.try_recv(), Ok(Event::Overflow)));
-        assert!(is(rx.try_recv(), "c"));
-        assert!(rx.try_recv().is_err());
-        drop(rx);
-        assert!(!out.send(Event::Overflow));
+    fn a_full_queue_sets_the_overflow_flag() {
+        let one = |p: &str| vec![Change::Path(p.into())];
+        let (out, inbox) = channel(2 * cost(&one("a")));
+        let watcher = Watcher { inbox, thread: None };
+        out.send(one("a"));
+        out.send(one("b"));
+        out.send(one("c"));
+        assert!(watcher.take_overflow());
+        assert!(!watcher.take_overflow());
+        let tick = Duration::from_millis(1);
+        assert_eq!(watcher.recv(tick), Some(one("a")));
+        assert_eq!(watcher.recv(tick), Some(one("b")));
+        assert_eq!(watcher.recv(tick), None);
+        // Taking them made room again.
+        out.send(one("d"));
+        assert_eq!(watcher.recv(tick), Some(one("d")));
+        assert!(!watcher.take_overflow());
+        assert_eq!(watcher.failure(), None);
+        out.fail("the drive went away".into());
+        assert_eq!(watcher.failure().as_deref(), Some("the drive went away"));
     }
 
-    /// Changes made on disk reach the watcher, and patching a scanned index with them gives what
-    /// a new scan gives.
-    #[cfg(windows)]
+    /// Changes made on disk right after `start` returns reach the watcher, and patching a scanned
+    /// index with them gives what a new scan gives.
     #[test]
     fn watched_changes_patch_a_scanned_index() {
+        use crate::index::patch::Deferred;
         use std::sync::atomic::AtomicUsize;
-        use std::time::{Duration, Instant};
-        let plain = std::env::temp_dir().join(format!("filecraft-watch-{}", std::process::id()));
+        use std::time::Instant;
+        let plain = std::env::temp_dir().join(format!("anything-watch-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&plain);
         std::fs::create_dir_all(plain.join("keep")).unwrap();
         std::fs::write(plain.join("keep").join("old.txt"), "old").unwrap();
@@ -463,8 +608,7 @@ mod tests {
         };
         let before = scan();
 
-        let (tx, rx) = Watcher::channel();
-        let watcher = Watcher::start(&root, tx).unwrap();
+        let watcher = Watcher::start(&root).unwrap();
         std::fs::create_dir_all(plain.join("new").join("deep")).unwrap();
         std::fs::write(plain.join("new").join("deep").join("a.txt"), "hello").unwrap();
         std::fs::write(plain.join("keep").join("old.txt"), "longer now").unwrap();
@@ -482,10 +626,10 @@ mod tests {
         let mut reported = Vec::new();
         let mut v = before.clone();
         while all(&v) != expected && Instant::now() < deadline {
-            if let Ok(Event::Changes(c)) = rx.recv_timeout(Duration::from_millis(200)) {
+            if let Some(c) = watcher.recv(Duration::from_millis(200)) {
                 reported.extend(c);
                 v = before.clone();
-                v.apply(&reported, &disk);
+                v.apply(&reported, &mut Deferred::default(), &disk);
             }
         }
         drop(watcher);

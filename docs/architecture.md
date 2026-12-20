@@ -5,8 +5,8 @@
 | `src/main.rs` | Window setup (`eframe`) and app icon; dispatches `--mft-helper` to the helper |
 | `src/app.rs` | The UI: search box, results table, preview/editor, status bar, settings, keys |
 | `src/index.rs` | `VolumeIndex` data model, builder, sort orders, folder sizes, disk cache |
-| `src/index/patch.rs` | Live updates: applies reported file system changes to a `VolumeIndex` in place |
-| `src/watch.rs` | Follows a drive's changes with `ReadDirectoryChangesW` (no admin) |
+| `src/index/patch.rs` | Live updates (Windows): applies reported file system changes to a `VolumeIndex` in place |
+| `src/watch.rs` | Follows a drive's changes with `ReadDirectoryChangesW` (Windows, no admin) |
 | `src/mft.rs` | NTFS master file table reader (administrator) |
 | `src/mft_helper.rs` | The elevated helper process that runs `mft.rs` for the unelevated window, and its pipe protocol |
 | `src/walk.rs` | Parallel directory walk (fallback, no admin) |
@@ -15,15 +15,16 @@
 | `src/quick_bar.rs` | The quick search bar: its window, its own searcher, launcher-style ranking of the hits |
 | `src/hotkey.rs` | Hotkey parsing; the background thread with the global hotkey and the tray icon |
 | `src/preview.rs` | Preview content (bounded image decoding) and inline editing (encoding, line endings, conflicts, save backups and their cleanup) |
-| `src/actions.rs` | Shell integration: open, reveal and properties (run on short-lived worker threads with COM initialised), external editor |
+| `src/actions.rs` | Shell integration: open, reveal, properties and the external editor (resolved on `PATH` and launched on short-lived worker threads with COM initialised; the properties thread handles messages until its dialog closes) |
 | `src/util.rs` | FILETIME and size formatting, local-time helpers, verbatim file-system paths (`fs_path`) and detection of names Win32 would rewrite (`win32_alias`) |
 
 ## Index layout
 
 Each drive is one immutable `VolumeIndex`, shared through `Arc` and swapped atomically when a
-re-index completes or followed changes have been applied to a copy (see Live updates below). Entries are fixed-size structs (parent id, attributes, size, FILETIME,
-offsets into two string arenas: original names and lowercased names). Entry 0 is the drive root;
-full paths are rebuilt on demand by walking parent ids, so no path strings are stored.
+re-index completes or, on Windows, when followed changes were applied to a copy (see Live
+updates below). Entries are fixed-size structs (parent id, attributes, size, FILETIME, offsets
+into two string arenas: original names and lowercased names). Entry 0 is the drive root; full
+paths are rebuilt on demand by walking parent ids, so no path strings are stored.
 
 Four sort orders (`by_name`, `by_path`, `by_size`, `by_date`) are precomputed with a parallel
 merge sort when the index is built, one after another so a build never runs more sort threads
@@ -44,17 +45,21 @@ Folder sizes are the sum of all files below them, propagated up the parent chain
   records) is put together from both. For each record it
   applies the update-sequence fixups (rejecting torn records) and parses `$STANDARD_INFORMATION`
   (mtime, attributes), `$FILE_NAME` (parent, name; Win32 names are preferred over DOS 8.3 names)
-  and the unnamed `$DATA` attribute (size). Extension records are merged into their base record.
+  and the unnamed `$DATA` attribute (size). Extension records are merged into their base record
+  when the base reference's sequence number matches the base record's; an extension stored before
+  its base is kept until the base is read.
   Only records reachable from the root (record 5) through valid parents are kept, which drops the
   NTFS metadata files and anything under `$Extend`. A parent reference is valid only when its
   sequence number matches the parent record's (the volume is read live, so a record can be reused
   meanwhile). Bad input fails closed and falls back to the
   walk:
   - geometry that is incomplete or inconsistent with the volume size;
-  - more than 64 Mi records, or record state (about 56 bytes per record) that cannot be allocated;
+  - more than 64 Mi records, or record state (about 56 bytes per record), names or hard links
+    that cannot be allocated;
   - a data run that is empty, has a negative or overflowing LCN, or ends past the volume, or a
     sparse run longer than the volume;
-  - runs that hold fewer records than `MftValidDataLength` implies;
+  - runs that hold fewer records than `MftValidDataLength` implies, or a sparse run among those
+    records (they would read as zeros and vanish with everything under them);
   - a root record (5) that was not read as a folder in use (for example a torn read of the live
     volume), since nothing would be reachable and the index would look empty but complete.
 
@@ -71,69 +76,134 @@ Folder sizes are the sum of all files below them, propagated up the parent chain
   threads pull directories from a shared queue. Every entry gets its
   final id from an atomic counter, so subdirectories are queued with their id and a single
   collector thread fills the table without any path lookups. Junctions, symlinks and mount points
-  are listed but not followed; they are counted for the status bar's hover text. A name that is not
-  valid Unicode is stored as `?`, counted as skipped and, for a folder, not entered. On Windows the
+  are listed but not followed; they are counted for the status bar's hover text. On Windows a name
+  that is not valid Unicode is stored as `?` (which no real file can be named), counted as skipped
+  and, for a folder, not entered. On Linux and macOS, where `?` is an ordinary name, such an entry
+  is left out and counted as skipped. On Windows the
   metadata comes from the directory listing itself. Entries reach
   the collector in batches of at most 4,096 through a bounded channel. Only workers send and only
   the collector receives, so a slow collector holds the workers back without any risk of
   deadlock. When the shared queue holds 4,096 folders, a worker keeps the folders it finds on its
   own stack and walks them depth-first. Cancellation is checked between entries, not only
   between folders.
+- **Linux** — `fixed_drives` returns one volume, the file system root, with the id `/` in place
+  of a drive letter. It is always walked from `/`; `/proc`, `/sys`, `/dev` and `/run` are listed
+  but not entered, and symbolic links are not followed (their metadata is not followed either).
+  Like junctions on Windows, those folders and symbolic links to folders count as not followed.
+  A folder whose device and inode were already walked (a bind mount showing a folder inside
+  itself) is not entered again and counts as not followed too.
+  `util::SEP` and `util::volume_name` give paths without a drive prefix, separated by `/`, and
+  `valid_name` only rejects `/` and NUL, since `\` and `:` are valid in Linux names. The MFT
+  reader, its helper and the hotkey module are built and tested everywhere but only run on Windows.
+- **macOS** — the same single `/` volume as Linux. `walk::PSEUDO_FOLDERS` skips `/System/Volumes`
+  (its `Data` volume is firmlinked to `/Users`, `/Applications` and so on, so walking it would
+  index every user file twice) and `/dev`. `actions` uses `/usr/bin/open` (and `open -R` to reveal),
+  and the cache is under `~/Library/Caches/Anything`. `windows-sys` is a Windows-only dependency.
+- **Local time** — on Windows `util` converts with the system time zone API; on Linux and macOS
+  with the C library (`localtime_r`, `mktime` through `libc`, a dependency outside Windows only),
+  so the Date Modified column and `dm:` dates follow `TZ` or `/etc/localtime`.
 - **Indexer** (`indexer.rs`) — one thread per drive: load the cache and publish it, then rebuild
   if the cache is missing or too old (MFT for NTFS drives when the helper runs or the window
   itself is elevated, else walk, with walk as the fallback when the MFT read fails or panics),
   save the cache and publish again. Each drive has its own cancel flag. Progress is exposed through
-  atomics that the status bar reads. The thread then stays on to follow the drive (below) until
-  its job is cancelled.
-- **Live updates** (`watch.rs`, `index/patch.rs`) — the job starts a watcher before it loads or
-  builds the index, so changes made meanwhile are queued, not missed. The watcher thread keeps an
-  overlapped `ReadDirectoryChangesW` on the verbatim drive root (whole subtree, 512 KiB buffer)
-  and waits on it in 250 ms steps so it can stop. Each buffer becomes a list of changes: a path to
-  check, or a rename (old and new name paired). 8.3 short names are turned into long names with
-  `GetLongPathNameW`. Batches go out through a bounded channel without ever blocking; a full
-  buffer (`ERROR_NOTIFY_ENUM_DIR`, or zero bytes) or a full channel is reported as an overflow.
-  The job applies what has queued up at most once a second, and waits twenty times as long as the
-  last batch took (up to 30 s), so a busy drive costs a few percent of a core at most.
+  atomics that the status bar reads. Each job has a generation number; it updates the drive's
+  status and sends an index only under the status lock and while its generation is the drive's
+  current one, and the window takes a queued index only if its generation is still current, so
+  neither a superseded job nor one whose drive was removed can replace a newer index or bring the
+  drive back. On Windows the thread then stays on to follow the drive (below) until its job is
+  cancelled.
+- **Live updates** (Windows only: `watch.rs`, `index/patch.rs`) — the job starts a watcher before
+  it loads or builds the index, and `Watcher::start` returns only once the first read is armed,
+  so changes made meanwhile are queued, not missed. The watcher thread keeps an overlapped
+  `ReadDirectoryChangesW` on the verbatim drive root (whole subtree, 512 KiB buffer) and waits on
+  it in 250 ms steps so it can stop. A failed wait (anything but done or timed out) cancels the
+  read and reports the failure. Whether a read has finished with its buffer is asked of the
+  request itself (`GetOverlappedResult` without waiting, until it is no longer incomplete), not
+  of its event, so the buffer is never freed under a pending read. The `OVERLAPPED` and the
+  buffer live on the heap and are reached only through raw pointers, as Windows writes to them
+  while a read is outstanding. A read that ends in any other error, a cancelled one included,
+  and a watcher thread that ended without a word (its channel disconnected) count as failures
+  too. Each buffer becomes a list of changes: a path to check,
+  or a rename (old and new name paired). 8.3 short names are turned into long names with
+  `GetLongPathNameW`. Batches are queued without ever blocking, up to 8 MiB; beyond
+  that, and when the buffer overflowed (`ERROR_NOTIFY_ENUM_DIR`, or zero bytes), the watcher sets
+  a shared overflow flag that the job checks every 250 ms, so lost changes are noticed even if
+  the drive then goes quiet. While a scan runs, a second thread keeps taking the queued changes.
+  The job collects them (a path already waiting is not queued twice, up to 16 MiB; more count as
+  lost) and applies them at most once a second, waiting twenty times as long as the last batch
+  took (up to 30 s), so a busy drive costs a few percent of a core at most.
   - **Reconciling.** A change only names a path. `VolumeIndex::apply` compares the index with the
-    disk at that path now, so late, repeated or reordered changes are harmless. An item that exists
-    but is not in the index is added, a new folder with everything below it (listed like the
-    walk, links not entered). One that is gone is removed, a folder with its subtree. One that
+    disk at that path now, so late, repeated or reordered changes are harmless. An item that
+    exists but is not in the index is added, a new folder with everything below it (listed like
+    the walk, links not entered). One that is gone is removed, a folder with its subtree. One that
     exists is updated (attributes, size, time, and the name's case). A path whose folder is gone
-    too is held back: a rename of that folder later in the batch checks it again at the new place,
-    and a deletion removes it with the folder anyway. A rename keeps the entry and moves it (and so
-    its subtree), replacing an item already at the new path. An item that cannot be checked (no
-    access) is left as it is.
+    too is held back (`Deferred`, kept from batch to batch): a rename of that folder, in this
+    batch or a later one, checks it again at the new place, and a deletion of the folder removes
+    it anyway. One still waiting two batches later, while the index still has its folder, asks
+    for a rescan. A rename keeps the entry and moves it (and so its subtree), replacing an item
+    already at the new path; when the index lacks the destination folder, that folder is added
+    first and the copy of the moved item it lists is replaced. When a folder stands at a moved
+    folder's old path again, a change below that path checked since (in this batch or an earlier
+    one) may have found the new folder and dropped an item that moved along, so the moved folder
+    is read again from the disk. A rename that cannot be followed (the item moved on, A → B → C)
+    whose old path holds a folder again reads that folder from the disk too, as what the index
+    has below it belongs to the moved one. An item that cannot be checked (no access) is left as
+    it is.
   - **Lookups.** Paths are resolved component by component from the root by binary search in
-    `by_name`, which lists every name in lowercase order, keeping the match whose parent is right.
-    Entries a batch adds or renames are not in `by_name` under their new name yet, so the batch
-    keeps them in a small map.
+    `by_name`, which orders equal names by parent id, so a lookup costs `O(log n)` however many
+    items share a name (`index.js`, `.git`). Entries a batch adds, renames or moves are found
+    through a small map; the name and parent they are still listed under are remembered until
+    the batch merges them back in.
   - **Sort orders.** Entries keep their ids; new ones are appended, removed ones become unused
     slots. Folder sizes are adjusted up the parent chain. Each order then drops the changed and
     removed entries and merges the changed ones back in by binary search, a pass over the order
     rather than a sort. The path order compares two entries by the chains of folder names above
     them, which orders them like the folder ranks without computing those, because folders keep
     their relative order. When a folder was renamed or moved (its whole subtree moves), or more
-    than 10,000 entries changed, the path order is sorted again instead. Once unused slots or dead
-    names make up half of the index, it is rebuilt without them.
-  - **Publishing.** The window holds the index, so applying needs a copy (`Arc::make_mut`): a batch
-    that would change nothing (checked first with `VolumeIndex::is_current`) is skipped. Each
-    patched index is published like a scanned one, so the open search runs again and the selection
-    is restored by path. It is saved to the cache ten minutes after its first unsaved change; its
-    build time stays that of the scan, so the cache age still decides when the drive is scanned
-    again at startup. After an overflow (or an index that ran out of ids or name space) the drive
-    is scanned again, at most every five minutes, or three times as long as the last scan took.
+    than 10,000 entries changed, the path order is sorted again instead. Once unused slots or
+    dead names make up half of the index, it is rebuilt without them.
+  - **Copies.** The window holds the published index, so changes go to another copy (`Copies`):
+    one nothing else holds any more, which first replays the batches it missed. Only when the
+    window holds every copy is a new one made, up to four (the window holds at most three: the
+    newest, the one its results show and the quick search bar's); after that changes wait. So a
+    busy drive is not copied for every batch. A copy is published like a scanned index when the
+    batch changed it, or when it is not the published copy and replayed batches: a change undone
+    since reads the same to both, yet the published copy still shows it. The window searches it
+    again when it is visible, and the selection is restored by path. While the window is hidden
+    or minimized, searches wait until it is shown. The replayed batches are kept for the copy
+    furthest behind; a copy that missed more than 64 batches, or batches of more than 32 MiB, is
+    let go.
+  - **Saving and recovery.** A patched index is saved to the cache 30 minutes per million entries
+    after its first unsaved change (10 minutes to 6 hours), as each save rewrites the whole cache;
+    its build time stays that of the scan, so the cache age still decides when the drive is
+    scanned again at startup. Lost changes (an overflow, an index that ran out of ids or name
+    space, or a held-back change whose folder change never came) mark the drive as behind until a
+    rescan succeeds: the first is at least five minutes, or three times the last scan's time,
+    after the last scan, and each failed one doubles the wait, up to an hour. When the watcher
+    fails (the drive was unplugged, locked or dismounted), it is started again after 30 s,
+    doubling up to 10 minutes, and the drive is scanned again once it runs. While no watcher
+    runs, no change is applied. Before it starts again, the drive's volume serial is read; while
+    it cannot be read, the watcher is not started. When another disk now has the letter, the job
+    hands the drive to a new job under a new generation, with the new disk's details and no
+    index, which indexes it like a new drive, and tells the window (`IndexEvent::Replaced`,
+    generation-checked like an index): the window takes the new disk's details for later
+    re-indexes and drops the old disk's index from the search at once. Nothing of the old disk's
+    index or changes is kept.
 - **NTFS helper** (`mft_helper.rs`) — the window never needs administrator rights.
   - **Start.** *Fast NTFS indexing* creates a named pipe with a random name, single instance
-    (`FILE_FLAG_FIRST_PIPE_INSTANCE`) and local only, then starts `FileCraft.exe --mft-helper
+    (`FILE_FLAG_FIRST_PIPE_INSTANCE`) and local only, then starts `Anything.exe --mft-helper
     <pipe>` with the `runas` verb.
-  - **Connect.** The helper accepts only FileCraft's pipe names. It opens the pipe with
+  - **Connect.** The helper accepts only Anything's pipe names. It opens the pipe with
     `SECURITY_IDENTIFICATION`, so whoever serves the pipe cannot impersonate its elevated token.
     The window checks the client's process id (`GetNamedPipeClientProcessId`) against the
-    helper it started; any other client is disconnected and the window keeps waiting.
+    helper it started; any other client is disconnected and the window keeps waiting. Both sides
+    wait up to the same 60 seconds: the helper retries a busy pipe as long as the window waits.
   - **Serve.** It answers one request at a time ("index drive X") with progress messages and
     the index in the cache format. It writes no files, reads no settings, starts nothing, and
     exits when the pipe closes. A progress message that cannot be sent cancels the read in
-    progress.
+    progress. So does a `C` from the window, which it sends after the next progress message once
+    the drive's job is cancelled (superseded); the helper checks for it with `PeekNamedPipe`
+    between progress messages, answers with an error, and skips a `C` that arrives after its reply.
   - **Check.** The window parses what it receives with `VolumeIndex::from_bytes`, which applies
     every check a cache file gets. NTFS drives are therefore read one after another. A request
     that hears nothing from the helper for two minutes (progress arrives every 150 ms) is
@@ -141,14 +211,20 @@ Folder sizes are the sum of all files below them, propagated up the parent chain
 
 ## Cache format
 
-`%LOCALAPPDATA%\FileCraft\index\<letter>.idx`, little-endian: magic and version, drive letter,
-source, build time, both name arenas, the entry table and the four sort orders.
+`%LOCALAPPDATA%\Anything\index\<letter>.idx` (on Linux `$XDG_CACHE_HOME/anything/index/root.idx`,
+by default under `~/.cache`; on macOS `~/Library/Caches/Anything/index/root.idx`), little-endian:
+magic and version, drive letter (`/` on Linux and macOS), volume id (the volume serial number;
+on Linux and macOS the root's device number), source, build time, both name arenas, the entry
+table and the four sort orders. A cache whose volume id differs from the drive's (another disk
+that now has the letter) is not loaded, and does not count as a newer snapshot when saving.
+Version 4 orders equal names in `by_name` by parent id; a version 3 cache is not loaded, so the
+drive is indexed again once.
 
 Each save writes and syncs its own staging file, `<letter>.<pid>-<n>.tmp`, created exclusively so
 concurrent saves never share one, and renames it into place, so readers always see a whole
 snapshot. The rename is skipped in two cases: the indexing job was superseded (checked under a
 process-wide lock, together with the rename), or the cache already holds a snapshot built later,
-for example by another FileCraft instance. The newest snapshot wins. Staging files more than an
+for example by another Anything instance, of the same volume. The newest snapshot wins. Staging files more than an
 hour old are leftovers from a crash and are deleted.
 
 Loading reads at most 4 GiB and checks everything
@@ -182,15 +258,20 @@ then taken in the requested order. That keeps path queries linear however deep t
 
 Queries over more than 50,000 entries in all are cut into parts of each drive's sort order, and
 one set of worker threads (as many as the CPU runs at once, at most 32) works through the parts
-of every drive; smaller queries are filtered on the searcher's own thread. Per-drive results are then
-merged pairwise in parallel rounds by the sort key (path order just concatenates drives in letter
-order).
+of every drive; smaller queries are filtered on the searcher's own thread. Each part's matches are
+kept as hits, and a drive's first part becomes its result list, so only further parts are copied.
+Per-drive results are then merged by the sort key, each half of the drives merged on its own
+thread while the thread budget lasts, so the merge also runs no more threads than the CPU at
+once (path order just concatenates drives in letter order).
 
 The `Searcher` runs on a background thread. Every keystroke submits a request with a new
 generation number; running searches check it periodically and abandon stale work, and only the
 newest result is shown. Each response carries the `Index` snapshot its hits refer to, so the UI
 never mixes ids from different snapshots. The unfiltered lists of the last two sort orders used
-are cached per snapshot, so clearing the query is instant.
+are cached per snapshot, so clearing the query is instant. A panic while answering a request (in
+a filter worker, the merge or the ranker) is caught on the searcher's thread and answered with an
+error for that generation; the thread keeps serving later requests. If the thread is gone anyway,
+`submit` answers with an error itself, so the UI never waits for a result that cannot come.
 
 ## UI
 
@@ -210,7 +291,8 @@ the background thread) lives in `logic`, and these two parts work without the wi
   The bar then takes the foreground from its own thread once it is visible: the process that
   receives a hotkey may do that, but a window that is not shown yet cannot take keystrokes. The
   window class also identifies a running instance, which a second start asks to show its window
-  before exiting.
+  before exiting. Since any program can register that class name, a window only counts if its
+  process runs the same executable (`QueryFullProcessImageNameW`, compared without case).
 - **Bar** (`quick_bar.rs`) — a *deferred* viewport, which renders on its own; an immediate one only
   renders inside its parent's pass, which does not run for a hidden window. Its state is therefore
   behind a mutex, and it has its own `Searcher`. The main window passes it each new index snapshot.
@@ -220,18 +302,26 @@ the background thread) lives in `logic`, and these two parts work without the wi
   `ShowWindowAsync` all the same, because the bar holds its state's lock while its UI runs.
 
 Calls the hotkey thread makes on the bar are asynchronous (`ShowWindowAsync`, `SWP_ASYNCWINDOWPOS`),
-because the main thread owns that window and a synchronous call would wait for it. For the same
-reason, dropping `Background` waits for the thread only briefly: the main thread handles no messages
-meanwhile. Since the window's visibility lags behind these calls, the hotkey toggles whether the bar
-is meant to be open, kept in `BarSignals`, instead of reading it. `WM_CLOSE` to the hidden window
-comes from outside (`taskkill` sends it to every top-level window), so it means "exit" and goes
-through the usual unsaved-edits question; the app stops the thread with a private message instead.
+because the main thread owns that window and a synchronous call would wait for it. Since the
+window's visibility lags behind these calls, the hotkey toggles whether the bar is meant to be
+open, kept in `BarSignals`, instead of reading it. `WM_CLOSE` to the hidden window comes from
+outside (`taskkill` sends it to every top-level window), so it means "exit" and goes through the
+usual unsaved-edits question; the app stops the thread with a private message instead. That message
+carries a random per-thread cookie in `wparam` and is ignored without it: the window class is
+fixed, so any program could find the window and post the message.
+
+Dropping `Background` does not wait for the thread, since the UI would freeze meanwhile: it only
+posts the stop message, and skips even that once the window is gone, as its handle may belong to
+another window by then. The next `Background`'s thread waits instead (up to a second, off the UI
+thread) until the old one has unregistered the hotkey, before registering it, so turning quick
+search off and on again does not find the hotkey taken. `main` waits the same way for the last
+thread to remove its tray icon, after the window has closed.
 
 Key presses are read before the text box takes the frame's typing but run after it (`read_keys`,
-then `run`), so a key pressed in the same frame as a character sees the new query. Open, Show in
-folder and Copy path are ignored while the bar is searching or about to (`searching` or
-`needs_search`), because the rows are those of an older query until the searcher answers; a query
-error clears them.
+then `run`), so a key pressed in the same frame as a character sees the new query. A click on a row
+goes through `run` too. Open, Show in folder and Copy path are ignored while the bar is searching or
+about to (`searching` or `needs_search`), because the rows are those of an older query until the
+searcher answers; a query error clears them.
 
 Ranking runs on the bar searcher's thread. It looks at no more than the first 500,000 hits and keeps
 the best few, comparing how the name matches the first plain search term or quoted phrase, then

@@ -1,25 +1,34 @@
 [package]
-name = "filecraft"
+name = "anything"
 version = "0.1.0"
 edition = "2024"
-description = "Instant file search for Windows: an Everything-style desktop app with NTFS MFT indexing"
+description = "Instant file search for Windows, Linux and macOS: an Everything-style desktop app, with NTFS MFT indexing on Windows"
+keywords = ["file-search", "desktop-app", "everything", "ntfs", "egui"]
+categories = ["filesystem", "gui"]
 license = "GPL-3.0-or-later"
 
 [[bin]]
-name = "FileCraft"
+name = "Anything"
 path = "src/main.rs"
 
 [dependencies]
 anyhow = "1.0"
 crossbeam-channel = "0.5"
-eframe = { version = "0.36", default-features = false, features = ["accesskit", "default_fonts", "glow", "persistence"] }
-egui_extras = "0.36"
+# `clipboard`: the system clipboard (without it, copies stay inside Anything). `wayland` and
+# `x11`: both Linux window systems; winit prefers Wayland when it is running.
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "persistence", "wayland", "x11"] }
+# egui 0.38 ships its emoji/icon fonts (🗀 🗋 ⚡ ⏶ ✔ …) only with this feature; without it they render as boxes.
+egui = { version = "0.38", default-features = false, features = ["monochrome_emoji_fonts"] }
+egui_extras = "0.38"
 globset = "0.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "ico", "gif", "webp"] }
 memchr = "2.8"
 raw-window-handle = "0.6"
 regex = "1.11"
-windows-sys = { version = "0.61", features = [
+
+# The Win32 calls are made on Windows only.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Security",
@@ -38,6 +47,42 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+# Local time on Linux and macOS: the C library's time zone (`localtime_r`, `mktime`).
+[target.'cfg(not(windows))'.dependencies]
+libc = "0.2"
+
+# Linux installers, built by .github/workflows/release.yml with cargo-deb and cargo-generate-rpm.
+# The binary is installed as `anything`, the usual lower-case command name.
+[package.metadata.deb]
+name = "anything"
+maintainer = "Pierruno <https://pierruno.dev/>"
+copyright = "Pierruno"
+section = "utils"
+# `$auto` adds the shared libraries the binary links; xkbcommon is loaded at run time.
+depends = "$auto, libxkbcommon0"
+extended-description = "Instant file search: indexes every file and folder once and filters millions of entries on every keystroke."
+assets = [
+    ["target/release/Anything", "usr/bin/anything", "755"],
+    ["packaging/linux/anything.desktop", "usr/share/applications/anything.desktop", "644"],
+    ["assets/logos/icon.png", "usr/share/icons/hicolor/256x256/apps/anything.png", "644"],
+    ["README.md", "usr/share/doc/anything/README.md", "644"],
+    ["CHANGELOG.md", "usr/share/doc/anything/CHANGELOG.md", "644"],
+]
+
+[package.metadata.generate-rpm]
+name = "anything"
+assets = [
+    { source = "target/release/Anything", dest = "/usr/bin/anything", mode = "755" },
+    { source = "packaging/linux/anything.desktop", dest = "/usr/share/applications/anything.desktop", mode = "644" },
+    { source = "assets/logos/icon.png", dest = "/usr/share/icons/hicolor/256x256/apps/anything.png", mode = "644" },
+    { source = "README.md", dest = "/usr/share/doc/anything/README.md", mode = "644", doc = true },
+    { source = "CHANGELOG.md", dest = "/usr/share/doc/anything/CHANGELOG.md", mode = "644", doc = true },
+    { source = "LICENSE", dest = "/usr/share/licenses/anything/LICENSE", mode = "644" },
+]
+
+[package.metadata.generate-rpm.requires]
+libxkbcommon = "*"
 
 [build-dependencies]
 winresource = "0.1"

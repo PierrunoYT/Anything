@@ -3,12 +3,12 @@
 use crate::actions;
 use crate::hotkey::{self, Background, BarSignals, DEFAULT_HOTKEY, Hotkey};
 use crate::index::{ATTR_HIDDEN, ATTR_SYSTEM, Index, SortKey, Source, data_dir};
-use crate::indexer::{Drive, IndexEvent, Indexer, Phase, fixed_drives};
+use crate::indexer::{Drive, Indexer, Phase, Update, fixed_drives};
 use crate::mft_helper::MftHelper;
 use crate::preview::{Content, Preview, PreviewLoader, SaveError};
 use crate::quick_bar::{self, QuickBar};
 use crate::search::{Hit, SearchOptions, Searcher, Sort, find_row};
-use crate::util::{format_filetime, format_size, fs_path, group_digits, local_offset, win32_alias};
+use crate::util::{format_local, format_size, fs_path, group_digits, volume_name, win32_alias};
 use eframe::egui::{self, Align, Color32, Key, Layout, Modifiers, RichText};
 use egui_extras::{Column, TableBuilder};
 use std::collections::BTreeSet;
@@ -18,6 +18,12 @@ use std::time::{Duration, Instant, SystemTime};
 
 const KEY_EDITOR: &str = "editor";
 const KEY_EXCLUDED: &str = "excluded_drives";
+
+/// Whether `c` names a volume on this platform: a drive letter on Windows, `/` (the one volume
+/// `indexer` reports) elsewhere.
+fn is_volume_id(c: char) -> bool {
+    if cfg!(windows) { c.is_ascii_uppercase() } else { c == '/' }
+}
 const KEY_MAX_AGE: &str = "reindex_after_minutes";
 const KEY_PREVIEW: &str = "show_preview";
 const KEY_OPTIONS: &str = "search_options";
@@ -27,13 +33,19 @@ const KEY_HOTKEY: &str = "quick_search_hotkey";
 const KEY_CLOSE_NOTICE_SHOWN: &str = "close_notice_shown";
 /// Upper end of the "re-index when older than" setting: one week.
 const MAX_AGE_LIMIT_MINUTES: u64 = 10_080;
+/// How long a status message stays in the status bar.
+const STATUS_DURATION: Duration = Duration::from_secs(6);
 /// The text fields the result keys (arrows, Enter, F4 …) keep working in: the search box and the
 /// read-only preview text. Any other focused text field gets those keys itself.
 const SEARCH_BOX_ID: &str = "search_box";
 const PREVIEW_TEXT_ID: &str = "preview_text";
+/// The inline editor. One id for every file, its state (undo history, cursor) reset whenever
+/// an edit session starts, so Undo never brings back another file's or an earlier session's text.
+const PREVIEW_EDIT_ID: &str = "preview_edit";
 
 enum Pending {
-    Select(usize),
+    /// The item to select, by lower-case name and full path: rows move when the index updates.
+    Select { lower_name: String, path: String },
     Close,
 }
 
@@ -58,7 +70,7 @@ struct EditorConfirm {
 enum CloseStep {
     Exit,
     Hide,
-    /// Say once that FileCraft keeps running, before hiding for the first time.
+    /// Say once that Anything keeps running, before hiding for the first time.
     NoticeThenHide,
 }
 
@@ -72,6 +84,48 @@ fn close_step(has_background: bool, quitting: bool, notice_shown: bool, window_v
     } else {
         CloseStep::NoticeThenHide
     }
+}
+
+/// Where Tab takes the keyboard focus in the main window.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TabMove {
+    /// From the search box to the results.
+    ToResults,
+    /// From the results back to the search box, with its text selected.
+    ToSearchBox,
+}
+
+/// Takes a plain Tab for switching between the search box and the results, in place of egui's own
+/// focus traversal. Any other focused text field (the preview text, the inline editor) keeps it.
+fn take_tab(ctx: &egui::Context) -> Option<TabMove> {
+    let search_box = egui::Id::unique(SEARCH_BOX_ID);
+    let tab_move = if ctx.memory(|m| m.has_focus(search_box)) {
+        TabMove::ToResults
+    } else if ctx.text_edit_focused() {
+        return None;
+    } else {
+        TabMove::ToSearchBox
+    };
+    if !ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Tab)) {
+        return None;
+    }
+    ctx.memory_mut(|m| {
+        // egui read the Tab when the pass began and would hand the focus to the next widget.
+        m.move_focus(egui::FocusDirection::None);
+        match tab_move {
+            TabMove::ToResults => m.surrender_focus(search_box),
+            TabMove::ToSearchBox => m.request_focus(search_box),
+        }
+    });
+    Some(tab_move)
+}
+
+/// Selects all of `text` in the text field `id`, so typing replaces it.
+fn select_all_text(ctx: &egui::Context, id: egui::Id, text: &str) {
+    let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+    let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(text.chars().count()));
+    state.cursor.set_char_range(Some(all));
+    state.store(ctx, id);
 }
 
 /// What becomes of the text in the settings' hotkey field.
@@ -128,7 +182,7 @@ enum RowAction {
     CopyName,
 }
 
-pub struct FileCraftApp {
+pub struct AnythingApp {
     indexer: Indexer,
     searcher: Searcher,
     drives: Vec<Drive>,
@@ -140,7 +194,13 @@ pub struct FileCraftApp {
     /// The user's own options while the default ones of a query from the bar stand in for them.
     options_before_bar: Option<SearchOptions>,
     sort: Sort,
+    /// The order `hits` are in, which `sort` gets ahead of while a search runs.
+    shown_sort: Sort,
     needs_search: bool,
+    /// The window is shown (not hidden in the notification area or minimized). Searches wait
+    /// until it is: a drive followed live publishes a new index every few seconds, and searching
+    /// each one for nobody would keep a core busy.
+    window_visible: bool,
     latest_generation: u64,
     searching: bool,
     search_error: Option<String>,
@@ -196,6 +256,9 @@ pub struct FileCraftApp {
     editor_confirm: Option<EditorConfirm>,
     /// Failures of shell actions (open, show in folder, properties), which run on worker threads.
     shell_errors: (std::sync::mpsc::Sender<String>, std::sync::mpsc::Receiver<String>),
+    /// Elevated only: editor commands resolved on a worker thread, as `PATH` can name slow or dead
+    /// shares; each waits there for the confirmation.
+    editor_resolved: (std::sync::mpsc::Sender<EditorConfirm>, std::sync::mpsc::Receiver<EditorConfirm>),
     excluded: BTreeSet<char>,
     max_age_minutes: u64,
     show_settings: bool,
@@ -204,14 +267,19 @@ pub struct FileCraftApp {
     show_help: bool,
     focus_search: bool,
     status: Option<(String, Instant)>,
-    tz_offset: i64,
+    /// Wakes the window when the status text expires.
+    egui_ctx: egui::Context,
+    /// The edit session whose state the inline editor holds ([`Preview::edit_session`]).
+    editor_session: u64,
+    /// Ctrl+S was pressed this frame; saved after the editor has taken the frame's input.
+    save_shortcut: bool,
 }
 
-impl FileCraftApp {
+impl AnythingApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let get = |key: &str| cc.storage.and_then(|s| s.get_string(key));
         let editor = get(KEY_EDITOR).filter(|s| !s.trim().is_empty()).unwrap_or_else(actions::default_editor);
-        let excluded: BTreeSet<char> = get(KEY_EXCLUDED).unwrap_or_default().chars().filter(char::is_ascii_uppercase).collect();
+        let excluded: BTreeSet<char> = get(KEY_EXCLUDED).unwrap_or_default().chars().filter(|&c| is_volume_id(c)).collect();
         // Clamped like the settings field, so an edited value cannot overflow the duration.
         let max_age_minutes = get(KEY_MAX_AGE).and_then(|s| s.parse().ok()).unwrap_or(60).min(MAX_AGE_LIMIT_MINUTES);
         let show_preview = get(KEY_PREVIEW).is_none_or(|s| s == "1");
@@ -248,7 +316,7 @@ impl FileCraftApp {
             shell_errors.0.clone(),
         )));
 
-        let mut app = FileCraftApp {
+        let mut app = AnythingApp {
             indexer,
             searcher,
             drives,
@@ -257,7 +325,9 @@ impl FileCraftApp {
             options,
             options_before_bar: None,
             sort,
+            shown_sort: sort,
             needs_search: true,
+            window_visible: true,
             latest_generation: 0,
             searching: false,
             search_error: None,
@@ -294,6 +364,7 @@ impl FileCraftApp {
             editor_confirmed: None,
             editor_confirm: None,
             shell_errors,
+            editor_resolved: std::sync::mpsc::channel(),
             excluded,
             max_age_minutes,
             show_settings: false,
@@ -301,9 +372,12 @@ impl FileCraftApp {
             show_help: false,
             focus_search: true,
             status: None,
-            tz_offset: local_offset(),
+            egui_ctx: cc.egui_ctx.clone(),
+            editor_session: 0,
+            save_shortcut: false,
         };
-        if app.quick_search {
+        // The hotkey and tray icon exist on Windows only.
+        if app.quick_search && cfg!(windows) {
             app.start_background(&cc.egui_ctx);
         }
         app
@@ -370,7 +444,7 @@ impl FileCraftApp {
         }
     }
 
-    /// Says once, the first time closing the window would hide it, that FileCraft keeps running and
+    /// Says once, the first time closing the window would hide it, that Anything keeps running and
     /// how to quit. It is a dialog rather than a tray balloon, because Windows drops those silently
     /// while notifications are off, which would use up the only time this is shown.
     fn close_notice_modal(&mut self, ctx: &egui::Context) {
@@ -379,11 +453,11 @@ impl FileCraftApp {
         }
         let mut keep_running = false;
         let mut exit = false;
-        let modal = egui::Modal::new(egui::Id::new("close-notice")).show(ctx, |ui| {
+        let modal = egui::Modal::new(egui::Id::unique("close-notice")).show(ctx, |ui| {
             ui.set_width(440.0);
-            ui.heading("FileCraft keeps running");
+            ui.heading("Anything keeps running");
             ui.label(format!(
-                "Closing the window keeps FileCraft in the notification area, so {} can open quick search from anywhere.",
+                "Closing the window keeps Anything in the notification area, so {} can open quick search from anywhere.",
                 self.hotkey
             ));
             if let Some(err) = &self.hotkey_error {
@@ -424,6 +498,8 @@ impl FileCraftApp {
         } else if self.preview.as_ref().is_some_and(|p| p.dirty) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.pending = Some(Pending::Close);
+            // Closed while hidden (a logoff, the taskbar): the question needs the window.
+            self.show_main(ctx);
         } else if self.background.is_some() && !self.quitting {
             // Only the window goes away; the hotkey and the tray icon stay.
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -474,11 +550,13 @@ impl FileCraftApp {
 
     /// Tells the bar about a new snapshot of the index.
     fn publish_index(&self) {
-        self.quick_bar.lock().unwrap().set_index(self.index.clone());
+        self.quick_bar.lock().unwrap_or_else(|e| e.into_inner()).set_index(self.index.clone());
     }
 
     fn set_status(&mut self, msg: impl Into<String>) {
         self.status = Some((msg.into(), Instant::now()));
+        // An idle window paints nothing on its own, and the text would stay up for good.
+        self.egui_ctx.request_repaint_after(STATUS_DURATION);
     }
 
     fn max_age(&self) -> Duration {
@@ -492,12 +570,18 @@ impl FileCraftApp {
     // ── Background results ──
 
     fn poll(&mut self) {
-        while let Ok(IndexEvent::Ready(volume)) = self.indexer.events.try_recv() {
-            if !self.excluded.contains(&volume.letter) {
-                self.index = self.index.with_volume(volume);
-                self.needs_search = true;
-                self.publish_index();
+        while let Some(update) = self.indexer.next_update() {
+            match update {
+                Update::Ready(volume) => {
+                    if self.excluded.contains(&volume.letter) {
+                        continue;
+                    }
+                    self.index = self.index.with_volume(volume);
+                }
+                Update::Replaced(drive) => self.index = replace_drive(&mut self.drives, &self.index, drive),
             }
+            self.needs_search = true;
+            self.publish_index();
         }
 
         while let Ok(res) = self.searcher.results.try_recv() {
@@ -514,6 +598,7 @@ impl FileCraftApp {
             self.search_time = res.elapsed;
             self.hits = res.hits;
             self.shown = res.index;
+            self.shown_sort = res.sort;
             self.restore_selection(res.sort);
         }
 
@@ -527,7 +612,7 @@ impl FileCraftApp {
             }
         }
 
-        if self.needs_search {
+        if self.needs_search && self.window_visible {
             self.needs_search = false;
             self.searching = true;
             self.latest_generation = self.searcher.submit(self.index.clone(), &self.query, self.options, self.sort);
@@ -547,13 +632,20 @@ impl FileCraftApp {
             }
             None => {
                 self.selected_path = None;
-                if !self.preview.as_ref().is_some_and(|p| p.dirty) {
+                // Unsaved changes and conflicts stay reachable in the preview pane.
+                if !self.preview.as_ref().is_some_and(|p| p.editing && (p.dirty || p.conflict.is_some())) {
                     self.preview = None;
                     self.preview_request = None;
                     self.edit_when_ready = false;
                 }
             }
         }
+    }
+
+    /// The preview pane cannot be hidden while it edits, or while an edit waits for the whole
+    /// file to be read: once editing started, nothing could show the pane again.
+    fn pane_locked(&self) -> bool {
+        self.edit_when_ready || self.preview.as_ref().is_some_and(|p| p.editing)
     }
 
     fn submit_search(&mut self) {
@@ -572,7 +664,9 @@ impl FileCraftApp {
             return;
         }
         if !same && self.preview.as_ref().is_some_and(|p| p.dirty) {
-            self.pending = Some(Pending::Select(row));
+            let v = self.shown.volume(self.hits[row].vol);
+            let idx = self.hits[row].idx;
+            self.pending = Some(Pending::Select { lower_name: v.lower_name(idx).to_string(), path: v.full_path(idx) });
             return;
         }
         self.select(row);
@@ -586,6 +680,13 @@ impl FileCraftApp {
         self.selected_path = Some((v.lower_name(hit.idx).to_string(), v.full_path(hit.idx)));
         self.scroll_to_selected = true;
         self.load_preview();
+    }
+
+    /// Selects the item a pending selection named, wherever the latest results put it.
+    fn select_pending(&mut self, lower_name: &str, path: &str) {
+        if let Some(row) = find_row(&self.shown, &self.hits, self.shown_sort, lower_name, path) {
+            self.select(row);
+        }
     }
 
     fn load_preview(&mut self) {
@@ -632,7 +733,7 @@ impl FileCraftApp {
         // File-system calls (preview, edit) use the verbatim path; the shell and external programs
         // only take plain paths, so items Win32 would resolve to another file are refused (FC-15).
         let path = fs_path(&full);
-        let shell_path = if win32_alias(&full) {
+        let shell_path = if cfg!(windows) && win32_alias(&full) {
             Err(std::io::Error::other(
                 "the name ends in a dot or space or is a device name, so Windows would open a different item",
             ))
@@ -646,20 +747,28 @@ impl FileCraftApp {
             RowAction::Reveal => shell_path.and_then(|p| self.shell_in_background(ctx, move || actions::reveal(&p))),
             RowAction::Properties => shell_path.and_then(|p| self.shell_in_background(ctx, move || actions::properties(&p))),
             RowAction::EditExternal => shell_path.and_then(|p| {
-                // Resolved once: the program confirmed is the program launched (FC-18).
-                let program = actions::editor_program(&self.editor);
-                // Elevated, the editor would run as administrator: confirm the command first. A
-                // command that now resolves to another program is asked about again.
-                let confirmed = self.editor_confirmed.as_ref().is_some_and(|(command, confirmed)| {
-                    *command == self.editor && program.as_ref().is_ok_and(|p| p == confirmed)
-                });
-                if self.indexer.elevated && !confirmed {
-                    let program = program.map_err(|e| e.to_string());
-                    self.editor_confirm = Some(EditorConfirm { command: self.editor.clone(), file: p, program });
-                    Ok(())
-                } else {
-                    actions::edit_with(&program?, &self.editor, &p)
+                let editor = self.editor.clone();
+                if !self.indexer.elevated {
+                    // Resolving looks through every PATH directory, which can hang on a dead
+                    // share, so it runs on the worker thread with the launch.
+                    return self.shell_in_background(ctx, move || {
+                        let program = actions::editor_program(&editor)?;
+                        actions::edit_with(&program, &editor, &p)
+                    });
                 }
+                // Elevated, the editor would run as administrator: confirm the command first, once
+                // it has resolved (FC-18). The program confirmed is the program launched.
+                let resolved = self.editor_resolved.0.clone();
+                let repaint = ctx.clone();
+                actions::in_background(
+                    move || {
+                        let program = actions::editor_program(&editor).map_err(|e| e.to_string());
+                        let _ = resolved.send(EditorConfirm { command: editor, file: p, program });
+                        repaint.request_repaint();
+                        Ok(())
+                    },
+                    |_| {},
+                )
             }),
             RowAction::CopyPath => {
                 ctx.copy_text(full.clone());
@@ -707,15 +816,41 @@ impl FileCraftApp {
         })
     }
 
-    fn poll_shell(&mut self) {
+    fn poll_shell(&mut self, ctx: &egui::Context) {
         while let Ok(e) = self.shell_errors.1.try_recv() {
             self.set_status(format!("Failed: {e}"));
         }
+        while let Ok(confirm) = self.editor_resolved.1.try_recv() {
+            // A command that now resolves to another program is asked about again.
+            let confirmed = self.editor_confirmed.as_ref().is_some_and(|(command, confirmed)| {
+                *command == confirm.command && confirm.program.as_ref().is_ok_and(|p| p == confirmed)
+            });
+            match confirm {
+                EditorConfirm { command, file, program: Ok(program) } if confirmed => {
+                    if let Err(e) = self.shell_in_background(ctx, move || actions::edit_with(&program, &command, &file)) {
+                        self.set_status(format!("Failed: {e}"));
+                    }
+                }
+                confirm => self.editor_confirm = Some(confirm),
+            }
+        }
     }
 
+    /// Re-indexes every included drive, after looking for drives again: one attached since
+    /// startup is added, and one that is gone is dropped from the index and the drive list.
     fn rescan(&mut self) {
-        let drives = self.included_drives();
-        self.indexer.start(drives, self.max_age(), true);
+        let drives = fixed_drives();
+        let gone: Vec<char> = self.drives.iter().map(|d| d.letter).filter(|&l| !drives.iter().any(|d| d.letter == l)).collect();
+        for &letter in &gone {
+            self.indexer.remove(letter);
+            self.index = self.index.without_volume(letter);
+        }
+        self.drives = drives;
+        if !gone.is_empty() {
+            self.publish_index();
+            self.submit_search();
+        }
+        self.indexer.start(self.included_drives(), self.max_age(), true);
         self.set_status("Re-indexing all drives…");
     }
 
@@ -751,7 +886,8 @@ impl FileCraftApp {
         match result {
             Ok(helper) => {
                 self.indexer.set_mft_helper(helper);
-                let drives = self.included_drives();
+                // Only NTFS drives are read differently now; the others keep their index.
+                let drives: Vec<Drive> = self.included_drives().into_iter().filter(Drive::is_ntfs).collect();
                 self.indexer.start(drives, self.max_age(), true);
                 self.set_status("Fast NTFS indexing is on: re-indexing NTFS drives…");
             }
@@ -818,11 +954,9 @@ impl FileCraftApp {
                 match then {
                     // Typed while saving: ask again rather than drop those edits.
                     Some(next) if dirty => self.pending = Some(next),
-                    Some(Pending::Select(row)) => {
+                    Some(Pending::Select { lower_name, path }) => {
                         self.preview = None;
-                        if row < self.hits.len() {
-                            self.select(row);
-                        }
+                        self.select_pending(&lower_name, &path);
                     }
                     Some(Pending::Close) => self.close_window(ctx),
                     None => {}
@@ -842,11 +976,27 @@ impl FileCraftApp {
 
     // ── Keyboard ──
 
-    fn handle_keys(&mut self, ctx: &egui::Context) {
+    /// Takes this frame's key presses. A row action (Enter and the like) is returned, to run
+    /// with [`AnythingApp::run_key_action`] once the search box has taken this frame's typing.
+    fn handle_keys(&mut self, ctx: &egui::Context) -> Option<RowAction> {
+        // Settings and Help keep egui's Tab order between their own fields.
+        if !self.show_settings && !self.show_help {
+            match take_tab(ctx) {
+                Some(TabMove::ToResults) => {
+                    if self.selected_row.is_none() {
+                        self.request_select(0);
+                    }
+                }
+                Some(TabMove::ToSearchBox) => select_all_text(ctx, egui::Id::unique(SEARCH_BOX_ID), &self.query),
+                None => {}
+            }
+        }
         let editing_text = ctx.text_edit_focused()
             && ctx
                 .memory(|m| m.focused())
-                .is_some_and(|id| id != egui::Id::new(SEARCH_BOX_ID) && id != egui::Id::new(PREVIEW_TEXT_ID));
+                .is_some_and(|id| id != egui::Id::unique(SEARCH_BOX_ID) && id != egui::Id::unique(PREVIEW_TEXT_ID));
+        // Settings and Help take Enter and the arrows for their own buttons, not for the results.
+        let dialog_open = self.show_settings || self.show_help;
         let mut nav: isize = 0;
         let mut jump: Option<bool> = None; // Some(true) = end, Some(false) = start
         let mut action = None;
@@ -860,6 +1010,10 @@ impl FileCraftApp {
             find = i.consume_key(Modifiers::COMMAND, Key::F);
             save = i.consume_key(Modifiers::COMMAND, Key::S);
             if editing_text {
+                return;
+            }
+            esc = i.consume_key(Modifiers::NONE, Key::Escape);
+            if dialog_open {
                 return;
             }
             if i.consume_key(Modifiers::NONE, Key::ArrowDown) {
@@ -893,25 +1047,26 @@ impl FileCraftApp {
             } else if i.consume_key(Modifiers::NONE, Key::F4) {
                 action = Some(RowAction::EditInline);
             }
-            esc = i.consume_key(Modifiers::NONE, Key::Escape);
         });
 
         if f1 {
             self.show_help = !self.show_help;
         }
-        if f2 {
+        // Hiding the pane mid-edit would take Save and Discard away with it.
+        if f2 && !self.pane_locked() {
             self.show_preview = !self.show_preview;
             self.load_preview();
         }
         if f5 {
             self.rescan();
         }
-        if find {
+        // Not from Settings: its fields would lose the focus to the search box behind it.
+        if find && !self.show_settings {
             self.focus_search = true;
         }
-        if save && self.preview.as_ref().is_some_and(|p| p.editing) {
-            self.save_edit(false, None, ctx);
-        }
+        // Run once the editor has taken this frame's typing (see `ui`): saving now would leave
+        // out a character typed in the same frame as Ctrl+S.
+        self.save_shortcut |= save;
         if esc {
             if self.show_help || self.show_settings {
                 self.show_help = false;
@@ -938,12 +1093,20 @@ impl FileCraftApp {
                 None => {}
             }
         }
-        if let Some(a) = action {
-            if self.selected.is_none() && len > 0 && matches!(a, RowAction::Open) {
-                self.request_select(0);
-            }
-            self.run_action(a, ctx);
+        action
+    }
+
+    /// Runs a row action from the keyboard, unless the rows shown are not those of the query in
+    /// the box: typed in this same frame, still being searched, or invalid (an invalid query
+    /// keeps the previous results visible). Acting then would open a result of another query.
+    fn run_key_action(&mut self, a: RowAction, ctx: &egui::Context) {
+        if self.searching || self.needs_search || self.search_error.is_some() {
+            return;
         }
+        if self.selected.is_none() && !self.hits.is_empty() && matches!(a, RowAction::Open) {
+            self.request_select(0);
+        }
+        self.run_action(a, ctx);
     }
 
     // ── Panels ──
@@ -955,7 +1118,8 @@ impl FileCraftApp {
                     self.rescan();
                     ui.close();
                 }
-                if !self.indexer.fast_indexing()
+                if cfg!(windows)
+                    && !self.indexer.fast_indexing()
                     && ui.add_enabled(self.helper_start.is_none(), egui::Button::new("Fast NTFS indexing (asks for administrator rights)")).clicked()
                 {
                     ui.close();
@@ -980,7 +1144,8 @@ impl FileCraftApp {
                 }
             });
             ui.menu_button("View", |ui| {
-                if ui.add(egui::Button::selectable(self.show_preview, "Preview pane").shortcut_text("F2")).clicked() {
+                let item = egui::Button::selectable(self.show_preview, "Preview pane").shortcut_text("F2");
+                if ui.add_enabled(!self.pane_locked(), item).clicked() {
                     self.show_preview = !self.show_preview;
                     self.load_preview();
                     ui.close();
@@ -1015,10 +1180,10 @@ impl FileCraftApp {
             let resp = ui.add_sized(
                 [ui.available_width(), 28.0],
                 egui::TextEdit::singleline(&mut self.query)
-                    .id(egui::Id::new(SEARCH_BOX_ID))
+                    .id(egui::Id::unique(SEARCH_BOX_ID))
                     .hint_text("Search everything…   e.g.  report ext:pdf   *.rs   size:>100mb   dm:today   folder:src")
                     .font(egui::TextStyle::Body)
-                    .vertical_align(Align::Center),
+                    .align(egui::Align2::LEFT_CENTER),
             );
             if self.focus_search {
                 resp.request_focus();
@@ -1053,19 +1218,23 @@ impl FileCraftApp {
                 ui.weak(format!("{:.0} ms", self.search_time.as_secs_f64() * 1000.0));
             }
             if let Some((msg, at)) = &self.status
-                && at.elapsed() < Duration::from_secs(6)
+                && let Some(left) = STATUS_DURATION.checked_sub(at.elapsed()).filter(|d| !d.is_zero())
             {
                 ui.separator();
                 ui.label(RichText::new(msg).color(ui.visuals().warn_fg_color));
+                // A repaint that came a little early would otherwise leave the message showing
+                // until the next input.
+                ui.ctx().request_repaint_after(left);
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if !self.indexer.fast_indexing()
+                if cfg!(windows)
+                    && !self.indexer.fast_indexing()
                     && ui
                         .add_enabled(self.helper_start.is_none(), egui::Button::new("⚡ Fast NTFS indexing").small())
                         .on_hover_text(
                             "Starts a small helper with administrator rights (one UAC prompt) that reads the NTFS master \
-                             file table: indexing takes seconds instead of minutes. FileCraft itself keeps running without them.",
+                             file table: indexing takes seconds instead of minutes. Anything itself keeps running without them.",
                         )
                         .clicked()
                 {
@@ -1087,7 +1256,7 @@ impl FileCraftApp {
                 } else if self.searching {
                     "Searching…"
                 } else if self.index.volumes.is_empty() {
-                    "No drives indexed. Check File → Settings."
+                    "No drives indexed. Check File > Settings."
                 } else {
                     "No results"
                 };
@@ -1168,7 +1337,7 @@ impl FileCraftApp {
                         });
                     });
                     row.col(|ui| {
-                        ui.add(egui::Label::new(format_filetime(e.mtime, self.tz_offset)).selectable(false));
+                        ui.add(egui::Label::new(format_local(e.mtime)).selectable(false));
                     });
 
                     let resp = row.response();
@@ -1190,7 +1359,9 @@ impl FileCraftApp {
                             ("Properties", RowAction::Properties),
                         ];
                         for (label, act) in items {
-                            if matches!(act, RowAction::EditInline | RowAction::EditExternal) && e.is_dir() {
+                            if matches!(act, RowAction::EditInline | RowAction::EditExternal) && e.is_dir()
+                                || matches!(act, RowAction::Properties) && !cfg!(windows)
+                            {
                                 continue;
                             }
                             if ui.button(label).clicked() {
@@ -1226,27 +1397,32 @@ impl FileCraftApp {
     }
 
     fn preview_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let Some(hit) = self.selected else {
+        // An edit with unsaved changes (or a conflict) whose result has left the list (another
+        // query, an excluded drive, a re-index after a rename) stays here with its own path, so
+        // it can still be saved, overwritten, reloaded or discarded.
+        let detached = self.selected.is_none() && self.preview.as_ref().is_some_and(|p| p.editing);
+        let (path, is_dir) = if let Some(hit) = self.selected {
+            self.load_preview();
+            let v = self.shown.volume(hit.vol);
+            let e = *v.entry(hit.idx);
+            let path = v.full_path(hit.idx);
+            ui.add_space(6.0);
+            ui.add(egui::Label::new(RichText::new(v.name(hit.idx)).heading()).wrap());
+            ui.add(egui::Label::new(RichText::new(&path).small().weak()).wrap());
+            ui.weak(format!("{} · {} · indexed by {}", format_size(e.size), format_local(e.mtime), v.source.label()));
+            (fs_path(&path), e.is_dir())
+        } else if let Some(p) = self.preview.as_ref().filter(|_| detached) {
+            let name = p.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            ui.add_space(6.0);
+            ui.add(egui::Label::new(RichText::new(name).heading()).wrap());
+            ui.add(egui::Label::new(RichText::new(p.path.display().to_string()).small().weak()).wrap());
+            ui.weak("No longer in the results. Save or discard your changes.");
+            (p.path.clone(), false)
+        } else {
             ui.add_space(12.0);
             ui.weak("Select a result to preview it here.");
             return;
         };
-        self.load_preview();
-        let v = self.shown.volume(hit.vol);
-        let e = *v.entry(hit.idx);
-        let name = v.name(hit.idx).to_string();
-        let path = v.full_path(hit.idx);
-        let source = v.source;
-
-        ui.add_space(6.0);
-        ui.add(egui::Label::new(RichText::new(&name).heading()).wrap());
-        ui.add(egui::Label::new(RichText::new(&path).small().weak()).wrap());
-        ui.weak(format!(
-            "{} · {} · indexed by {}",
-            format_size(e.size),
-            format_filetime(e.mtime, self.tz_offset),
-            source.label()
-        ));
         ui.add_space(4.0);
 
         let mut action = None;
@@ -1256,6 +1432,9 @@ impl FileCraftApp {
         let not_editable = self.preview.as_ref().and_then(|p| p.not_editable.clone());
 
         ui.horizontal_wrapped(|ui| {
+            if detached {
+                return;
+            }
             if ui.button("Open").clicked() {
                 action = Some(RowAction::Open);
             }
@@ -1265,7 +1444,7 @@ impl FileCraftApp {
             if ui.button("Copy path").clicked() {
                 action = Some(RowAction::CopyPath);
             }
-            if !e.is_dir() {
+            if !is_dir {
                 if !editing {
                     let resp = ui.add_enabled(can_edit, egui::Button::new("✏ Edit"));
                     let resp = match &not_editable {
@@ -1280,7 +1459,7 @@ impl FileCraftApp {
                     action = Some(RowAction::EditExternal);
                 }
             }
-            if ui.button("Properties").clicked() {
+            if cfg!(windows) && ui.button("Properties").clicked() {
                 action = Some(RowAction::Properties);
             }
         });
@@ -1299,7 +1478,7 @@ impl FileCraftApp {
                     ui.spinner();
                     ui.weak("Saving…");
                 } else if dirty {
-                    ui.colored_label(ui.visuals().warn_fg_color, "● modified");
+                    ui.colored_label(ui.visuals().warn_fg_color, "⏺ modified");
                 }
             });
             if let Some(style) = self.preview.as_ref().and_then(|p| p.mixed_newlines_saved_as()) {
@@ -1324,9 +1503,15 @@ impl FileCraftApp {
 
         if let Some(p) = self.preview.as_mut() {
             if p.editing {
+                let id = egui::Id::unique(PREVIEW_EDIT_ID);
+                if self.editor_session != p.edit_session {
+                    self.editor_session = p.edit_session;
+                    ui.ctx().data_mut(|d| d.remove::<egui::text_edit::TextEditState>(id));
+                }
                 egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
                     let resp = ui.add(
                         egui::TextEdit::multiline(&mut p.buffer)
+                            .id(id)
                             .code_editor()
                             .desired_width(f32::INFINITY)
                             .desired_rows(40)
@@ -1354,9 +1539,12 @@ impl FileCraftApp {
         }
         if cancel && let Some(p) = self.preview.as_mut() {
             p.cancel_edit();
+            if detached {
+                self.preview = None;
+            }
         }
         if reload {
-            self.request_preview(fs_path(&path), e.is_dir());
+            self.request_preview(path, is_dir);
         }
         if let Some(a) = action {
             self.run_action(a, ctx);
@@ -1373,7 +1561,7 @@ impl FileCraftApp {
             .unwrap_or_default();
         let closing = matches!(pending, Pending::Close);
         let mut choice = None;
-        let modal = egui::Modal::new(egui::Id::new("unsaved-changes")).show(ctx, |ui| {
+        let modal = egui::Modal::new(egui::Id::unique("unsaved-changes")).show(ctx, |ui| {
             ui.set_width(340.0);
             ui.heading("Unsaved changes");
             ui.label(format!("Save your changes to {name}?"));
@@ -1409,11 +1597,9 @@ impl FileCraftApp {
             }
         }
         match pending {
-            Some(Pending::Select(row)) => {
+            Some(Pending::Select { lower_name, path }) => {
                 self.preview = None;
-                if row < self.hits.len() {
-                    self.select(row);
-                }
+                self.select_pending(&lower_name, &path);
             }
             Some(Pending::Close) if closing => self.close_window(ctx),
             _ => {}
@@ -1427,10 +1613,10 @@ impl FileCraftApp {
     fn editor_confirm_modal(&mut self, ctx: &egui::Context) {
         let Some(confirm) = &self.editor_confirm else { return };
         let mut choice = None;
-        let modal = egui::Modal::new(egui::Id::new("confirm-elevated-editor")).show(ctx, |ui| {
+        let modal = egui::Modal::new(egui::Id::unique("confirm-elevated-editor")).show(ctx, |ui| {
             ui.set_width(420.0);
             ui.heading("Run the editor as administrator?");
-            ui.label("FileCraft is running as administrator, so the external editor would too.");
+            ui.label("Anything is running as administrator, so the external editor would too.");
             ui.add_space(4.0);
             ui.label(RichText::new(&confirm.command).monospace());
             match &confirm.program {
@@ -1453,9 +1639,8 @@ impl FileCraftApp {
         let Some(run) = choice else { return };
         let Some(EditorConfirm { command, file, program: Ok(program) }) = self.editor_confirm.take() else { return };
         if run {
-            let result = actions::edit_with(&program, &command, &file);
-            self.editor_confirmed = Some((command, program));
-            if let Err(e) = result {
+            self.editor_confirmed = Some((command.clone(), program.clone()));
+            if let Err(e) = self.shell_in_background(ctx, move || actions::edit_with(&program, &command, &file)) {
                 self.set_status(format!("Failed: {e}"));
             }
         }
@@ -1479,11 +1664,13 @@ impl FileCraftApp {
                 ui.strong("Drives");
                 for d in &self.drives {
                     let mut on = !self.excluded.contains(&d.letter);
-                    let label = if d.label.is_empty() {
-                        format!("{}:  ({})", d.letter, d.filesystem)
-                    } else {
-                        format!("{}:  {}  ({})", d.letter, d.label, d.filesystem)
-                    };
+                    let mut label = volume_name(d.letter);
+                    if !d.label.is_empty() {
+                        label.push_str(&format!("  {}", d.label));
+                    }
+                    if !d.filesystem.is_empty() {
+                        label.push_str(&format!("  ({})", d.filesystem));
+                    }
                     if ui.checkbox(&mut on, label).changed() {
                         changed_drives.push((d.letter, on));
                     }
@@ -1501,20 +1688,23 @@ impl FileCraftApp {
                 }
                 ui.add_space(10.0);
 
-                ui.strong("Quick search");
-                quick_toggled = ui
-                    .checkbox(&mut self.quick_search, "Search from anywhere with a hotkey")
-                    .on_hover_text("Closing the window then keeps FileCraft running in the notification area; use Exit to quit.")
-                    .changed();
-                ui.add_enabled_ui(self.quick_search, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label("Hotkey");
-                        let resp = ui.add(egui::TextEdit::singleline(&mut self.hotkey_text).desired_width(140.0));
-                        hotkey_lost_focus = resp.lost_focus();
+                // The hotkey and tray icon exist on Windows only.
+                if cfg!(windows) {
+                    ui.strong("Quick search");
+                    quick_toggled = ui
+                        .checkbox(&mut self.quick_search, "Search from anywhere with a hotkey")
+                        .on_hover_text("Closing the window then keeps Anything running in the notification area; use Exit to quit.")
+                        .changed();
+                    ui.add_enabled_ui(self.quick_search, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("Hotkey");
+                            let resp = ui.add(egui::TextEdit::singleline(&mut self.hotkey_text).desired_width(140.0));
+                            hotkey_lost_focus = resp.lost_focus();
+                        });
                     });
-                });
-                if let Some(err) = self.hotkey_text_error.as_ref().or(self.hotkey_error.as_ref()) {
-                    ui.colored_label(ui.visuals().error_fg_color, err);
+                    if let Some(err) = self.hotkey_text_error.as_ref().or(self.hotkey_error.as_ref()) {
+                        ui.colored_label(ui.visuals().error_fg_color, err);
+                    }
                 }
             });
         self.show_settings = open;
@@ -1554,7 +1744,7 @@ impl FileCraftApp {
             }
         }
         if clear_cache {
-            match std::fs::remove_dir_all(data_dir().join("index")) {
+            match crate::index::remove_own_dir(&data_dir().join("index")) {
                 Ok(()) => self.set_status("Deleted cached indexes; they are rebuilt on the next re-index"),
                 Err(e) => self.set_status(format!("Could not delete cache: {e}")),
             }
@@ -1594,7 +1784,7 @@ impl FileCraftApp {
                     ui.add_space(10.0);
                     ui.strong("Keyboard");
                     let keys: &[(&str, &str)] = &[
-                        ("↑ ↓  PgUp PgDn", "move the selection"),
+                        ("⬆ ⬇  PgUp PgDn", "move the selection"),
                         ("Enter / double-click", "open"),
                         ("Ctrl+Enter", "show in folder"),
                         ("Alt+Enter", "properties"),
@@ -1603,6 +1793,7 @@ impl FileCraftApp {
                         ("Ctrl+E", "open in the external editor"),
                         ("Ctrl+Shift+C", "copy full path"),
                         ("Ctrl+F / Esc", "focus the search box / clear it"),
+                        ("Tab", "switch between the search box and the results"),
                         ("F2", "toggle the preview pane"),
                         ("F5", "re-index all drives"),
                     ];
@@ -1613,24 +1804,27 @@ impl FileCraftApp {
                             ui.end_row();
                         }
                     });
-                    ui.add_space(10.0);
-                    ui.strong("Quick search bar");
-                    ui.label(format!("{} opens it from anywhere (File > Settings to change or turn off).", self.hotkey));
-                    let bar_keys: &[(&str, &str)] = &[
-                        ("Up / Down", "move the selection"),
-                        ("Enter", "open"),
-                        ("Ctrl+Enter", "show in folder"),
-                        ("Shift+Enter", "show all results in this window"),
-                        ("Ctrl+Shift+C", "copy full path"),
-                        ("Esc", "close the bar"),
-                    ];
-                    egui::Grid::new("bar-keys").striped(true).num_columns(2).show(ui, |ui| {
-                        for (k, d) in bar_keys {
-                            ui.monospace(*k);
-                            ui.label(*d);
-                            ui.end_row();
-                        }
-                    });
+                    // The hotkey and the bar exist on Windows only.
+                    if cfg!(windows) {
+                        ui.add_space(10.0);
+                        ui.strong("Quick search bar");
+                        ui.label(format!("{} opens it from anywhere (File > Settings to change or turn off).", self.hotkey));
+                        let bar_keys: &[(&str, &str)] = &[
+                            ("Up / Down", "move the selection"),
+                            ("Enter", "open"),
+                            ("Ctrl+Enter", "show in folder"),
+                            ("Shift+Enter", "show all results in this window"),
+                            ("Ctrl+Shift+C", "copy full path"),
+                            ("Esc", "close the bar"),
+                        ];
+                        egui::Grid::new("bar-keys").striped(true).num_columns(2).show(ui, |ui| {
+                            for (k, d) in bar_keys {
+                                ui.monospace(*k);
+                                ui.label(*d);
+                                ui.end_row();
+                            }
+                        });
+                    }
                 });
             });
         self.show_help = open;
@@ -1653,7 +1847,7 @@ fn show_content(ui: &mut egui::Ui, content: &mut Content) {
                 let mut view: &str = text;
                 ui.add(
                     egui::TextEdit::multiline(&mut view)
-                        .id(egui::Id::new(PREVIEW_TEXT_ID))
+                        .id(egui::Id::unique(PREVIEW_TEXT_ID))
                         .code_editor()
                         .desired_width(f32::INFINITY),
                 );
@@ -1689,21 +1883,32 @@ fn show_content(ui: &mut egui::Ui, content: &mut Content) {
     }
 }
 
+/// Another volume took `drive`'s letter: its details replace the old volume's in `drives` (so a
+/// later re-index is of the new volume), and the old volume's files leave the index, which is
+/// returned.
+fn replace_drive(drives: &mut [Drive], index: &Index, drive: Drive) -> Index {
+    let letter = drive.letter;
+    if let Some(d) = drives.iter_mut().find(|d| d.letter == letter) {
+        *d = drive;
+    }
+    index.without_volume(letter)
+}
+
 fn drive_chip(ui: &mut egui::Ui, s: &crate::indexer::VolumeStatus) {
     use std::sync::atomic::Ordering;
-    let letter = s.drive.letter;
+    let letter = volume_name(s.drive.letter);
     let progress = s.progress.load(Ordering::Relaxed);
     let total = s.total.load(Ordering::Relaxed);
     let (text, color, tip) = match &s.phase {
-        Phase::Waiting => (format!("{letter}: …"), None, "Waiting".to_string()),
+        Phase::Waiting => (format!("{letter} …"), None, "Waiting".to_string()),
         Phase::Indexing(Source::Mft) => {
             let pct = (progress * 100).checked_div(total).unwrap_or(0);
-            (format!("{letter}: {pct}%"), None, "Reading the NTFS master file table".to_string())
+            (format!("{letter} {pct}%"), None, "Reading the NTFS master file table".to_string())
         }
         Phase::Indexing(Source::Walk) => (
-            format!("{letter}: {}", group_digits(progress)),
+            format!("{letter} {}", group_digits(progress)),
             None,
-            "Scanning folders (run as administrator for much faster indexing)".to_string(),
+            if cfg!(windows) { "Scanning folders (run as administrator for much faster indexing)" } else { "Scanning folders" }.to_string(),
         ),
         Phase::Ready => {
             let mut tip = format!("{} entries", group_digits(s.entries));
@@ -1725,24 +1930,29 @@ fn drive_chip(ui: &mut egui::Ui, s: &crate::indexer::VolumeStatus) {
                     tip.push_str(&format!(" (last update {})", ago(at)));
                 }
             } else if let Some(err) = &s.watch_error {
-                tip.push_str(&format!("\nChanges are not followed ({err}): press F5 to re-index"));
+                tip.push_str(&format!("\nChanges are not followed right now ({err}); Anything keeps trying"));
             }
             if s.skipped > 0 {
                 tip.push_str(&format!("\n{} items could not be read and are missing", group_digits(s.skipped)));
             }
             if s.not_followed > 0 {
                 tip.push_str(&format!(
-                    "\n{} linked folders (junctions, symbolic links, mounted drives) were not entered",
+                    "\n{} folders (links, mounted drives, system folders, repeated paths) were not entered",
                     group_digits(s.not_followed)
                 ));
             }
             if let Some(err) = &s.cache_error {
                 tip.push_str(&format!("\nThe index could not be cached: {err}"));
             }
-            let mark = if s.refreshing { "⟳" } else { "✔" };
-            (format!("{letter}: {mark}"), Some(Color32::from_rgb(90, 170, 90)), tip)
+            if let Some(err) = s.refresh_error.as_ref().filter(|_| !s.refreshing) {
+                tip.push_str(&format!("\nRe-indexing failed, so these results may be out of date: {err}"));
+                (format!("{letter} ⚠"), Some(ui.visuals().warn_fg_color), tip)
+            } else {
+                let mark = if s.refreshing { "⟳" } else { "✔" };
+                (format!("{letter} {mark}"), Some(Color32::from_rgb(90, 170, 90)), tip)
+            }
         }
-        Phase::Failed(err) => (format!("{letter}: ✖"), Some(ui.visuals().error_fg_color), format!("Indexing failed: {err}")),
+        Phase::Failed(err) => (format!("{letter} ✖"), Some(ui.visuals().error_fg_color), format!("Indexing failed: {err}")),
     };
     let mut rt = RichText::new(text).small();
     if let Some(c) = color {
@@ -1785,16 +1995,17 @@ fn decode_sort(s: &str) -> Sort {
     Sort { key, descending: dir == "desc" }
 }
 
-impl eframe::App for FileCraftApp {
+impl eframe::App for AnythingApp {
     /// Also runs while the window is hidden, when `ui` does not: everything that has to keep going
     /// then (the tray icon, indexing for the bar, closing) belongs here.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.window_visible = ctx.input(|i| i.viewport().visible() != Some(false) && i.viewport().minimized != Some(true));
         self.handle_close_request(ctx);
         self.poll_background(ctx);
         self.poll();
         self.poll_save(ctx);
         self.poll_helper_start();
-        self.poll_shell();
+        self.poll_shell(ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -1803,9 +2014,8 @@ impl eframe::App for FileCraftApp {
         if self.background.is_some() {
             quick_bar::register(&ctx, &self.quick_bar);
         }
-        if self.pending.is_none() && self.editor_confirm.is_none() && !self.close_notice {
-            self.handle_keys(&ctx);
-        }
+        let key_action =
+            if self.pending.is_none() && self.editor_confirm.is_none() && !self.close_notice { self.handle_keys(&ctx) } else { None };
         self.poll();
         if self.indexer.is_busy() {
             ctx.request_repaint_after(Duration::from_millis(250));
@@ -1813,6 +2023,9 @@ impl eframe::App for FileCraftApp {
 
         egui::Panel::top("menu").show(ui, |ui| self.menu_bar(ui, &ctx));
         egui::Panel::top("search").show(ui, |ui| self.search_bar(ui));
+        if let Some(a) = key_action {
+            self.run_key_action(a, &ctx);
+        }
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui, &ctx));
         if self.show_preview {
             egui::Panel::right("preview")
@@ -1822,6 +2035,10 @@ impl eframe::App for FileCraftApp {
                 .show(ui, |ui| self.preview_panel(ui, &ctx));
         }
         egui::CentralPanel::default().show(ui, |ui| self.results_table(ui, &ctx));
+        // Like the Save button: nothing to write without changes, so no backup and rewrite.
+        if std::mem::take(&mut self.save_shortcut) && self.saving.is_none() && self.preview.as_ref().is_some_and(|p| p.editing && p.dirty) {
+            self.save_edit(false, None, &ctx);
+        }
 
         self.settings_window(&ctx);
         self.help_window(&ctx);
@@ -1855,7 +2072,7 @@ impl eframe::App for FileCraftApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        // Takes the tray icon away now; Windows only notices a dead one when the pointer crosses it.
+        // Asks the background thread to remove the tray icon; main waits briefly for it to finish.
         self.background = None;
     }
 }
@@ -1863,6 +2080,20 @@ impl eframe::App for FileCraftApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A disk that took a drive's letter: the old disk's files stayed searchable, and a later
+    /// re-index (F5, excluding and including the drive) used the old disk's serial.
+    #[test]
+    fn a_replaced_drive_drops_the_old_volume() {
+        let drive = |letter, volume_id| Drive { letter, filesystem: "NTFS".into(), label: String::new(), volume_id };
+        let mut drives = vec![drive('C', 1), drive('D', 5)];
+        let mut d = crate::index::tests::sample();
+        d.letter = 'D';
+        let index = Index::default().with_volume(Arc::new(crate::index::tests::sample())).with_volume(Arc::new(d));
+        let index = replace_drive(&mut drives, &index, drive('C', 2));
+        assert_eq!(drives, [drive('C', 2), drive('D', 5)]);
+        assert_eq!(index.volumes.iter().map(|v| v.letter).collect::<Vec<_>>(), ['D']);
+    }
 
     #[test]
     fn the_notice_comes_once_before_the_first_hide() {
@@ -1939,5 +2170,80 @@ mod tests {
         let own = SearchOptions { regex: true, ..Default::default() };
         let chosen = SearchOptions { match_path: true, ..Default::default() };
         assert_eq!(options_to_save(chosen, Some(own)), chosen);
+    }
+
+    fn tab() -> egui::RawInput {
+        egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: Key::Tab,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// One frame of the search box, a button after it and another text field, with Tab taken as
+    /// `handle_keys` takes it.
+    fn frame(ctx: &egui::Context, input: egui::RawInput, query: &mut String, other: &mut String) -> Option<TabMove> {
+        let mut moved = None;
+        let mut output = ctx.run_ui(input, |ui| {
+            moved = take_tab(ui.ctx());
+            if moved == Some(TabMove::ToSearchBox) {
+                select_all_text(ui.ctx(), egui::Id::unique(SEARCH_BOX_ID), query);
+            }
+            ui.add(egui::TextEdit::singleline(&mut *query).id(egui::Id::unique(SEARCH_BOX_ID)));
+            let _ = ui.button("Next");
+            ui.add(egui::TextEdit::singleline(&mut *other).id(egui::Id::unique("other")));
+        });
+        // No renderer takes the font texture here.
+        output.textures_delta.clear();
+        moved
+    }
+
+    fn focused(ctx: &egui::Context) -> Option<egui::Id> {
+        ctx.memory(|m| m.focused())
+    }
+
+    /// Tab used to hand the focus from the search box to the next widget in egui's order.
+    #[test]
+    fn tab_moves_from_the_search_box_to_the_results() {
+        let ctx = egui::Context::default();
+        let (mut query, mut other) = ("report".to_string(), String::new());
+        let _ = frame(&ctx, Default::default(), &mut query, &mut other);
+        ctx.memory_mut(|m| m.request_focus(egui::Id::unique(SEARCH_BOX_ID)));
+        let _ = frame(&ctx, Default::default(), &mut query, &mut other);
+
+        assert_eq!(frame(&ctx, tab(), &mut query, &mut other), Some(TabMove::ToResults));
+        assert_eq!(focused(&ctx), None);
+        let _ = frame(&ctx, Default::default(), &mut query, &mut other);
+        assert_eq!(focused(&ctx), None);
+    }
+
+    #[test]
+    fn tab_from_the_results_selects_the_whole_query() {
+        let ctx = egui::Context::default();
+        let (mut query, mut other) = ("report".to_string(), String::new());
+        let _ = frame(&ctx, Default::default(), &mut query, &mut other);
+
+        assert_eq!(frame(&ctx, tab(), &mut query, &mut other), Some(TabMove::ToSearchBox));
+        let _ = frame(&ctx, Default::default(), &mut query, &mut other);
+        assert_eq!(focused(&ctx), Some(egui::Id::unique(SEARCH_BOX_ID)));
+        let range = egui::TextEdit::load_state(&ctx, egui::Id::unique(SEARCH_BOX_ID)).and_then(|s| s.cursor.char_range());
+        let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(6));
+        assert_eq!(range.map(|r| r.as_sorted_char_range()), Some(all.as_sorted_char_range()));
+    }
+
+    #[test]
+    fn other_text_fields_keep_tab() {
+        let ctx = egui::Context::default();
+        let (mut query, mut other) = ("report".to_string(), String::new());
+        let _ = frame(&ctx, Default::default(), &mut query, &mut other);
+        ctx.memory_mut(|m| m.request_focus(egui::Id::unique("other")));
+        let _ = frame(&ctx, Default::default(), &mut query, &mut other);
+
+        assert_eq!(frame(&ctx, tab(), &mut query, &mut other), None);
     }
 }

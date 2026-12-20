@@ -13,6 +13,7 @@ mod quick_bar;
 mod search;
 mod util;
 mod walk;
+#[cfg(windows)]
 mod watch;
 
 use eframe::egui;
@@ -25,30 +26,33 @@ fn main() -> eframe::Result {
         std::process::exit(mft_helper::run_helper(&pipe));
     }
 
-    // Closing the window keeps FileCraft running in the notification area, so starting it again
-    // means "show me the window".
+    // Closing the window keeps Anything running in the notification area, so starting the same
+    // executable again means "show me the window".
     if hotkey::activate_running_instance() {
         return Ok(());
     }
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("FileCraft")
+            .with_title("Anything")
             .with_inner_size([1200.0, 760.0])
             .with_min_inner_size([640.0, 400.0])
             .with_icon(app_icon()),
         persist_window: true,
         ..Default::default()
     };
-    eframe::run_native(
-        "FileCraft",
+    let result = eframe::run_native(
+        "Anything",
         options,
         Box::new(|cc| {
             #[cfg(windows)]
             set_taskbar_icon(cc);
-            Ok(Box::new(app::FileCraftApp::new(cc)))
+            Ok(Box::new(app::AnythingApp::new(cc)))
         }),
-    )
+    );
+    // The window has gone, so waiting for the tray icon to be removed freezes nothing.
+    hotkey::finish_shutdown();
+    result
 }
 
 /// The window and taskbar icon, decoded from the PNG baked into the binary.

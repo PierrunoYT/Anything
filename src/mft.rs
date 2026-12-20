@@ -1,6 +1,9 @@
 //! Fast indexer: reads the NTFS master file table straight from the volume, the same technique
 //! Everything uses. Opening `\\.\C:` for reading requires administrator rights.
 
+// Volumes are read on Windows only; elsewhere the parser is built and tested but never run.
+#![cfg_attr(not(windows), allow(dead_code))]
+
 use crate::index::{ATTR_DIRECTORY, NONE, Source, VolumeBuilder, VolumeIndex, valid_name};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
@@ -47,6 +50,9 @@ struct Rec {
     seq: u16,
     name_ns: u8,
     has_name: bool,
+    /// The name is not valid UTF-16 (an unpaired surrogate) and is indexed as `?`. Like the
+    /// folder scan, such a folder's contents are left out: their paths would be wrong.
+    bad_name: bool,
     in_use: bool,
     is_dir: bool,
     attrs: u32,
@@ -84,7 +90,9 @@ pub fn read_volume(
     let cluster = info.BytesPerCluster as u64;
     let record_size = info.BytesPerFileRecordSegment as usize;
     let total_clusters = u64::try_from(info.TotalClusters).map_err(|_| geometry())?;
-    if record_size < RECORD_HEADER_LEN || cluster == 0 || !READ_CHUNK.is_multiple_of(record_size) {
+    // NTFS clusters are at most 2 MiB; a larger value is a crafted or corrupt volume, and would
+    // size buffers by it.
+    if record_size < RECORD_HEADER_LEN || cluster == 0 || cluster > READ_CHUNK as u64 || !READ_CHUNK.is_multiple_of(record_size) {
         return Err(geometry());
     }
     let volume_bytes = total_clusters.checked_mul(cluster).ok_or_else(geometry)?;
@@ -126,22 +134,25 @@ pub fn read_volume(_: char, _: &AtomicUsize, _: &AtomicUsize, _: &AtomicBool) ->
     anyhow::bail!("MFT indexing is only available on Windows")
 }
 
+fn out_of_memory() -> anyhow::Error {
+    anyhow::anyhow!("not enough memory to read the $MFT")
+}
+
 /// `n` copies of `value`, or an error instead of aborting when the memory is not available.
 fn try_filled<T: Clone>(n: usize, value: T) -> anyhow::Result<Vec<T>> {
     let mut v = Vec::new();
-    v.try_reserve_exact(n).map_err(|_| anyhow::anyhow!("not enough memory to read the $MFT"))?;
+    v.try_reserve_exact(n).map_err(|_| out_of_memory())?;
     v.resize(n, value);
     Ok(v)
 }
 
 /// The per-record state and the name arena for `record_count` records. Allocated fallibly: a
-/// table too big for the memory available fails, and the folder scan runs instead.
+/// table too big for the memory available fails, and the folder scan runs instead. The arena
+/// and the hard-link list also grow fallibly past this estimate ([`parse_record`]).
 fn record_state(record_count: usize) -> anyhow::Result<(Vec<Rec>, String)> {
     let recs = try_filled(record_count, Rec::default())?;
     let mut names = String::new();
-    names
-        .try_reserve(record_count.saturating_mul(16))
-        .map_err(|_| anyhow::anyhow!("not enough memory to read the $MFT"))?;
+    names.try_reserve(record_count.saturating_mul(16)).map_err(|_| out_of_memory())?;
     Ok((recs, names))
 }
 
@@ -167,6 +178,8 @@ fn read_records(
     // `buf[..filled]` holds $MFT from byte `frn * record_size`: at most a partial record
     // between reads.
     let (mut frn, mut filled) = (0usize, 0usize);
+    // Extension records read before their base record, kept (fixed up) until it is read.
+    let mut deferred: Vec<(usize, Vec<u8>)> = Vec::new();
     // `mft_runs` keeps every run inside the volume, so these byte offsets cannot overflow.
     'runs: for &(lcn, clusters) in runs {
         let run_bytes = clusters * cluster;
@@ -181,16 +194,20 @@ fn read_records(
             }
             let want = (run_bytes - done).min((READ_CHUNK - filled) as u64).min(left) as usize;
             let chunk = &mut buf[filled..filled + want];
-            match lcn {
-                Some(lcn) => read(lcn * cluster + done, chunk)?,
-                // Sparse run: no records stored.
-                None => chunk.fill(0),
-            }
+            // `runs_cover_records` rejected sparse runs among the records.
+            let Some(lcn) = lcn else { anyhow::bail!("sparse $MFT run among the records") };
+            read(lcn * cluster + done, chunk)?;
             filled += want;
             done += want as u64;
             let whole = filled - filled % record_size;
             for record in buf[..whole].chunks_exact_mut(record_size) {
-                parse_record(record, frn, recs, names, links);
+                if parse_record(record, frn, recs, names, links)? == Parsed::Deferred {
+                    deferred.try_reserve(1).map_err(|_| out_of_memory())?;
+                    let mut copy = Vec::new();
+                    copy.try_reserve_exact(record_size).map_err(|_| out_of_memory())?;
+                    copy.extend_from_slice(record);
+                    deferred.push((frn, copy));
+                }
                 frn += 1;
             }
             buf.copy_within(whole..filled, 0);
@@ -200,6 +217,9 @@ fn read_records(
     }
     if frn < record_count {
         anyhow::bail!("$MFT data runs covered {frn} of {record_count} records");
+    }
+    for (frn, record) in &deferred {
+        parse_fixed_record(record, *frn, recs, names, links, false)?;
     }
     Ok(())
 }
@@ -321,19 +341,62 @@ fn resident_value(attr: &[u8]) -> Option<&[u8]> {
     attr.get(off..off.checked_add(len)?)
 }
 
-fn parse_record(record: &mut [u8], frn: usize, recs: &mut [Rec], names: &mut String, links: &mut Vec<Link>) {
+/// What [`parse_record`] did with a record.
+#[derive(Debug, PartialEq, Eq)]
+enum Parsed {
+    /// Parsed, or skipped as unused or invalid.
+    Done,
+    /// An extension record whose base record comes later in $MFT. Its base reference can only
+    /// be checked once the base is read, so the caller parses the fixed-up record again then
+    /// ([`parse_fixed_record`] with `defer` false).
+    Deferred,
+}
+
+/// Parses one record into `recs`. Fails only when the name arena or the hard-link list cannot
+/// grow, so a volume too big for the memory available falls back to the folder scan instead of
+/// aborting the process.
+fn parse_record(record: &mut [u8], frn: usize, recs: &mut [Rec], names: &mut String, links: &mut Vec<Link>) -> anyhow::Result<Parsed> {
     // The flags (0x16) and base reference (0x20) below must lie inside the record.
     if record.len() < RECORD_HEADER_LEN || !apply_fixup(record) {
-        return;
+        return Ok(Parsed::Done);
     }
+    parse_fixed_record(record, frn, recs, names, links, true)
+}
+
+/// [`parse_record`] for a record whose fixups are applied. With `defer`, an extension record
+/// whose base record is not read yet is left for later instead of parsed.
+fn parse_fixed_record(
+    record: &[u8],
+    frn: usize,
+    recs: &mut [Rec],
+    names: &mut String,
+    links: &mut Vec<Link>,
+    defer: bool,
+) -> anyhow::Result<Parsed> {
     let flags = u16_at(record, 0x16);
     if flags & RECORD_IN_USE == 0 {
-        return;
+        return Ok(Parsed::Done);
     }
-    // Extension records hold overflow attributes of a base record.
-    let base = (u64_at(record, 0x20) & REF_MASK) as usize;
-    let target = if base != 0 { base } else { frn };
-    let Some(rec) = recs.get_mut(target) else { return };
+    // Extension records hold overflow attributes of a base record. The base reference carries
+    // the base record's sequence number: a stale extension record (its base deleted and the
+    // record reused) must not lend its names and sizes to the new file.
+    let base_ref = u64_at(record, 0x20);
+    let base = (base_ref & REF_MASK) as usize;
+    if base >= recs.len() {
+        return Ok(Parsed::Done);
+    }
+    if base != 0 && base >= frn && defer {
+        return Ok(Parsed::Deferred);
+    }
+    let target = if base == 0 {
+        frn
+    } else {
+        match referenced(recs, base_ref).filter(|&b| recs[b].in_use) {
+            Some(b) => b,
+            None => return Ok(Parsed::Done),
+        }
+    };
+    let Some(rec) = recs.get_mut(target) else { return Ok(Parsed::Done) };
     if base == 0 {
         rec.in_use = true;
         rec.is_dir = flags & RECORD_IS_DIRECTORY != 0;
@@ -369,15 +432,24 @@ fn parse_record(record: &mut [u8], frn: usize, recs: &mut [Rec], names: &mut Str
                     .iter()
                     .map(|&c| u16::from_le_bytes(c))
                     .collect();
-                let name = String::from_utf16_lossy(&units);
-                if names.len() + name.len() > u32::MAX as usize {
-                    continue; // name offsets are 32-bit
-                }
+                // Not U+FFFD: that is a valid name character, so a path through it would look
+                // fine but name nothing (or another file). `?` cannot occur in a real name.
+                let decoded = String::from_utf16(&units);
+                let bad_name = decoded.is_err();
+                let name = decoded.unwrap_or_else(|_| "?".to_owned());
+                // Name offsets are 32-bit. Skipping the name would publish a partial index (a
+                // nameless folder loses its whole subtree); failing falls back to the folder scan.
+                anyhow::ensure!(
+                    names.len() + name.len() <= u32::MAX as usize,
+                    "the drive's names exceed 4 GiB, more than the NTFS reader can hold"
+                );
                 let name_off = names.len() as u32;
                 let name_len = name.len().min(u16::MAX as usize) as u16;
+                names.try_reserve(name.len()).map_err(|_| out_of_memory())?;
                 names.push_str(&name);
                 let parent = u64_at(v, 0);
                 if another_link {
+                    links.try_reserve(1).map_err(|_| out_of_memory())?;
                     links.push(Link { frn: target, parent, name_off, name_len });
                     continue;
                 }
@@ -385,6 +457,7 @@ fn parse_record(record: &mut [u8], frn: usize, recs: &mut [Rec], names: &mut Str
                 rec.name_len = name_len;
                 rec.name_ns = namespace;
                 rec.has_name = true;
+                rec.bad_name = bad_name;
                 rec.parent = parent;
             }
             ATTR_DATA if attr_name_len == 0 => {
@@ -400,6 +473,7 @@ fn parse_record(record: &mut [u8], frn: usize, recs: &mut [Rec], names: &mut Str
             _ => {}
         }
     }
+    Ok(Parsed::Done)
 }
 
 /// `(starting LCN or None when sparse, length in clusters)`, in VCN order.
@@ -444,12 +518,13 @@ fn mft_data_runs(
             data_piece(rec0, vcn).and_then(|a| decode_runs(a, total_clusters))
         } else {
             let mut record = vec![0u8; record_size];
-            let offset = frn
-                .checked_mul(record_size as u64)
-                .and_then(|byte| volume_offset(&runs, cluster, byte))
-                .ok_or_else(|| format!("$MFT extension record {frn} lies outside the runs read so far"))?;
-            if !read(offset, &mut record) || !apply_fixup(&mut record) {
-                return Err(format!("cannot read $MFT extension record {frn}"));
+            let byte = frn.checked_mul(record_size as u64).ok_or_else(|| format!("$MFT extension record {frn} is out of range"))?;
+            if !read_mft_bytes(&runs, cluster, byte, &mut record, read) || !apply_fixup(&mut record) {
+                return Err(format!("cannot read $MFT extension record {frn} from the runs read so far"));
+            }
+            // A free record, or one extending another file, is not part of $MFT's run list.
+            if u16_at(&record, 0x16) & RECORD_IN_USE == 0 || u64_at(&record, 0x20) & REF_MASK != 0 {
+                return Err(format!("record {frn} is not an extension record of $MFT"));
             }
             data_piece(&record, vcn).and_then(|a| decode_runs(a, total_clusters))
         };
@@ -463,6 +538,23 @@ fn mft_data_runs(
         return Err("$MFT has no data runs".into());
     }
     Ok(runs)
+}
+
+/// Reads `buf.len()` bytes of $MFT from its byte `byte`, one cluster at a time through `runs`:
+/// with clusters smaller than records, a record can straddle two runs. `false` when `runs` do
+/// not cover the bytes (or reach a sparse run) or a read fails.
+fn read_mft_bytes(runs: &[(Option<u64>, u64)], cluster: u64, byte: u64, buf: &mut [u8], read: &mut dyn FnMut(u64, &mut [u8]) -> bool) -> bool {
+    let mut done = 0;
+    while done < buf.len() {
+        let Some(pos) = byte.checked_add(done as u64) else { return false };
+        let Some(offset) = volume_offset(runs, cluster, pos) else { return false };
+        let n = (cluster - pos % cluster).min((buf.len() - done) as u64) as usize;
+        if !read(offset, &mut buf[done..done + n]) {
+            return false;
+        }
+        done += n;
+    }
+    true
 }
 
 /// `(starting VCN, record number)` of every piece of $MFT's unnamed $DATA attribute, sorted by
@@ -484,13 +576,17 @@ fn attribute_list_data_pieces(
         }
         let size = usize::try_from(u64_at(list_attr, 0x30)).ok().filter(|&s| s <= 16 << 20).ok_or("invalid $ATTRIBUTE_LIST size")?;
         let runs = decode_runs(list_attr, total_clusters).ok_or("invalid $ATTRIBUTE_LIST runs")?;
-        let mut bytes = Vec::with_capacity(size);
+        let no_memory = "not enough memory for $ATTRIBUTE_LIST";
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(size).map_err(|_| no_memory)?;
         for (lcn, clusters) in runs {
             // Only what the list still needs, in whole clusters: a run may be far longer.
             let missing = (size - bytes.len()) as u64;
             let len = clusters.checked_mul(cluster).ok_or("invalid $ATTRIBUTE_LIST runs")?.min(missing.next_multiple_of(cluster));
+            let len = usize::try_from(len).map_err(|_| "invalid $ATTRIBUTE_LIST runs")?;
             let start = bytes.len();
-            bytes.resize(start + len as usize, 0);
+            bytes.try_reserve(len).map_err(|_| no_memory)?;
+            bytes.resize(start + len, 0);
             match lcn {
                 Some(lcn) if read(lcn * cluster, &mut bytes[start..]) => {}
                 Some(_) => return Err("cannot read $ATTRIBUTE_LIST".into()),
@@ -596,14 +692,24 @@ fn decode_runs(attr: &[u8], total_clusters: u64) -> Option<Runs> {
     (!runs.is_empty()).then_some(runs)
 }
 
-/// Whether `runs` (in clusters of `cluster` bytes) hold at least `record_count` records. When
+/// Whether `runs` (in clusters of `cluster` bytes) store at least `record_count` records. When
 /// $MFT is fragmented enough, record 0 holds only the first part of its run list and the rest
 /// lives in extension records, so the runs found there can cover less than the whole table.
+/// A sparse run among the records stores none of them: they would read as zeros and vanish.
 fn runs_cover_records(runs: &[(Option<u64>, u64)], cluster: u64, record_size: u64, record_count: u64) -> bool {
-    let bytes = runs
-        .iter()
-        .try_fold(0u64, |acc, &(_, clusters)| acc.checked_add(clusters.checked_mul(cluster)?));
-    bytes.is_some_and(|b| b / record_size >= record_count)
+    let Some(needed) = record_count.checked_mul(record_size) else { return false };
+    let mut bytes = 0u64;
+    for &(lcn, clusters) in runs {
+        if bytes >= needed {
+            break;
+        }
+        if lcn.is_none() {
+            return false;
+        }
+        let Some(b) = clusters.checked_mul(cluster).and_then(|b| bytes.checked_add(b)) else { return false };
+        bytes = b;
+    }
+    bytes >= needed
 }
 
 /// Keeps records reachable from the root through valid parents and turns them into an index.
@@ -628,7 +734,7 @@ fn build(letter: char, recs: &[Rec], names: &str, links: &[Link], start: Instant
             let r = &recs[cur];
             // No depth limit: a loop ends at a VISITING record and is rejected, so deep folders
             // are indexed like the folder scan does instead of being dropped.
-            let parent = referenced(recs, r.parent);
+            let parent = referenced(recs, r.parent).filter(|&p| !recs[p].bad_name);
             let Some(parent) = parent.filter(|_| r.in_use && r.has_name && cur >= FIRST_USER_RECORD) else {
                 state[cur] = INVALID;
                 break;
@@ -670,12 +776,13 @@ fn build(letter: char, recs: &[Rec], names: &str, links: &[Link], start: Instant
         // Valid records have a valid parent.
         builder.push(name_at(r.name_off, r.name_len), ids[(r.parent & REF_MASK) as usize], attrs_of(r), size, r.mtime);
     }
-    // Further hard links of indexed files, under folders that are indexed too. Pushed after
-    // every record, so the ids above still match the builder's.
+    // Further hard links of files, under folders that are indexed. Pushed after every record, so
+    // the ids above still match the builder's. The file's first name need not be indexed: when
+    // it lies somewhere unreachable (under `$Extend`), its other names are still real paths.
     for l in links {
         let parent = referenced(recs, l.parent).unwrap_or(usize::MAX);
-        let Some(r) = recs.get(l.frn).filter(|r| !r.is_dir && ids[l.frn] != NONE) else { continue };
-        let Some(&parent_id) = ids.get(parent).filter(|&&id| id != NONE) else { continue };
+        let Some(r) = recs.get(l.frn).filter(|r| !r.is_dir && r.in_use && r.has_name && l.frn >= FIRST_USER_RECORD) else { continue };
+        let Some(&parent_id) = ids.get(parent).filter(|&&id| id != NONE && !recs[parent].bad_name) else { continue };
         builder.push(name_at(l.name_off, l.name_len), parent_id, attrs_of(r), r.size, r.mtime);
     }
     builder.check_capacity()?;
@@ -685,6 +792,7 @@ fn build(letter: char, recs: &[Rec], names: &str, links: &[Link], start: Instant
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::native;
 
     const RECORD: usize = 1024;
 
@@ -808,9 +916,13 @@ mod tests {
     #[test]
     fn partial_mft_run_lists_are_rejected() {
         // 0x20 clusters of 4 KiB hold 128 records of 1 KiB.
-        let runs = [(Some(0x1000), 0x10), (None, 0x10)];
+        let runs = [(Some(0x1000), 0x10), (Some(0x2000), 0x10)];
         assert!(runs_cover_records(&runs, 4096, 1024, 128));
         assert!(!runs_cover_records(&runs, 4096, 1024, 129));
+        // A sparse run stores no records: those in it used to read as zeros and vanish.
+        assert!(!runs_cover_records(&[(Some(0x1000), 0x10), (None, 0x10)], 4096, 1024, 128));
+        // Past the records, a sparse run is harmless.
+        assert!(runs_cover_records(&[(Some(0x1000), 0x10), (None, 0x10)], 4096, 1024, 64));
         assert!(!runs_cover_records(&[(Some(1), u64::MAX)], 4096, 1024, 1));
 
         // An attribute that starts past VCN 0 is an extension piece, not the start of the list.
@@ -908,6 +1020,39 @@ mod tests {
         let mut plain = record(RECORD_IN_USE, 0, &[data_at(0, &[0x11, 0x08, 0x02])]);
         assert!(apply_fixup(&mut plain));
         assert_eq!(mft_data_runs(&plain, 64, CLUSTER, RECORD, &mut read).unwrap(), vec![(Some(2), 8)]);
+
+        // A free record 16, or one extending another file, does not continue $MFT's runs.
+        for (flags, base) in [(0, 0), (RECORD_IN_USE, 5 | (1 << 48))] {
+            disk[at..at + RECORD].copy_from_slice(&record(flags, base, &[data_at(8, &[0x11, 0x08, 0x14])]));
+            let mut read = |offset: u64, buf: &mut [u8]| {
+                let o = offset as usize;
+                disk.get(o..o + buf.len()).map(|src| buf.copy_from_slice(src)).is_some()
+            };
+            let err = mft_data_runs(&rec0(&[(0, 0), (8, 16)]), 64, CLUSTER, RECORD, &mut read).unwrap_err();
+            assert!(err.contains("not an extension record"), "{err}");
+        }
+    }
+
+    /// With 512-byte clusters and 1 KiB records, an extension record of $MFT can straddle two of
+    /// its runs. It was read as one contiguous block, so its second half came from the wrong
+    /// cluster.
+    #[test]
+    fn extension_records_straddling_two_runs_are_read_whole() {
+        const CLUSTER: u64 = 512;
+        let mut disk = vec![0u8; 64 * CLUSTER as usize];
+        // Record 0's piece: VCN 0-2 at LCN 10, VCN 3-5 at LCN 40. Record 1 (bytes 1024-2047)
+        // is VCN 2 (LCN 12) and VCN 3 (LCN 40); it holds the piece from VCN 6: LCN 50.
+        let rec1 = record(RECORD_IN_USE, 1 << 48, &[data_at(6, &[0x11, 0x02, 0x32])]);
+        disk[12 * 512..13 * 512].copy_from_slice(&rec1[..512]);
+        disk[40 * 512..41 * 512].copy_from_slice(&rec1[512..]);
+        let mut rec0 = record(RECORD_IN_USE, 0, &[attribute_list(&[(0, 0), (6, 1)]), data_at(0, &[0x11, 0x03, 0x0A, 0x11, 0x03, 0x1E])]);
+        assert!(apply_fixup(&mut rec0));
+        let mut read = |offset: u64, buf: &mut [u8]| {
+            let o = offset as usize;
+            disk.get(o..o + buf.len()).map(|src| buf.copy_from_slice(src)).is_some()
+        };
+        let runs = mft_data_runs(&rec0, 64, CLUSTER, RECORD, &mut read).unwrap();
+        assert_eq!(runs, vec![(Some(10), 3), (Some(40), 3), (Some(50), 2)]);
     }
 
     /// With 512-byte clusters and 1 KiB records, a run of an odd number of clusters ends in the
@@ -936,6 +1081,38 @@ mod tests {
         assert_eq!(progress.load(Ordering::Relaxed), 3);
     }
 
+    /// An extension record's base reference carries the base record's sequence number. A stale
+    /// extension (its base deleted and the record reused) used to lend its names and size to
+    /// the new file; it is now dropped. An extension stored before its base is still merged.
+    #[test]
+    fn extension_records_need_a_matching_base() {
+        const CLUSTER: u64 = 4096;
+        let dir = RECORD_IN_USE | RECORD_IS_DIRECTORY;
+        let mut mft = vec![0u8; 20 * RECORD];
+        let mut put = |frn: usize, r: Vec<u8>| mft[frn * RECORD..(frn + 1) * RECORD].copy_from_slice(&r);
+        put(5, record(dir, 0, &[file_name(5, ".", 3)]));
+        // Extension of record 18, stored before it.
+        put(16, record(RECORD_IN_USE, 18 | (1 << 48), &[file_name(5, "early.txt", 1), non_resident_data(7, &[0x11, 0x01, 0x05])]));
+        // Extension of record 19's previous file (sequence 1); 19 now holds sequence 2.
+        put(17, record(RECORD_IN_USE, 19 | (1 << 48), &[file_name(5, "stale.txt", 1), non_resident_data(999, &[0x11, 0x01, 0x05])]));
+        put(18, record(RECORD_IN_USE, 0, &[]));
+        put(19, record_seq(2, RECORD_IN_USE, 0, &[file_name(5, "new.txt", 1)]));
+        let mut read = |offset: u64, buf: &mut [u8]| {
+            let o = offset as usize;
+            buf.copy_from_slice(&mft[o..o + buf.len()]);
+            Ok(())
+        };
+        let (mut recs, mut names, mut links) = (vec![Rec::default(); 20], String::new(), Vec::new());
+        let progress = AtomicUsize::new(0);
+        read_records(&[(Some(0), 5)], CLUSTER, RECORD, &mut recs, &mut names, &mut links, &progress, &AtomicBool::new(false), &mut read)
+            .unwrap();
+
+        let v = build('C', &recs, &names, &links, Instant::now()).unwrap();
+        let mut files: Vec<(String, u64)> = v.by_name.iter().map(|&i| (v.full_path(i), v.entry(i).size)).collect();
+        files.sort();
+        assert_eq!(files, [(native(r"C:\early.txt"), 7), (native(r"C:\new.txt"), 0)]);
+    }
+
     /// FC-10: a record shorter than the fixed header is ignored rather than read out of bounds.
     #[test]
     fn short_records_are_ignored() {
@@ -946,13 +1123,15 @@ mod tests {
         short[0x16..0x18].copy_from_slice(&RECORD_IN_USE.to_le_bytes()); // so the base reference at 0x20 is read
         short[0x1E..0x20].copy_from_slice(&[0, 0]); // matches the zero sequence number at 8
         let mut recs = vec![Rec::default(); 4];
-        parse_record(&mut short, 1, &mut recs, &mut String::new(), &mut Vec::new());
+        parse_record(&mut short, 1, &mut recs, &mut String::new(), &mut Vec::new()).unwrap();
         assert!(!recs[1].in_use);
     }
 
     /// Record state that cannot be allocated is an error, so the folder scan runs. It was
     /// allocated infallibly, and up to about 3.7 GB below the record cap, so a machine short of
-    /// memory aborted instead.
+    /// memory aborted instead. Not on macOS: it overcommits, so the reservation succeeds and
+    /// filling it gets the test killed. The reader runs on Windows only, which does not.
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn record_state_that_does_not_fit_is_an_error() {
         assert!(record_state(1 << 40).is_err());
@@ -996,14 +1175,67 @@ mod tests {
             ),
         ];
         for (frn, rec) in raw.iter_mut() {
-            parse_record(rec, *frn, &mut recs, &mut names, &mut links);
+            parse_record(rec, *frn, &mut recs, &mut names, &mut links).unwrap();
         }
         assert_eq!(links.len(), 2);
 
         let v = build('C', &recs, &names, &links, Instant::now()).unwrap();
         let mut paths: Vec<String> = v.by_name.iter().map(|&i| v.full_path(i)).collect();
         paths.sort();
-        assert_eq!(paths, [r"C:\Users", r"C:\Users\a.txt", r"C:\b link.txt"]);
+        assert_eq!(paths, [r"C:\Users", r"C:\Users\a.txt", r"C:\b link.txt"].map(native));
+    }
+
+    /// A file whose first name was under an unreachable folder lost its other hard links too,
+    /// though they sit in ordinary folders.
+    #[test]
+    fn hard_links_survive_an_unreachable_first_name() {
+        let mut recs = vec![Rec::default(); 20];
+        let mut names = String::new();
+        let mut links = Vec::new();
+        let dir = RECORD_IN_USE | RECORD_IS_DIRECTORY;
+        let mut raw = [
+            (5, record(dir, 0, &[file_name(5, ".", 3)])),
+            (16, record(dir, 0, &[file_name(5, "Users", 3)])),
+            (17, record(RECORD_IN_USE, 0, &[file_name(11, "in extend", 1), file_name(16, "visible.txt", 1)])),
+        ];
+        for (frn, rec) in raw.iter_mut() {
+            parse_record(rec, *frn, &mut recs, &mut names, &mut links).unwrap();
+        }
+
+        let v = build('C', &recs, &names, &links, Instant::now()).unwrap();
+        let mut paths: Vec<String> = v.by_name.iter().map(|&i| v.full_path(i)).collect();
+        paths.sort();
+        assert_eq!(paths, [r"C:\Users", r"C:\Users\visible.txt"].map(native));
+    }
+
+    /// A name with an unpaired surrogate was decoded with U+FFFD, a valid name character, so the
+    /// entry and everything under it got paths that name nothing. Like the folder scan, it is now
+    /// indexed as `?` and its contents are left out.
+    #[test]
+    fn invalid_utf16_names_are_indexed_as_question_marks() {
+        let mut recs = vec![Rec::default(); 20];
+        let mut names = String::new();
+        let mut links = Vec::new();
+        let dir = RECORD_IN_USE | RECORD_IS_DIRECTORY;
+        let unpaired = |parent| {
+            let mut a = file_name(parent, "xx", 1);
+            a[0x18 + 0x42..0x18 + 0x44].copy_from_slice(&0xD800u16.to_le_bytes());
+            a
+        };
+        let mut raw = [
+            (5, record(dir, 0, &[file_name(5, ".", 3)])),
+            (16, record(dir, 0, &[unpaired(5)])),
+            (17, record(RECORD_IN_USE, 0, &[file_name(16, "inside.txt", 1)])),
+            (18, record(RECORD_IN_USE, 0, &[unpaired(5), file_name(16, "link inside.txt", 1)])),
+        ];
+        for (frn, rec) in raw.iter_mut() {
+            parse_record(rec, *frn, &mut recs, &mut names, &mut links).unwrap();
+        }
+
+        let v = build('C', &recs, &names, &links, Instant::now()).unwrap();
+        let mut paths: Vec<String> = v.by_name.iter().map(|&i| v.full_path(i)).collect();
+        paths.sort();
+        assert_eq!(paths, [r"C:\?", r"C:\?"].map(native));
     }
 
     /// A parent reference carries the parent record's sequence number. When a folder is deleted
@@ -1024,13 +1256,13 @@ mod tests {
             (18, record(RECORD_IN_USE, 0, &[file_name_ref(16 | (2 << 48), "new child.txt", 1), file_name(16, "old link.txt", 1)])),
         ];
         for (frn, rec) in raw.iter_mut() {
-            parse_record(rec, *frn, &mut recs, &mut names, &mut links);
+            parse_record(rec, *frn, &mut recs, &mut names, &mut links).unwrap();
         }
 
         let v = build('C', &recs, &names, &links, Instant::now()).unwrap();
         let mut paths: Vec<String> = v.by_name.iter().map(|&i| v.full_path(i)).collect();
         paths.sort();
-        assert_eq!(paths, [r"C:\New", r"C:\New\new child.txt"]);
+        assert_eq!(paths, [r"C:\New", r"C:\New\new child.txt"].map(native));
     }
 
     /// A torn read of the root record (5) leaves it unparsed with sequence number 0, so no child
@@ -1050,7 +1282,7 @@ mod tests {
             let mut raw = vec![(16, record(dir, 0, &[file_name(5, "Users", 3)]))];
             raw.extend(root.map(|r| (5, r)));
             for (frn, rec) in raw.iter_mut() {
-                parse_record(rec, *frn, &mut recs, &mut names, &mut links);
+                parse_record(rec, *frn, &mut recs, &mut names, &mut links).unwrap();
             }
             assert!(build('C', &recs, &names, &links, Instant::now()).is_err());
         }
@@ -1069,20 +1301,20 @@ mod tests {
             // DOS short name first, then the long name: the long name must win.
             (17, record(RECORD_IN_USE, 0, &[standard_info(3, 0x20), file_name(16, "REPORT~1.DOC", 2), file_name(16, "Report final.docx", 1)])),
             // Data attribute stored in an extension record (18) of base record 17.
-            (18, record(RECORD_IN_USE, 17, &[non_resident_data(12345, &[0x11, 0x01, 0x05])])),
+            (18, record(RECORD_IN_USE, 17 | (1 << 48), &[non_resident_data(12345, &[0x11, 0x01, 0x05])])),
             // Child of a metadata file ($Extend = 11) must be dropped.
             (19, record(RECORD_IN_USE, 0, &[standard_info(4, 0), file_name(11, "$ObjId", 3)])),
         ];
         let mut links = Vec::new();
         for (frn, rec) in raw.iter_mut() {
-            parse_record(rec, *frn, &mut recs, &mut names, &mut links);
+            parse_record(rec, *frn, &mut recs, &mut names, &mut links).unwrap();
         }
         assert!(links.is_empty(), "a DOS alias is not another link");
 
         let v = build('C', &recs, &names, &links, Instant::now()).unwrap();
         assert_eq!(v.len(), 2);
         let report = v.by_name.iter().copied().find(|&i| v.name(i) == "Report final.docx").unwrap();
-        assert_eq!(v.full_path(report), r"C:\Users\Report final.docx");
+        assert_eq!(v.full_path(report), native(r"C:\Users\Report final.docx"));
         assert_eq!(v.entry(report).size, 12345);
         assert_eq!(v.entry(report).mtime, 3);
         let users = v.entry(v.entry(report).parent);

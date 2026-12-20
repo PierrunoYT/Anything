@@ -13,7 +13,8 @@ fn wide(s: &str) -> Vec<u16> {
 /// to `done` there. The shell resolves associations, loads handlers and builds item lists for
 /// the path, which takes seconds on a slow network share or a cloud placeholder, so these calls
 /// must not block the UI thread. The thread enters a single-threaded COM apartment, which shell
-/// handlers expect, and [`shell_execute`] waits for the launch to finish before the thread ends.
+/// handlers expect, and [`shell_execute`] waits for the launch to finish before the thread ends;
+/// [`properties`] keeps it until the dialog has closed.
 pub fn in_background(
     action: impl FnOnce() -> io::Result<()> + Send + 'static,
     done: impl FnOnce(io::Result<()>) + Send + 'static,
@@ -128,27 +129,49 @@ pub fn open(path: &Path) -> io::Result<()> {
     {
         shell_execute("open", path, 0)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     {
-        Command::new("xdg-open").arg(path).spawn().map(|_| ())
+        run_launcher(Command::new("/usr/bin/open").arg(path))
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        run_launcher(Command::new("xdg-open").arg(path))
     }
 }
 
-/// Opens Explorer with the item selected.
+/// Runs `open` or `xdg-open` to the end (callers are on a worker thread). They hand the item to
+/// its application and exit. A dropped child is never waited for, so each one used to stay a
+/// zombie until Anything quit, and a launcher that failed (no application for the file) was
+/// reported as success.
+#[cfg(not(windows))]
+fn run_launcher(cmd: &mut Command) -> io::Result<()> {
+    let status = cmd.status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!("{} failed ({status})", cmd.get_program().to_string_lossy())))
+    }
+}
+
+/// Opens Explorer (on macOS the Finder) with the item selected; elsewhere opens its folder.
 pub fn reveal(path: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         Command::new(explorer_exe()?).raw_arg(select_arg(path)?).spawn().map(|_| ())
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     {
-        Command::new("xdg-open").arg(path.parent().unwrap_or(path)).spawn().map(|_| ())
+        run_launcher(Command::new("/usr/bin/open").arg("-R").arg(path))
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        run_launcher(Command::new("xdg-open").arg(path.parent().unwrap_or(path)))
     }
 }
 
-/// `%SystemRoot%\explorer.exe`. A bare `explorer` is looked up in FileCraft's own folder before
-/// System32 and `PATH`, so an `explorer.exe` next to a portable `FileCraft.exe` would run instead.
+/// `%SystemRoot%\explorer.exe`. A bare `explorer` is looked up in Anything's own folder before
+/// System32 and `PATH`, so an `explorer.exe` next to a portable `Anything.exe` would run instead.
 #[cfg(windows)]
 fn explorer_exe() -> io::Result<std::path::PathBuf> {
     use std::os::windows::ffi::OsStringExt;
@@ -177,10 +200,18 @@ fn select_arg(path: &Path) -> io::Result<String> {
 }
 
 /// Shows the Windows file properties dialog.
+///
+/// The shell builds the dialog on a thread of its own, which calls back into this thread's COM
+/// apartment while it starts. If this thread stops handling messages (it ends, as the ones
+/// [`in_background`] start do), the dialog never appears. So this thread keeps handling them until
+/// the dialog has closed.
 pub fn properties(path: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
-        shell_execute("properties", path, windows_sys::Win32::UI::Shell::SEE_MASK_INVOKEIDLIST)
+        let before = sheet::dialogs();
+        shell_execute("properties", path, windows_sys::Win32::UI::Shell::SEE_MASK_INVOKEIDLIST)?;
+        sheet::pump_until_closed(&before);
+        Ok(())
     }
     #[cfg(not(windows))]
     {
@@ -189,18 +220,107 @@ pub fn properties(path: &Path) -> io::Result<()> {
     }
 }
 
-/// The editor command: `FILECRAFT_EDITOR`, `VISUAL`, `EDITOR`, else Notepad.
+/// Keeps a thread that asked for a property sheet handling messages for it. The sheet tells no one
+/// when it closes (on Windows 11 its thread takes no `SHSetInstanceExplorer` process reference), so
+/// its window is found as the visible dialog of this process that was not there before.
+#[cfg(windows)]
+mod sheet {
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, EnumWindows, GetClassNameW, GetWindowThreadProcessId, IsWindow, IsWindowVisible, MSG,
+        MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, QS_ALLINPUT, TranslateMessage,
+    };
+    use windows_sys::core::BOOL;
+
+    /// How long a thread waits for a sheet to appear. A slow share or handler delays it, and a
+    /// sheet that is never shown (an item that has gone) has to end the wait too.
+    const START_WAIT: Duration = Duration::from_secs(30);
+    /// How often the thread looks for the sheet's window, or whether it still exists.
+    const POLL: Duration = Duration::from_millis(100);
+
+    /// The visible dialog windows (class `#32770`, which property sheets have) of this process.
+    pub fn dialogs() -> Vec<HWND> {
+        unsafe extern "system" fn collect(hwnd: HWND, found: LPARAM) -> BOOL {
+            let mut class = [0u16; 8];
+            let mut pid = 0;
+            // SAFETY: `found` is the vector `dialogs` passed, alive and not otherwise borrowed
+            // during `EnumWindows`; the class buffer's length is passed.
+            unsafe {
+                let len = GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) as usize;
+                GetWindowThreadProcessId(hwnd, &mut pid);
+                let dialog = class[..len].iter().copied().eq("#32770".encode_utf16());
+                if dialog && pid == GetCurrentProcessId() && IsWindowVisible(hwnd) != 0 {
+                    (*(found as *mut Vec<HWND>)).push(hwnd);
+                }
+            }
+            1
+        }
+        let mut found: Vec<HWND> = Vec::new();
+        // SAFETY: the callback only uses `found` for the duration of the call.
+        unsafe {
+            EnumWindows(Some(collect), &raw mut found as LPARAM);
+        }
+        found
+    }
+
+    /// Handles this thread's messages until a dialog that is not in `before` has appeared and
+    /// closed again, or none has appeared in `START_WAIT`.
+    pub fn pump_until_closed(before: &[HWND]) {
+        let start = Instant::now();
+        let mut sheet = None;
+        loop {
+            // SAFETY: the standard message loop; `msg` is zeroable and written by `PeekMessageW`
+            // before it is read.
+            unsafe {
+                let mut msg: MSG = std::mem::zeroed();
+                while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            match sheet {
+                None => {
+                    sheet = dialogs().into_iter().find(|hwnd| !before.contains(hwnd));
+                    if sheet.is_none() && start.elapsed() > START_WAIT {
+                        return;
+                    }
+                }
+                // SAFETY: plain call; any value may be asked about.
+                Some(hwnd) if unsafe { IsWindow(hwnd) } == 0 => return,
+                Some(_) => {}
+            }
+            // SAFETY: no handles are passed, so the null array is never read.
+            unsafe {
+                MsgWaitForMultipleObjectsEx(0, std::ptr::null(), POLL.as_millis() as u32, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            }
+        }
+    }
+}
+
+/// The editor command: `ANYTHING_EDITOR`, `VISUAL`, `EDITOR`, else Notepad. Elsewhere `VISUAL`
+/// and `EDITOR` usually name terminal editors, which show nothing when started from a window, so
+/// the fallback after `ANYTHING_EDITOR` is the default text editor on macOS (`open -t`) and the
+/// desktop's default application (`xdg-open`) elsewhere.
 pub fn default_editor() -> String {
-    ["FILECRAFT_EDITOR", "VISUAL", "EDITOR"]
-        .iter()
+    let vars: &[&str] = if cfg!(windows) { &["ANYTHING_EDITOR", "VISUAL", "EDITOR"] } else { &["ANYTHING_EDITOR"] };
+    let fallback = if cfg!(windows) {
+        "notepad"
+    } else if cfg!(target_os = "macos") {
+        "/usr/bin/open -t"
+    } else {
+        "xdg-open"
+    };
+    vars.iter()
         .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()))
-        .unwrap_or_else(|| "notepad".to_string())
+        .unwrap_or_else(|| fallback.to_string())
 }
 
 /// The program `editor` starts. It is resolved once: [`edit_with`] runs exactly this file, so
 /// the program shown for confirmation is the one that runs.
 pub fn editor_program(editor: &str) -> io::Result<std::path::PathBuf> {
-    let program = split_command_line(editor).into_iter().next().unwrap_or_else(|| "notepad".to_string());
+    let program = editor_words(editor).into_iter().next().ok_or_else(|| io::Error::other("no editor is set"))?;
     #[cfg(windows)]
     {
         resolve_program(&program)
@@ -211,17 +331,33 @@ pub fn editor_program(editor: &str) -> io::Result<std::path::PathBuf> {
     }
 }
 
+/// The words of the editor command line; an empty setting means this platform's
+/// [`default_editor`], program and arguments both (`open -t` keeps its `-t`).
+fn editor_words(editor: &str) -> Vec<String> {
+    if editor.trim().is_empty() { split_command_line(&default_editor()) } else { split_command_line(editor) }
+}
+
 /// Launches `program`, as [`editor_program`] resolved it for `editor` (a command line such as
 /// `code -n`), with the editor's arguments and the file appended.
 pub fn edit_with(program: &Path, editor: &str, path: &Path) -> io::Result<()> {
-    editor_command(program, editor, path).spawn().map(|_| ())
+    let child = editor_command(program, editor, path).spawn()?;
+    // An editor can run for hours: a thread of its own waits for it, so on Linux and macOS it
+    // does not stay a zombie once closed. (Windows keeps no such entry.)
+    #[cfg(not(windows))]
+    {
+        let mut child = child;
+        std::thread::Builder::new().name("editor-reaper".into()).spawn(move || child.wait())?;
+    }
+    #[cfg(windows)]
+    drop(child);
+    Ok(())
 }
 
 /// Builds the editor process. The file path is always a separate argument, never shell text:
 /// the editor runs directly instead of through `cmd /C`, so names like `a&calc&.txt` stay literal.
 fn editor_command(program: &Path, editor: &str, path: &Path) -> Command {
     let mut cmd = Command::new(program);
-    cmd.args(split_command_line(editor).into_iter().skip(1)).arg(path);
+    cmd.args(editor_words(editor).into_iter().skip(1)).arg(path);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -384,7 +520,7 @@ mod tests {
         assert!(select_arg(Path::new(r#"C:\dir\a" /root,"C:\Windows"#)).is_err());
     }
 
-    /// Show in folder ran a bare `explorer`, which an `explorer.exe` next to FileCraft overrides.
+    /// Show in folder ran a bare `explorer`, which an `explorer.exe` next to Anything overrides.
     #[cfg(windows)]
     #[test]
     fn explorer_is_started_from_the_windows_folder() {
@@ -398,7 +534,7 @@ mod tests {
     fn resolves_bare_names_on_path() {
         let cmd = resolve_program("cmd").unwrap();
         assert!(cmd.file_name().unwrap().eq_ignore_ascii_case("cmd.exe"), "{}", cmd.display());
-        assert!(resolve_program("filecraft-no-such-editor").is_err());
+        assert!(resolve_program("anything-no-such-editor").is_err());
     }
 
     /// Empty and relative `PATH` entries, and relative editor paths, used to be resolved against
@@ -407,7 +543,7 @@ mod tests {
     #[test]
     fn never_resolves_against_the_current_directory() {
         use std::ffi::OsString;
-        let rel = format!(r"target\filecraft-relative-path-{}", std::process::id());
+        let rel = format!(r"target\anything-relative-path-{}", std::process::id());
         let dir = std::env::current_dir().unwrap().join(&rel);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("planted.cmd"), "@echo off\r\n").unwrap();
@@ -428,7 +564,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn file_name_cannot_inject_commands() {
-        let dir = std::env::temp_dir().join(format!("filecraft-editor-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("anything-editor-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let shim = dir.join("shim.cmd");
         std::fs::write(&shim, "@echo off\r\n>\"%~dp0args.txt\" echo(%*\r\n").unwrap();
@@ -454,12 +590,12 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn launches_the_program_that_was_resolved() {
-        let dir = std::env::temp_dir().join(format!("filecraft-editor-resolved-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("anything-editor-resolved-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let shim = dir.join("shim.cmd");
         std::fs::write(&shim, "@echo off\r\n>\"%~dp0args.txt\" echo(%*\r\n").unwrap();
 
-        let status = editor_command(&shim, "filecraft-no-such-editor -n", Path::new("file.txt")).status().unwrap();
+        let status = editor_command(&shim, "anything-no-such-editor -n", Path::new("file.txt")).status().unwrap();
         let args = std::fs::read_to_string(dir.join("args.txt"));
         let _ = std::fs::remove_dir_all(&dir);
 

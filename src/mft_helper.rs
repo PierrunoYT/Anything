@@ -4,7 +4,7 @@
 //! them: elevated, every action it takes (opening files, running the editor, writing caches and
 //! backups) would run as administrator on state that unelevated programs of the same user can
 //! change. So the window stays unelevated, and "fast NTFS indexing" starts this small helper
-//! elevated instead (`FileCraft.exe --mft-helper <pipe>`, one UAC prompt).
+//! elevated instead (`Anything.exe --mft-helper <pipe>`, one UAC prompt).
 //!
 //! The helper only reads volumes. It connects to a named pipe the window created, answers
 //! "index drive X" requests with progress and the index in the cache format, and exits when the
@@ -14,6 +14,13 @@
 //! Protocol, little-endian: the window sends `R` and a drive letter; the helper sends any number
 //! of `P` + progress (u64) + total (u64), then `D` + length (u64) + index, or `E` + length (u32)
 //! + UTF-8 message.
+//!
+//! While a request runs the window may send `C` to cancel it: the helper stops reading the
+//! volume and answers `E` (or the reply it was already sending). A `C` that arrives after the
+//! reply is ignored.
+
+// The helper runs on Windows only; elsewhere it is built and tested but never started.
+#![cfg_attr(not(windows), allow(dead_code, unused_variables))]
 
 use crate::index::VolumeIndex;
 use std::io::{self, Read, Write};
@@ -23,11 +30,15 @@ use std::time::{Duration, Instant};
 
 /// Command-line switch that runs the helper instead of the window.
 pub const HELPER_ARG: &str = "--mft-helper";
-const PIPE_PREFIX: &str = r"\\.\pipe\filecraft-mft-";
+const PIPE_PREFIX: &str = r"\\.\pipe\anything-mft-";
 const MAX_ERROR_BYTES: u32 = 64 * 1024;
 /// Same bound as a cache file.
 const MAX_INDEX_BYTES: u64 = 4 << 30;
 const PROGRESS_EVERY: Duration = Duration::from_millis(150);
+/// How long the window waits for its helper to connect, and how long the helper keeps trying
+/// while another program holds the pipe. The same bound on both sides: a shorter one on the
+/// helper's let a program that reconnects in a loop outlast it while the window still waited.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
 
 type ReadVolume<'a> = dyn Fn(char, &AtomicUsize, &AtomicUsize, &AtomicBool) -> anyhow::Result<VolumeIndex> + Sync + 'a;
 
@@ -39,29 +50,70 @@ fn read_u64(r: &mut impl Read) -> io::Result<u64> {
     Ok(u64::from_le_bytes(b))
 }
 
-/// The next requested drive letter, or `None` once the window has closed the pipe.
+/// The next requested drive letter, or `None` once the window has closed the pipe. Skips the
+/// cancellations of requests that were answered before the helper saw them.
 fn read_request(r: &mut impl Read) -> io::Result<Option<char>> {
-    let mut req = [0u8; 2];
-    match r.read_exact(&mut req) {
-        Ok(()) => {}
-        Err(e) if matches!(e.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe) => return Ok(None),
-        Err(e) => return Err(e),
+    let mut kind = [0u8; 1];
+    loop {
+        match r.read_exact(&mut kind) {
+            Ok(()) if kind[0] == b'C' => continue,
+            Ok(()) => break,
+            Err(e) if matches!(e.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe) => return Ok(None),
+            Err(e) => return Err(e),
+        }
     }
-    match req {
+    let mut letter = [0u8; 1];
+    r.read_exact(&mut letter)?;
+    match [kind[0], letter[0]] {
         [b'R', letter @ b'A'..=b'Z'] => Ok(Some(letter as char)),
         _ => Err(io::Error::new(io::ErrorKind::InvalidData, "bad request")),
     }
 }
 
+/// A connection that can tell whether bytes are waiting to be read, without blocking.
+trait Pending {
+    fn pending(&self) -> io::Result<bool>;
+}
+
+impl Pending for std::fs::File {
+    #[cfg(windows)]
+    fn pending(&self) -> io::Result<bool> {
+        use std::os::windows::io::AsRawHandle;
+        let mut available = 0u32;
+        // SAFETY: a live pipe handle owned by `self`; no buffer is read (null, size 0) and
+        // `available` is a writable u32.
+        let ok = unsafe {
+            windows_sys::Win32::System::Pipes::PeekNamedPipe(
+                self.as_raw_handle(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                &mut available,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(available > 0)
+    }
+
+    #[cfg(not(windows))]
+    fn pending(&self) -> io::Result<bool> {
+        Ok(false)
+    }
+}
+
 /// The helper's side: answers requests until the window closes the pipe.
-fn serve(conn: &mut (impl Read + Write), read_volume: &ReadVolume) -> io::Result<()> {
+fn serve(conn: &mut (impl Read + Write + Pending), read_volume: &ReadVolume) -> io::Result<()> {
     while let Some(letter) = read_request(conn)? {
         let (progress, total, cancel) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicBool::new(false));
         let result = std::thread::scope(|s| -> io::Result<_> {
             let job = s.spawn(|| read_volume(letter, &progress, &total, &cancel));
             while !job.is_finished() {
-                if let Err(e) = send_progress(conn, &progress, &total) {
-                    // The window is gone: stop reading the volume rather than finish for nobody.
+                if let Err(e) = check_cancel(conn, &cancel).and_then(|()| send_progress(conn, &progress, &total)) {
+                    // The window is gone (or out of step): stop reading the volume rather than
+                    // finish for nobody.
                     cancel.store(true, Ordering::Relaxed);
                     return Err(e);
                 }
@@ -71,16 +123,30 @@ fn serve(conn: &mut (impl Read + Write), read_volume: &ReadVolume) -> io::Result
         })?;
         match result {
             Ok(Ok(v)) => {
-                let mut bytes = Vec::new();
-                v.serialize(&mut bytes)?;
+                // Streamed: a serialized copy next to `v` doubled the helper's peak memory.
                 conn.write_all(b"D")?;
-                conn.write_all(&(bytes.len() as u64).to_le_bytes())?;
-                conn.write_all(&bytes)?;
+                conn.write_all(&v.serialized_len().to_le_bytes())?;
+                let mut w = io::BufWriter::with_capacity(1 << 20, &mut *conn);
+                v.serialize(&mut w)?;
+                w.flush()?;
             }
             Ok(Err(e)) => send_error(conn, &e.to_string())?,
             Err(_) => send_error(conn, "the NTFS reader panicked")?,
         }
         conn.flush()?;
+    }
+    Ok(())
+}
+
+/// Sets `cancel` when the window has sent `C` during a request. Nothing else may arrive then.
+fn check_cancel(conn: &mut (impl Read + Pending), cancel: &AtomicBool) -> io::Result<()> {
+    if conn.pending()? {
+        let mut kind = [0u8; 1];
+        conn.read_exact(&mut kind)?;
+        if kind[0] != b'C' {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "bad request"));
+        }
+        cancel.store(true, Ordering::Relaxed);
     }
     Ok(())
 }
@@ -107,17 +173,43 @@ enum Reply {
     Failed(String),
 }
 
-/// The window's side of one request. Any error means the pipe is out of step (or broken).
-fn request(conn: &mut (impl Read + Write), letter: char, progress: &AtomicUsize, total: &AtomicUsize) -> anyhow::Result<Reply> {
+/// The window's side of one request. Any error means the pipe is out of step (or broken). Once
+/// `cancel` is set, asks the helper (at its next progress message) to stop reading the drive, so
+/// the pipe is free for the next request without waiting for a read nobody wants.
+///
+/// Progress messages keep coming while the helper's reader is blocked on a drive that stopped
+/// responding (a read that cannot see `cancel`), so they do not show that it is getting
+/// anywhere: a request whose progress stays the same for `stall` is given up on.
+fn request(
+    conn: &mut (impl Read + Write),
+    letter: char,
+    progress: &AtomicUsize,
+    total: &AtomicUsize,
+    cancel: &AtomicBool,
+    stall: Duration,
+) -> anyhow::Result<Reply> {
     conn.write_all(&[b'R', letter as u8])?;
     conn.flush()?;
+    let mut cancel_sent = false;
+    let (mut last, mut moved) = (None, Instant::now());
     loop {
         let mut kind = [0u8; 1];
         conn.read_exact(&mut kind)?;
         match kind[0] {
             b'P' => {
-                progress.store(read_u64(conn)? as usize, Ordering::Relaxed);
-                total.store(read_u64(conn)? as usize, Ordering::Relaxed);
+                let (done, of) = (read_u64(conn)?, read_u64(conn)?);
+                if last != Some((done, of)) {
+                    (last, moved) = (Some((done, of)), Instant::now());
+                } else if moved.elapsed() > stall {
+                    anyhow::bail!("the NTFS helper made no progress reading the drive");
+                }
+                progress.store(done as usize, Ordering::Relaxed);
+                total.store(of as usize, Ordering::Relaxed);
+                if !cancel_sent && cancel.load(Ordering::Relaxed) {
+                    conn.write_all(b"C")?;
+                    conn.flush()?;
+                    cancel_sent = true;
+                }
             }
             b'D' => {
                 let len = read_u64(conn)?;
@@ -143,8 +235,9 @@ fn request(conn: &mut (impl Read + Write), letter: char, progress: &AtomicUsize,
 
 // ─── The window's side ──────────────────────────────────────────────────────
 
-/// Longest silence from the helper during a request. While it reads it sends progress every
-/// [`PROGRESS_EVERY`], so this passes only when it hangs (a stuck disk, or a stuck helper).
+/// Longest silence from the helper during a request, and longest time its progress may stay
+/// the same. While it reads it sends progress every [`PROGRESS_EVERY`] and its record count
+/// grows, so this passes only when it hangs (a stuck disk, or a stuck helper).
 const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// The window's end of the pipe during one request: notes when the helper last sent something
@@ -228,7 +321,8 @@ impl MftHelper {
     }
 
     /// Reads drive `letter`'s master file table in the helper. Requests wait for each other;
-    /// one whose job was `cancel`led while it waited is not sent. A helper that stays silent
+    /// one whose job was `cancel`led while it waited is not sent, and one cancelled while the
+    /// helper reads stops that read within a progress interval or so. A helper that stays silent
     /// for [`IDLE_TIMEOUT`] is given up on.
     pub fn read_volume(&self, letter: char, progress: &AtomicUsize, total: &AtomicUsize, cancel: &AtomicBool) -> anyhow::Result<VolumeIndex> {
         anyhow::ensure!(letter.is_ascii_uppercase(), "bad drive letter");
@@ -241,7 +335,7 @@ impl MftHelper {
             let (done, done_rx) = std::sync::mpsc::channel::<()>();
             let (heard, timed_out, idle) = (&heard, &timed_out, self.idle_timeout);
             s.spawn(move || watchdog(done_rx, idle, start, heard, timed_out, interrupt));
-            let reply = request(&mut Watched { pipe, start, heard, timed_out }, letter, progress, total);
+            let reply = request(&mut Watched { pipe, start, heard, timed_out }, letter, progress, total, cancel, idle);
             drop(done);
             reply
         });
@@ -272,7 +366,7 @@ impl MftHelper {
 
         let pipe = win::create_server(&name)?;
         let process = win::start_elevated(&format!("{HELPER_ARG} {name}"))?;
-        win::wait_connected(&pipe, win::process_id(&process)?, || win::has_exited(&process), Duration::from_secs(60))?;
+        win::wait_connected(&pipe, win::process_id(&process)?, || win::has_exited(&process), CONNECT_TIMEOUT)?;
         Ok(MftHelper::new(std::fs::File::from(pipe)))
     }
 
@@ -284,7 +378,7 @@ impl MftHelper {
 
 // ─── The helper's side ──────────────────────────────────────────────────────
 
-/// Entry point of `FileCraft.exe --mft-helper <pipe>`; returns the process exit code.
+/// Entry point of `Anything.exe --mft-helper <pipe>`; returns the process exit code.
 pub fn run_helper(pipe: &std::ffi::OsStr) -> i32 {
     let Some(name) = pipe.to_str().filter(|n| valid_pipe_name(n)) else { return 2 };
     let Ok(mut conn) = open_client(name) else { return 3 };
@@ -294,7 +388,7 @@ pub fn run_helper(pipe: &std::ffi::OsStr) -> i32 {
     }
 }
 
-/// Only pipes FileCraft creates: `\\.\pipe\filecraft-mft-<pid>-<hex>`.
+/// Only pipes Anything creates: `\\.\pipe\anything-mft-<pid>-<hex>`.
 fn valid_pipe_name(name: &str) -> bool {
     name.strip_prefix(PIPE_PREFIX)
         .is_some_and(|rest| !rest.is_empty() && rest.len() <= 40 && rest.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'))
@@ -303,6 +397,7 @@ fn valid_pipe_name(name: &str) -> bool {
 /// Opens the window's pipe. With `SECURITY_IDENTIFICATION`, the pipe's server (or a program that
 /// took the name first) can learn who connected but cannot act with the helper's elevated token.
 /// While another program holds the pipe, waits for the window to turn it away.
+#[cfg_attr(not(windows), allow(clippy::never_loop))]
 fn open_client(name: &str) -> io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true).write(true);
@@ -315,7 +410,7 @@ fn open_client(name: &str) -> io::Result<std::fs::File> {
     loop {
         match options.open(name) {
             #[cfg(windows)]
-            Err(e) if e.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_PIPE_BUSY as i32) && start.elapsed() < Duration::from_secs(10) => {
+            Err(e) if e.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_PIPE_BUSY as i32) && start.elapsed() < CONNECT_TIMEOUT => {
                 std::thread::sleep(Duration::from_millis(50));
             }
             result => return result,
@@ -592,6 +687,12 @@ mod tests {
         }
     }
 
+    impl Pending for GoneWindow {
+        fn pending(&self) -> io::Result<bool> {
+            Ok(false)
+        }
+    }
+
     impl Write for GoneWindow {
         fn write(&mut self, _: &[u8]) -> io::Result<usize> {
             Err(io::ErrorKind::BrokenPipe.into())
@@ -617,6 +718,57 @@ mod tests {
         let err = serve(&mut GoneWindow(io::Cursor::new(b"RC".to_vec())), &read).expect_err("the window is gone");
         assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
         assert!(start.elapsed() < Duration::from_secs(5), "the reader ran on for {:?}", start.elapsed());
+    }
+
+    /// A request cancelled while the helper reads stops that read, and the pipe is free for the
+    /// next request right away. Only waiting requests could be cancelled: a running one held the
+    /// pipe until the whole drive was read, and every other drive waited behind it.
+    #[test]
+    fn running_requests_can_be_cancelled() {
+        let name = pipe_name("g8");
+        let server = win::create_server(&name).unwrap();
+        let calls = AtomicUsize::new(0);
+        let read = move |_: char, _: &AtomicUsize, total: &AtomicUsize, cancel: &AtomicBool| {
+            if calls.fetch_add(1, Ordering::Relaxed) > 0 {
+                return Ok(sample());
+            }
+            total.store(1, Ordering::Relaxed);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !cancel.load(Ordering::Relaxed) {
+                anyhow::ensure!(Instant::now() < deadline, "never cancelled");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            anyhow::bail!("cancelled")
+        };
+        let helper = std::thread::spawn(move || serve(&mut open_client(&name).unwrap(), &read));
+        win::wait_connected(&server, std::process::id(), || false, Duration::from_secs(10)).unwrap();
+        let window = MftHelper::new(std::fs::File::from(server));
+
+        let (total, cancel) = (AtomicUsize::new(0), AtomicBool::new(false));
+        let start = Instant::now();
+        let err = std::thread::scope(|s| {
+            s.spawn(|| {
+                while total.load(Ordering::Relaxed) == 0 {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                cancel.store(true, Ordering::Relaxed);
+            });
+            window.read_volume('C', &AtomicUsize::new(0), &total, &cancel).err()
+        });
+        assert!(start.elapsed() < Duration::from_secs(5), "the cancelled read ran on for {:?}", start.elapsed());
+        assert_eq!(err.map(|e| e.to_string()).as_deref(), Some("cancelled"));
+        assert!(window.is_alive(), "a cancelled request keeps the helper");
+        assert_eq!(window.read_volume('C', &AtomicUsize::new(0), &AtomicUsize::new(0), &GO).unwrap().len(), sample().len());
+
+        drop(window);
+        helper.join().unwrap().unwrap();
+    }
+
+    /// A cancellation that reaches the helper after it answered is skipped, not a bad request.
+    #[test]
+    fn late_cancellations_are_ignored() {
+        assert_eq!(read_request(&mut io::Cursor::new(b"CCRD".to_vec())).unwrap(), Some('D'));
+        assert_eq!(read_request(&mut io::Cursor::new(b"C".to_vec())).unwrap(), None);
     }
 
     /// A helper that takes a request and then says nothing is given up on after the idle
@@ -649,6 +801,39 @@ mod tests {
         assert!(!window.is_alive());
     }
 
+    /// A helper whose reader is stuck on a drive keeps sending progress messages, which reset
+    /// the idle timeout: the window waited for it forever, and every later drive behind it.
+    /// Progress that stays the same now ends the request, and the helper is retired so the
+    /// remaining drives fall back to the folder scan.
+    #[test]
+    fn a_helper_stuck_on_a_drive_is_given_up_on() {
+        let name = pipe_name("h9");
+        let server = win::create_server(&name).unwrap();
+        let read = |_: char, progress: &AtomicUsize, total: &AtomicUsize, cancel: &AtomicBool| {
+            progress.store(5, Ordering::Relaxed);
+            total.store(100, Ordering::Relaxed);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !cancel.load(Ordering::Relaxed) {
+                anyhow::ensure!(Instant::now() < deadline, "never cancelled");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            anyhow::bail!("cancelled")
+        };
+        let helper = std::thread::spawn(move || serve(&mut open_client(&name).unwrap(), &read));
+        win::wait_connected(&server, std::process::id(), || false, Duration::from_secs(10)).unwrap();
+        let mut window = MftHelper::new(std::fs::File::from(server));
+        window.idle_timeout = Duration::from_millis(500);
+
+        let start = Instant::now();
+        let err = window.read_volume('C', &AtomicUsize::new(0), &AtomicUsize::new(0), &GO).err();
+        assert!(start.elapsed() < Duration::from_secs(5), "waited {:?} for a stuck helper", start.elapsed());
+        assert_eq!(err.map(|e| e.to_string()).as_deref(), Some("the NTFS helper made no progress reading the drive"));
+        assert!(!window.is_alive());
+        drop(window);
+        // With the pipe closed, the helper cancels its read and ends.
+        assert!(helper.join().unwrap().is_err());
+    }
+
     /// Any program of the user can open the pipe by name. The window only accepts the helper it
     /// started: another client is disconnected and the wait goes on, so the real helper can
     /// still connect. The first client used to be trusted, and could feed in a forged index.
@@ -669,7 +854,7 @@ mod tests {
     }
 
     /// A second server under the same name is refused, so no other program can stand in for
-    /// the window; and the helper only accepts FileCraft's own pipe names.
+    /// the window; and the helper only accepts Anything's own pipe names.
     #[test]
     fn pipes_cannot_be_hijacked() {
         let name = pipe_name("b2");

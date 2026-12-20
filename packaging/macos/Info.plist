@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Anything.app's Info.plist. release.yml replaces @VERSION@ with the release version. -->
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>Anything</string>
+  <key>CFBundleDisplayName</key><string>Anything</string>
+  <key>CFBundleIdentifier</key><string>dev.pierruno.anything</string>
+  <key>CFBundleExecutable</key><string>Anything</string>
+  <key>CFBundleIconFile</key><string>Anything</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleVersion</key><string>@VERSION@</string>
+  <key>CFBundleShortVersionString</key><string>@VERSION@</string>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
+  <key>LSMinimumSystemVersion</key><string>11.0</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSHumanReadableCopyright</key><string>Licensed under the GNU GPL v3.0 or later.</string>
+</dict>
+</plist>

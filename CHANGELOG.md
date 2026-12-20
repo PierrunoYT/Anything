@@ -2,20 +2,50 @@
 
 All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
-[Semantic Versioning](https://semver.org/).
+[Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
 ### Added
 
-- FileCraft: a Windows desktop app (egui) modelled on Everything, with one search box over
+- Live index updates on Windows. Anything follows each drive's changes with
+  `ReadDirectoryChangesW`, whether the index came from the master file table or a folder scan,
+  and without administrator rights. Files and folders that are created, deleted, renamed, moved
+  or modified show up without a re-index, usually a second or two after they change; on a drive
+  that changes all the time, updates wait longer, up to 30 seconds, so keeping up takes only a
+  few percent of a core. The updated index is written to the cache ten minutes after a change on
+  smaller drives and less often on drives with millions of files. A drive whose notifications
+  overflowed is re-indexed in the background until a re-index succeeds, and a drive that cannot
+  be watched (unplugged, locked or dismounted) is watched again as soon as possible; another disk
+  that took its letter meanwhile replaces the old one in the results and is indexed as a new
+  drive. The drive's hover text says whether changes are followed. While the window is hidden or
+  minimized, the open search runs again only when it is shown.
+
+### Changed
+
+- The index cache format changed (equal names are now ordered by folder), so the first start
+  after updating indexes every drive again.
+
+## [0.1.0] - 2026-12-20
+
+### Added
+
+- Development: `tools/daytona/ci.py` runs CI's Linux and macOS checks on the local working tree
+  in Daytona sandboxes, so platform-specific failures show up before pushing.
+- Installers: a Windows setup (Inno Setup; per-user by default, Start menu entry, uninstaller), a
+  universal macOS disk image with `Anything.app`, and Linux `.deb` and `.rpm` packages that
+  install the `anything` command with a desktop entry and icon. Pushing a `vX.Y.Z` tag builds
+  them, named `anything-vX.Y.Z-<platform>`, with `SHA256SUMS`, and publishes them as a GitHub
+  Release with the version's changelog section as notes. The README has a Download section.
+- Anything: a Windows desktop app (egui) modelled on Everything, with one search box over
   every fixed drive.
 - App icon (an orange folder with a magnifying glass), embedded in the exe and shown in the window and taskbar.
 - Hero screenshot in `docs/media/`.
+- README: CI, platforms and license badges and a row of quick links under the tagline.
 - NTFS master file table indexing, with a parallel folder scan as the fallback. **⚡ Fast NTFS
   indexing** starts a small elevated helper (one UAC prompt) that reads the master file tables for
   the window, which keeps running without administrator rights (FC-18).
-- Per-drive index cache in `%LOCALAPPDATA%\FileCraft\index`, loaded at startup and refreshed
+- Per-drive index cache in `%LOCALAPPDATA%\Anything\index`, loaded at startup and refreshed
   in the background when older than a configurable age (default 60 minutes); F5 re-indexes.
 - Everything-style query language: AND terms, `"phrases"`, `!negation`, `a|b`, wildcards, path
   terms, `ext:`, `file:`, `folder:`, `size:`, `dm:`, `regex:` and `path:`, plus Match case,
@@ -24,43 +54,278 @@ All notable changes to this project are documented here. The format follows
   precomputed sort orders, parallel filtering and a cross-drive merge.
 - Preview pane for text, images, binary (hex) and folders, with an inline editor that keeps the
   BOM and CRLF line endings, detects changes made on disk, and asks before discarding edits.
-- Open, Show in folder, Properties, Copy path and name, and External editor (`FILECRAFT_EDITOR`,
+- Open, Show in folder, Properties, Copy path and name, and External editor (`ANYTHING_EDITOR`,
   `VISUAL` or `EDITOR`, else Notepad) from the context menu, preview pane and keyboard shortcuts.
 - Settings for the editor command, which drives to index and cache age; window size, sort and
   search options persist between sessions.
-- User guide, architecture notes and an opt-in benchmark (`FILECRAFT_BENCH_ROOT`).
+- User guide, architecture notes and an opt-in benchmark (`ANYTHING_BENCH_ROOT`).
 - CI on Windows (check, `clippy -D warnings`, tests) plus `cargo deny` and `cargo audit`. The
   dependency policy in `deny.toml` checks the Windows graph, keeps advisory checks on, allows
   only reviewed licenses and crates.io sources. A lint policy in `Cargo.toml` requires
   `// SAFETY:` comments on `unsafe` blocks (MIN-03).
 - CI also runs the tests in the release profile (overflow checks off) and runs every week, so new
-  advisories and yanked crates show up between pull requests. Third-party actions are pinned to
+  advisories and yanked crates show up between pushes. Third-party actions are pinned to
   commit SHAs, and Dependabot proposes updates (MIN-04).
 - Quick search bar: a system-wide hotkey (default Alt+Space, configurable in Settings) opens a small
   always-on-top search box that ranks programs and close name matches first. Enter opens the
   result, Ctrl+Enter shows it in its folder, Shift+Enter shows all results in the main window.
 - Notification area icon while quick search is on: clicking it shows the window, and its menu
-  offers Open FileCraft, Quick search and Exit. Starting FileCraft again shows the running instance.
-- Live index updates: each drive's changes are followed with `ReadDirectoryChangesW`, whether the
-  index came from the master file table or a folder scan, and without administrator rights.
-  Files and folders that are created, deleted, renamed, moved or modified show up within a second
-  or two instead of on the next re-index. Changes are applied to the index in place (sort orders
-  are merged, not re-sorted) in batches that back off on busy drives. The updated index is cached
-  every ten minutes, and a drive whose notifications overflowed is re-indexed in the background.
-  The drive's hover text says whether changes are followed.
+  offers Open Anything, Quick search and Exit. Starting Anything again shows the running instance.
+- Linux support. Anything used to find no drives on Linux, so nothing was indexed and every search
+  came back empty. It now indexes the file system root `/` with the folder scan, including the
+  file systems mounted below it but not `/proc`, `/sys`, `/dev` and `/run`. Paths use `/`, and
+  `\` and `:` are ordinary characters of names. The cache lives in `$XDG_CACHE_HOME/anything`
+  (by default `~/.cache/anything`). The external editor defaults to `ANYTHING_EDITOR`, else
+  `xdg-open`. Fast NTFS indexing, quick search and Properties are Windows-only and hidden there.
+  CI also checks, lints and tests on Linux.
+- macOS support. As on Linux, the one volume is `/`, indexed with the folder scan. The scan does
+  not enter `/System/Volumes`, whose data volume already appears at `/` through firmlinks (it
+  would list every user file twice), or `/dev`. The cache lives in `~/Library/Caches/Anything`.
+  Open uses `open`, Show in folder selects the item in the Finder (`open -R`), and the external
+  editor defaults to `ANYTHING_EDITOR`, else the default text editor (`open -t`). `windows-sys`
+  is now a Windows-only dependency. CI also checks, lints and tests on macOS.
+- The package and GitHub repository descriptions name Windows, Linux and macOS, and the repository
+  has the topics `linux`, `macos`, `cross-platform`, `egui` and `everything`. The package has
+  crates.io keywords and categories.
 
 ### Changed
 
-- README: removed the Freewright and Discord links.
-- With quick search on (the default), closing the window no longer exits FileCraft: it keeps
+- Dependencies: egui, eframe and egui_extras 0.37 → 0.38.1 (together; they must share a
+  version), windows-sys 0.61 → 0.101, taiki-e/install-action 2.90.3 → 2.91.3.
+- The app is renamed Anything (it was FindCraft, and FileCraft before that): the exe, window
+  title, cache folder (%LOCALAPPDATA%\Anything, ~/Library/Caches/Anything, ~/.cache/anything),
+  settings, the ANYTHING_EDITOR and ANYTHING_BENCH_ROOT variables, the hero image and the GitHub
+  repository (github.com/PierrunoYT/Anything; the old URL redirects). Indexes and
+  settings from FindCraft are not carried over; the first start rebuilds them.
+- Anything is licensed under the GNU General Public License v3.0 or later (it was MIT). The
+  `LICENSE` file, the package's `license` field and the README's License section say so.
+- Changes are pushed straight to `main` instead of going through pull requests. The branch rule
+  that required a pull request is removed (force pushes and deleting `main` stay blocked), and
+  `AGENTS.md` and the README's Development section say so.
+- README: removed the Freewright and Discord links, and links to [pierruno.dev](https://pierruno.dev/).
+- README and user guide: the reveal action is called "Show in folder", matching the app.
+- The hero image shows the Anything name and says it runs on Windows, Linux and macOS; it was
+  still the "Pounce" render.
+- Only the rendered hero image (`docs/media/anything-hero.png`) is in the repository; its HTML
+  source and renderer in `promo/` are kept local.
+- README: rewritten with a screenshot, a query example table, a per-platform feature table and
+  separate Build and Development sections.
+- `AGENTS.md` now uses the same short guidelines as ConvertCraft.
+- With quick search on (the default), closing the window no longer exits Anything: it keeps
   running in the notification area so that the hotkey keeps working. **Exit** (in the File menu or
   the icon's menu) quits, and turning quick search off in Settings restores the old behaviour. The
   first close explains this once and offers to exit instead.
 - Dependabot now also proposes weekly updates for the crates in `Cargo.lock`, not only for the
   GitHub Actions. Fixes for crate advisories used to depend on someone running `cargo update`.
+- eframe and egui_extras updated to 0.37 together (the separate Dependabot bumps mixed two egui
+  versions and did not compile). Replaced the APIs 0.37 deprecates: `Id::new` → `Id::unique`,
+  `TextEdit::vertical_align` → `TextEdit::align`.
+- `Tab` switches between the search box and the results: from the search box it moves to the
+  results (selecting the first one if none is), and from the results it returns to the search box
+  with the query selected, so typing replaces it. It used to walk egui's focus order through the
+  option toggles, column headers and other controls.
 
 ### Fixed
 
+- Build: Linux and macOS builds pass `cargo clippy -D warnings` again; converting a timestamp to
+  `time_t` no longer trips `irrefutable_let_patterns` where `time_t` is 64-bit.
+- Dependencies: replaced yanked `pin-project-lite` 0.2.17 and `serde`/`serde_core`/`serde_derive`
+  1.0.229 in `Cargo.lock` (now 0.2.19 and 1.0.230) so `cargo deny check` passes.
+- Dependencies: `cargo deny` now checks the Linux and macOS graphs as well as Windows, and
+  `cargo update` moved off unsound `rustix` 1.1.5 (RUSTSEC-2026-0486), unsound `tokio` 1.53.2
+  (RUSTSEC-2026-0386) and yanked `async-executor` 1.14.0. The unmaintained zbus 5 helpers pulled
+  in by eframe's Linux accessibility backend are ignored with a reason; the unused `BSL-1.0`
+  license allowance is gone.
+- Preview: selecting a named pipe, socket or device node on Linux or macOS no longer hangs the
+  preview for the rest of the session; non-regular files show "Not a regular file" instead.
+- Inline editing: saving a file whose name is near the 255-character limit no longer fails, and
+  names ending in a dot or space no longer produce a mangled backup on Windows. The temporary
+  backup kept during a save is now named `{pid}-{n}.bak` instead of embedding the file name.
+- Quick search bar: pressing the hotkey just as the bar closed itself could leave it hidden but
+  marked open, repainting nonstop. It now hides before marking itself closed, and an opened bar
+  that does not appear within 2 seconds counts as closed.
+- Settings: excluding `/` on Linux and macOS is now remembered after a restart; it was saved
+  but dropped again on load.
+- Settings: **Delete cached indexes** now refuses when the data folder or its `index` folder is a
+  junction or symbolic link, like cache writes and backups already did, instead of deleting the
+  `index` folder inside the link's target.
+- Indexing: a superseded re-index that finished just as a newer one started could deliver its
+  older index after the newer one and replace it. Each job is now numbered, and only a drive's
+  current job can publish an index or update its status.
+- Fast NTFS indexing: on a fragmented `$MFT` with clusters smaller than records, an extension
+  record holding part of `$MFT`'s run list that spans two runs was read partly from the wrong
+  cluster; it is now read cluster by cluster. Such records must also be in use and belong to
+  `$MFT`, cluster sizes above 4 MB are rejected, and the `$ATTRIBUTE_LIST` buffer is allocated
+  fallibly, so a crafted volume falls back to the folder scan instead of aborting.
+- Fast NTFS indexing: a name that is not valid UTF-16 (an unpaired surrogate) is now indexed as
+  `?` with its folder's contents left out, as the folder scan does. It was indexed with U+FFFD,
+  so the entry and everything under it had paths that named nothing or another file.
+- External editor: clearing the editor in **Settings** now uses the platform's default editor
+  (`open -t` on macOS, `xdg-open` on Linux, Notepad on Windows) instead of always Notepad, which
+  failed to start on Linux and macOS.
+- Folder scan on Linux and macOS: a modification time past what a Windows file time holds (after
+  the year 30828) no longer panics a scan thread in debug builds or wraps to a wrong date in
+  release builds; it is clamped. Times before 1970 are now kept instead of being shown as unknown.
+- Date Modified: times are shown with the UTC offset in effect on that date, as `dm:` filters
+  already used, and the time zone is read again as needed. The offset from startup was applied
+  to every file, so dates across a daylight-saving change (or after a time zone change while
+  Anything kept running) showed an hour off.
+- Inline editing: the mixed line endings warning goes away once a save has written one style
+  throughout.
+- Shortcuts: Ctrl+S no longer rewrites (and backs up) an unchanged file, like the disabled
+  **Save** button; Ctrl+F no longer moves the focus out of a **Settings** field to the search box.
+- Fast NTFS indexing: turning it on re-indexes only NTFS drives, as its status message says;
+  exFAT, FAT32 and ReFS drives are no longer scanned again for nothing.
+- Search: a path query (such as `C:\Users\`) sorted by anything but path no longer scans every
+  other drive's whole index to re-sort its empty result.
+- NTFS helper: the finished index is streamed to the window instead of first being copied into
+  one buffer, which roughly halves the helper's peak memory on large drives.
+- Names Windows would read as a different item are now also detected in drive-relative paths
+  such as `C:CON`, whose first character used to be skipped.
+- Fast NTFS indexing: a file whose first hard link lies in an unreachable folder (such as under
+  `$Extend`) keeps its other links in ordinary folders; they used to be dropped with it.
+- Status bar messages disappear on time even when the window's scheduled repaint came slightly
+  early; they could stay until the next mouse move or key press.
+- Copying a path (and pasting into the search box) uses the system clipboard again: eframe's
+  clipboard support was turned off, so copies only reached Anything itself.
+- Linux: the window opens on Wayland sessions too. Wayland was enabled indirectly without the
+  graphics support for it, so window creation could fail; both Wayland and X11 are now built in.
+- Inline editing: **Overwrite** applies only to the conflict it was shown for. If the file was
+  deleted and another program created a new one at that path before Overwrite was clicked, or
+  another file replaced the one shown, the save stops with a new conflict instead of writing
+  into that file.
+- Enter (and the other result shortcuts) in the main window no longer act on the previous
+  query's results when pressed right after typing, while a search is still running, or while the
+  query is invalid; like the quick search bar, the key is ignored until the results are current.
+- Inline editing: each edit session starts with its own undo history. Undo in a newly edited
+  file could bring back text from the file edited before it, which a save then wrote.
+- Folder scan on Linux and macOS: a name that is not valid UTF-8 is left out (and counted as
+  skipped) instead of being indexed as `?`. `?` is an ordinary name there, so previewing,
+  opening or editing such an entry reached the file actually named `?`.
+- Inline editing on Linux and macOS: if another editor renames its own save over the file while
+  Anything writes it, the save is reported as a conflict (the file was replaced) instead of as
+  saved; the name is checked again before and after writing.
+- Fast NTFS indexing: a drive that stops responding while the helper reads it no longer holds up
+  every other NTFS drive forever. The helper kept reporting in, which counted as alive; now a read
+  whose progress stays the same for 2 minutes is given up on, the helper is retired, and the
+  remaining drives are indexed with the folder scan.
+- Inline editing: unsaved changes (or a save conflict) stay in the preview pane when their file
+  leaves the results, for example after changing the query, excluding its drive or re-indexing
+  after a rename. The pane said "Select a result" and the edit could no longer be saved,
+  overwritten, reloaded or discarded.
+- Inline editing: Ctrl+S includes a character typed in the same instant. The shortcut saved before
+  the editor took that frame's typing, so the last character could be left out (or, in a file
+  without other changes, nothing was saved).
+- Inline editing: the preview pane can no longer be hidden (F2 or **View**) while a long file is
+  being read for editing. Editing then started in the hidden pane, and both ways to show it again
+  were disabled.
+- A failed re-index of a drive that already had an index (for example a disconnected drive after
+  F5) is now shown: the drive's mark turns to ⚠ and its tooltip gives the error and says the
+  results may be out of date. The old index stays searchable, but the drive used to show ✔.
+- Re-indexing (F5) finds drives attached since startup and drops drives that are gone; the drive
+  list was fixed at startup. Caches now record which volume they were built from, so a disk that
+  replaced another under the same letter no longer loads the old disk's index. Existing caches
+  are rebuilt once.
+- Quick search bar: a hotkey press that came just before the bar hid itself (closing in one frame,
+  reopened before the hide took effect) no longer leaves the bar open but invisible. Every
+  reopening now shows the window again after any hide already queued.
+- Linux and macOS: Open, Show in folder and the external editor no longer leave a defunct
+  (zombie) process behind for each use. `open`/`xdg-open` are waited for, so a failure (such as no
+  application for the file) is reported instead of ignored; an editor is waited for on its own
+  thread.
+- Folder scan: if the system refuses to start one of its threads (resources exhausted), the scan
+  continues with the threads it has instead of hanging for good; with none, the drive reports an
+  error.
+- Memory: the search thread's cache of unfiltered results no longer keeps the index it was built
+  on alive. After a re-index, the quick search bar's searcher held the whole replaced index until
+  the bar was searched again.
+- Cache: an index over 4 GiB (possible with many long names) is reported as too large to cache
+  instead of being written in full and then rejected, and rebuilt, at every start.
+- Fast NTFS indexing: a drive whose names exceed the reader's 4 GiB name space now falls back to
+  the folder scan instead of silently dropping the remaining names (and every folder below a
+  dropped one).
+- Search: `ext:` follows **Match case** like every other term (`ext:txt` no longer finds
+  `Notes.TXT` with it on). `dm:today` ends at midnight and `dm:24h`, `dm:7d` and the like end now,
+  so files dated in the future no longer match them.
+- On Linux and macOS, Help described a quick search hotkey and bar that only exist on Windows. That
+  section is now shown on Windows only.
+- Status-bar messages such as "Copied full path" stayed up until the next mouse move or key press
+  instead of going away after six seconds. The window now wakes up to clear them.
+- Choosing Save or Don't save when asked about unsaved changes after clicking another result could
+  select a different file, if the index had updated while the question was open. The file clicked
+  is now found again in the latest results, and nothing is selected if it is gone.
+- Pressing F2 (or View > Preview pane) while editing a file in the preview pane hid the pane, and
+  Save and Discard with it. The pane now stays while an edit is open.
+- Closing Anything while its window was hidden in the notification area and an inline edit had
+  unsaved changes left it running with no way to answer: the question about the changes waited for
+  a window that stayed hidden. The window now comes back to ask.
+- Opening a file in the external editor (Ctrl+E) froze the window while the editor was looked up
+  on `PATH`, for as long as a slow or unreachable network folder there took to answer. The editor
+  is now looked up and started in the background, and a failure still shows in the status bar.
+- Pressing Enter on a focused button in Settings or Help (such as "Delete cached indexes") opened
+  the selected search result instead, and the arrows and other result shortcuts moved or acted on
+  the results behind the dialog. Result shortcuts now wait until Settings and Help are closed.
+- Cancelling a drive that the NTFS helper is reading (for example by re-indexing it) now stops
+  that read. Only drives still waiting for the helper could be cancelled; a running read went on
+  to the end of the drive while every other drive waited behind it.
+- On Linux and macOS the folder scan no longer runs until memory runs out on a bind mount that
+  shows a folder inside itself (such as `mount --bind / /mnt/root`). Each folder is entered once;
+  a second path to it is listed but not entered and counted as not followed.
+- The folder scan now counts every folder it lists but does not enter. On Linux and macOS, `/proc`,
+  `/sys`, `/dev`, `/run`, `/System/Volumes` and symbolic links to folders were left out of the
+  count, so the status bar presented the index as complete.
+- Fast NTFS indexing no longer gives a file the name or size of a deleted one: a leftover extension
+  record of a deleted file was merged into whatever file reused its base record. Extension records
+  now count only when their base reference's sequence number matches.
+- Fast NTFS indexing no longer aborts Anything when memory runs out while it stores the names and
+  hard links of a huge volume: only the record table was allocated with a fallback, the names
+  and links grew without one. Running out of memory there now falls back to the folder scan too.
+- Fast NTFS indexing no longer loses records that lie in a sparse run of the master file table:
+  they were read as zeros, so those files and everything under them silently went missing. Such
+  a table now fails the read, and the folder scan indexes the drive instead.
+- Searching several drives copied every drive's results twice more than needed on each
+  keystroke, and merging them started new threads for every round, more than the CPU runs at
+  once with many drives. The matches now go straight into each drive's result list, and the
+  merge uses at most as many threads as the CPU runs at once, each started once, and none for
+  small results.
+- A search whose filter thread crashed was taken for a cancelled one, so no answer came and the
+  search spinner kept turning. A crash while searching, merging or ranking now shows an error for
+  that query, and the next query is searched as usual.
+- Showing the path of an entry more than 512 folders deep whose top folder was never filled in
+  (a slot left empty while building the index) crashed Anything. The path is now written from
+  its topmost folder, as it already was for shallower entries.
+- On Linux and macOS the Date Modified column showed UTC times and `dm:today`, `dm:yesterday` and
+  `dm:2026-01-15` started at UTC midnight, so both were off by the local UTC offset. Times now use
+  the system time zone (`TZ` or `/etc/localtime`), and each date starts at its own local midnight,
+  also across a daylight-saving change, as on Windows.
+- Properties (`Alt+Enter` or the context menu) showed no dialog. The shell builds the dialog on a
+  thread of its own that, while starting, needs the thread that asked for it to handle messages,
+  and that worker thread ended as soon as the request was made. It now keeps handling messages
+  until the dialog closes.
+- When the quick search bar was told to close (such as by `Alt+F4`) just as the hotkey reopened
+  it, the bar stayed open but counted as closed, so the next hotkey press seemed to do nothing.
+  The reopen now wins, and the next press closes the bar.
+- The quick search bar no longer refuses to open names that end in a dot or space, or that look
+  like a device name (`CON`, `NUL.txt`), on systems other than Windows. Only Windows' shell would
+  open a different item for those; the main window already made this check on Windows only.
+- Turning quick search off no longer freezes the window for up to a second while the hotkey thread
+  removes the tray icon. The thread is only asked to stop; turning quick search back on waits on
+  its own thread for the old hotkey to be freed, and Anything waits for the icon after its window
+  has closed when it exits.
+- Turning quick search off or exiting after the hotkey thread had already stopped no longer sends
+  Anything's private stop message to the thread's old window handle, which Windows may by then
+  have given to another program's window.
+- A lock poisoned by an earlier panic no longer brings down the quick search bar or the hotkey
+  thread. Taking the bar's state or the next hotkey panicked again, and in the hotkey window's
+  procedure that panic crossed into Windows and aborted Anything. The lock is now taken anyway.
+- Clicking a quick search result in the same frame as typing no longer opens a result of the
+  previous query. Clicks now wait for the search of what was typed, as `Enter` already did.
+- Icons in the results, preview pane, sort arrows and status bar (🗀 🗋 ⚡ ⏶ ✔ …) rendered as empty
+  boxes: egui 0.37 only bundles its emoji fonts with the `monochrome_emoji_fonts` feature, which is
+  now enabled. The few characters no bundled font has (`●`, `→`, `↑`, `↓`) are replaced.
+- The deep-chain path query test (FC-12) no longer fails at random in CI: its 500 ms limit sat
+  right at the time a glob query takes on a CI runner (520–550 ms). The limit is now 1.5 s, which
+  still catches the old quadratic behaviour (about 2 s).
 - Choosing *Edit in preview pane* or pressing F4 again while already editing no longer resets the
   buffer and silently discards unsaved changes (FC-03).
 - Saving an inline edit no longer recreates a file that was deleted on disk without asking, and
@@ -68,7 +333,7 @@ All notable changes to this project are documented here. The format follows
   file is checked and written through one handle, so the path cannot be swapped in between, and
   a copy of the original is kept until the write completes, so a failed save no longer leaves
   it truncated (FC-04).
-- A corrupt index cache with an out-of-range build timestamp no longer crashes FileCraft at
+- A corrupt index cache with an out-of-range build timestamp no longer crashes Anything at
   startup; it is ignored and rebuilt. Loading also rejects caches for another drive, files over
   4 GiB, invalid name ranges, parent loops, incomplete or duplicated sort orders and trailing
   data (FC-02).
@@ -101,7 +366,7 @@ All notable changes to this project are documented here. The format follows
   size and memory limits, show only their first frame, are scaled down to fit the pane, and their
   texture is freed with the preview. egui's whole-file image loaders are no longer installed (FC-08).
 - A malformed image that makes the decoder panic no longer stops previews. The panic ended the
-  preview thread, so no other item previewed again (and release builds closed FileCraft, losing
+  preview thread, so no other item previewed again (and release builds closed Anything, losing
   unsaved edits); now the pane shows "Cannot show image" for that file.
 - Selecting a cloud or archive placeholder that is recalled when it is opened (the
   "recall on open" attribute some sync and storage tiering providers use) no longer downloads it.
@@ -111,17 +376,17 @@ All notable changes to this project are documented here. The format follows
   editor. The editor lays out the whole file as one block of text on every keystroke, so a
   multi-megabyte file took seconds per change and hundreds of MB of memory. A save also no longer
   keeps a second full copy of the text while it runs.
-- Save backups in `%LOCALAPPDATA%\FileCraft\backup` no longer pile up forever. A copy kept after a
+- Save backups in `%LOCALAPPDATA%\Anything\backup` no longer pile up forever. A copy kept after a
   failed save, or one another program held open when the save tried to delete it, stayed there for
-  good; FileCraft now deletes copies older than 7 days when it starts. Like the other writes there,
+  good; Anything now deletes copies older than 7 days when it starts. Like the other writes there,
   the cleanup refuses to work through a junction or symbolic link.
 - Open, Show in folder and Properties no longer freeze the window. They ran on the UI thread, where
   looking up the program or building the properties dialog for an item on a slow network share or
-  a cloud placeholder could hang FileCraft for seconds. They now run in the background. Windows'
+  a cloud placeholder could hang Anything for seconds. They now run in the background. Windows'
   own dialogs, such as choosing a program for a file type without one, still appear, and other
   failures are reported in the status bar as before.
 - Opening a result or showing it in its folder from the quick search bar no longer freezes
-  FileCraft either. The bar closes at once and the shell works in the background; a failure that
+  Anything either. The bar closes at once and the shell works in the background; a failure that
   comes later is reported in the main window's status bar.
 - Small correctness fixes (MIN-02):
   - Dates such as `dm:2026-02-31` are rejected instead of rolling over into the next month.
@@ -147,13 +412,13 @@ All notable changes to this project are documented here. The format follows
   every superseded job. A cancelled job still asked the helper to read its drive once the pipe was
   free and only then dropped the result, so pressing F5 a few times kept the helper (and the
   spinner) busy for several complete reads. A job cancelled while it waits is no longer sent.
-- The elevated NTFS helper stops reading a drive as soon as FileCraft stops listening (closed or
+- The elevated NTFS helper stops reading a drive as soon as Anything stops listening (closed or
   gave up on the request). It used to read the whole master file table to the end first, so an
   elevated process kept loading the disk after the window had gone.
-- A hung NTFS helper no longer stalls indexing for the rest of the session. FileCraft waited for
+- A hung NTFS helper no longer stalls indexing for the rest of the session. Anything waited for
   its answer without a time limit, so a helper stuck on a failing disk kept that drive, and every
   NTFS drive queued behind it, indexing forever. The helper reports progress several times a
-  second while it reads; after two minutes without a word FileCraft stops using it, and the drive
+  second while it reads; after two minutes without a word Anything stops using it, and the drive
   falls back to the folder scan.
 - On NTFS volumes with clusters smaller than a master file table record (formatted with 512-byte
   clusters, for example), a record split across two fragments of the table no longer throws off
@@ -175,10 +440,10 @@ All notable changes to this project are documented here. The format follows
   reader ignored the sequence number NTFS adds to each parent reference, so such files showed up
   with wrong full paths. A parent reference must now match its record's sequence number, and
   entries whose parent does not are left out like other invalid ones.
-- A bug in the master file table reader no longer ends FileCraft or its NTFS helper. Release
+- A bug in the master file table reader no longer ends Anything or its NTFS helper. Release
   builds aborted the whole process on any panic, so the helper's "the NTFS reader panicked" reply
-  could never be sent, and FileCraft started as administrator closed instead of scanning folders.
-  Release builds now unwind: the helper reports the failure and keeps serving, and FileCraft
+  could never be sent, and Anything started as administrator closed instead of scanning folders.
+  Release builds now unwind: the helper reports the failure and keeps serving, and Anything
   reading the table itself falls back to the folder scan for that drive.
 - A panic in one drive's indexing job no longer takes the window down with it. The job held the
   shared drive-status lock while it failed, and the status bar's next read of that lock panicked
@@ -187,7 +452,7 @@ All notable changes to this project are documented here. The format follows
   mounted drives) a folder scan listed without entering. Their contents were left out with no
   sign, so a disk mounted into a folder without a drive letter was never indexed while the drive
   looked complete.
-- A fixed drive with an I/O fault no longer brings up a Windows error dialog before FileCraft's
+- A fixed drive with an I/O fault no longer brings up a Windows error dialog before Anything's
   window opens. Checking each drive's file system at startup could show a "drive not ready" style
   system message; the check now fails quietly and the drive shows without a file system.
 - Out-of-range numbers in queries, such as `size:9223372036854775807` or `dm:9223372036854775807y`,
@@ -240,7 +505,7 @@ All notable changes to this project are documented here. The format follows
   eight, about 320 MB on a 5-million-entry index). It keeps the last two, enough to flip a column
   between ascending and descending.
 - If the search thread has stopped (after a crash in it), a search now reports "Searching stopped
-  working. Restart FileCraft." instead of showing a spinner that never ends.
+  working. Restart Anything." instead of showing a spinner that never ends.
 - Hiding the preview pane (F2 or *View → Preview pane*) while typing in its editor no longer
   leaves the arrow keys, Enter, F4, Ctrl+E and the other result shortcuts switched off until the
   pane was shown again and the editor lost focus.
@@ -269,18 +534,18 @@ All notable changes to this project are documented here. The format follows
   replaced by a different file or deleted, and what Overwrite will do. Before, it said only
   "changed or was deleted", so Overwrite could write into a file that had replaced the original
   without saying so (MIN-04).
-- Starting FileCraft or turning quick search on no longer freezes the window while Explorer is
+- Starting Anything or turning quick search on no longer freezes the window while Explorer is
   slow to add the notification area icon, for example while the taskbar restarts. The background
   thread now reports that it has started before it adds the icon, instead of after.
-- When the quick search background thread ends unexpectedly while the window is hidden, FileCraft
+- When the quick search background thread ends unexpectedly while the window is hidden, Anything
   wakes up to bring the window back and say so. It used to depend on eframe happening to run the
   app's logic for a hidden window, so it could stay unreachable with no tray icon or hotkey.
 - The quick search bar hides its window through the message queue instead of with a synchronous
   call made while its state is locked. Had Windows run the bar's UI again during that call,
-  FileCraft would have hung waiting for its own lock.
+  Anything would have hung waiting for its own lock.
 - The quick search bar takes the keyboard focus once it is actually on screen. The hotkey thread
   used to make it the foreground window before the busy UI thread had shown it, so while
-  FileCraft was indexing or merging, keystrokes could go to an invisible window.
+  Anything was indexing or merging, keystrokes could go to an invisible window.
 - Pressing the quick search hotkey twice in quick succession closes the bar again. The hotkey
   decided by whether the window was already visible, which lags behind showing and hiding it, so
   a fast second press could open the bar again instead of closing it (and the other way round).
@@ -291,7 +556,7 @@ All notable changes to this project are documented here. The format follows
   each time; the icon is loaded as a shared resource.
 - Turning quick search off or exiting releases the hotkey explicitly, before removing the
   notification area icon. It was left to window teardown, after the icon, so if Explorer was slow
-  to respond, turning quick search back on could report the hotkey as taken by FileCraft itself.
+  to respond, turning quick search back on could report the hotkey as taken by Anything itself.
 - Leaving the hotkey field in Settings without changing the hotkey no longer registers it again.
   Each time the field lost focus the hotkey was briefly released and re-registered, so a press at
   that moment was lost. A hotkey that failed to register is still retried.
@@ -352,6 +617,19 @@ All notable changes to this project are documented here. The format follows
 
 ### Security
 
+- Another program of the same user can no longer keep the NTFS helper from connecting by
+  reconnecting to its pipe in a loop: the helper gave up on a busy pipe after 10 seconds while
+  the window waited 60. It now keeps trying for as long as the window waits.
+- When `%LOCALAPPDATA%\Anything` was a junction or symbolic link, saving the cache or a backup
+  still created a missing `index` or `backup` folder inside the link's target before refusing
+  the write. The data folders are now checked from the outermost down, and a missing one is only
+  created once the folder above it passed, so nothing is created through a link.
+- Another program can no longer stop Anything from starting by creating a window with the class
+  name of Anything's hidden window: every start took it for a running Anything, asked it to show
+  itself and exited. A window now only counts if its process runs the same Anything executable.
+- Another program can no longer switch off the quick search hotkey and tray icon by posting one
+  message to Anything's hidden window, whose class name is fixed and easy to find. The private
+  stop message now has to carry a random value only Anything knows, and is ignored otherwise.
 - External editor launches no longer go through `cmd /C`, so shell syntax in a file name (such as
   `a&calc&.txt` or `%VAR%`) can no longer run commands. The editor is resolved on `PATH` and
   started directly; `.cmd` shims such as VS Code's `code` still work. Quoted editor paths with
@@ -375,31 +653,34 @@ All notable changes to this project are documented here. The format follows
   user can change (FC-18):
   - It asks before running the external editor command, which comes from saved settings or the
     environment, and shows the program it resolves to. It asks once per command per session.
-  - Cache saves, the staging cleanup and save backups refuse to write when `%LOCALAPPDATA%\FileCraft`,
+  - Cache saves, the staging cleanup and save backups refuse to write when `%LOCALAPPDATA%\Anything`,
     `index` or `backup` is a junction or symbolic link, which could aim them at a protected folder.
 - The external editor is no longer looked up in the current folder. An empty or relative `PATH`
-  entry (`a;;b`, `.\bin`) made FileCraft look for the editor in whatever folder it was started
+  entry (`a;;b`, `.\bin`) made Anything look for the editor in whatever folder it was started
   from, so a program planted there could run instead, and the program it reported could differ
   from the one Windows then started. Such entries are skipped, a relative editor path is refused,
   and the editor is started by the full path it was resolved to.
-- When FileCraft runs as administrator, confirming the external editor now runs exactly the
+- When Anything runs as administrator, confirming the external editor now runs exactly the
   program the confirmation showed. Before, the command was looked up again by name after you
   confirmed it, so the program that ran was not bound to the one you had checked, and later
   launches of the same command were never checked again. A confirmed command that now resolves to
   another program is asked about again (FC-18).
 - Show in folder starts `explorer.exe` from the Windows folder. It ran a bare `explorer`, which
-  Windows looks up in FileCraft's own folder first, so an `explorer.exe` placed next to a portable
-  `FileCraft.exe` ran instead.
+  Windows looks up in Anything's own folder first, so an `explorer.exe` placed next to a portable
+  `Anything.exe` ran instead.
 - Fast NTFS indexing no longer runs the whole window as administrator (FC-18). **Run as admin**
-  restarted FileCraft elevated, so opening files, editing, saving, backups, cache writes and the
+  restarted Anything elevated, so opening files, editing, saving, backups, cache writes and the
   external editor all ran with administrator rights on state that unelevated programs can change.
   Now only a small helper runs elevated:
   - it reads master file tables and nothing else;
   - it is reached through a single-instance, local-only pipe and cannot be impersonated through it;
   - the window checks everything it sends like a cache file.
-  The safeguards above still apply when FileCraft itself is started as administrator.
+  The safeguards above still apply when Anything itself is started as administrator.
 - Another program of the same user can no longer pose as the NTFS helper. The pipe's name can be
-  listed and any unelevated program could open it first, and FileCraft trusted whichever program
+  listed and any unelevated program could open it first, and Anything trusted whichever program
   connected: it could feed in a made-up index (fake names offered for open, edit and delete, and
-  saved to the cache) and lock the real helper out. FileCraft now checks that the connected
+  saved to the cache) and lock the real helper out. Anything now checks that the connected
   process is the helper it started, disconnects anyone else and keeps waiting for the helper.
+
+[Unreleased]: https://github.com/PierrunoYT/Anything/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/PierrunoYT/Anything/releases/tag/v0.1.0

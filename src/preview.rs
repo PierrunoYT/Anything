@@ -26,7 +26,7 @@ const IMAGE_MAX_SIDE: u32 = 16_384;
 const IMAGE_MAX_ALLOC: u64 = 256 * 1024 * 1024;
 /// Decoded images are scaled down to fit this square before they reach the UI.
 const IMAGE_PREVIEW_SIDE: u32 = 2048;
-/// Backups left in the backup folder this long are deleted when FileCraft starts.
+/// Backups left in the backup folder this long are deleted when Anything starts.
 const STALE_BACKUP: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 pub enum Content {
@@ -83,7 +83,7 @@ impl Conflict {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct FileVersion {
     /// Volume and file id (device and inode elsewhere): a replaced file gets a new one.
-    id: (u64, u128),
+    id: FileId,
     /// Content length and hash. The hash (SipHash with fixed keys) is meant to catch accidental
     /// changes, not a deliberately crafted collision; the length must match as well.
     len: u64,
@@ -98,10 +98,13 @@ impl FileVersion {
     }
 }
 
+/// Volume serial and file id (device and inode elsewhere).
+type FileId = (u64, u128);
+
 /// The file's volume serial number and file id. Uses the full 64-bit serial and 128-bit id
 /// (`FileIdInfo`): ReFS ids do not fit the 64-bit index of `GetFileInformationByHandle`, which
 /// is only the fallback for file systems without `FileIdInfo` (MIN-04).
-fn file_id(file: &fs::File) -> io::Result<(u64, u128)> {
+fn file_id(file: &fs::File) -> io::Result<FileId> {
     #[cfg(windows)]
     {
         use std::os::windows::io::AsRawHandle;
@@ -146,8 +149,14 @@ pub struct Preview {
     /// Edit buffer with `\n` line endings.
     pub buffer: String,
     pub dirty: bool,
+    /// Distinct for every edit session (each [`Preview::begin_edit`] that fills the buffer),
+    /// across all previews: the editor's undo history must not carry over between sessions.
+    pub edit_session: u64,
     /// Set when the last save stopped because the file differs on disk.
     pub conflict: Option<Conflict>,
+    /// The file that had this name when `conflict` was found (`None` if nothing had it):
+    /// Overwrite writes only into that one.
+    conflict_file: Option<FileId>,
     /// Why the file cannot be edited inline, if it cannot.
     pub not_editable: Option<String>,
     /// The complete file as it was read; `None` until the whole file has been read.
@@ -242,7 +251,9 @@ impl Preview {
             editing: false,
             buffer: String::new(),
             dirty: false,
+            edit_session: 0,
             conflict: None,
+            conflict_file: None,
             not_editable: None,
             loaded: None,
             edit_text: None,
@@ -319,6 +330,11 @@ impl Preview {
     }
 
     fn load_file(&mut self, meta: &fs::Metadata) -> Content {
+        // FIFOs, sockets and device nodes: opening one can block the preview thread forever.
+        if !meta.is_file() {
+            self.not_editable = Some("not a regular file".into());
+            return Content::Message("Not a regular file. Preview skipped.".into());
+        }
         let ext = self.path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         if IMAGE_EXTENSIONS.contains(&ext.as_str()) {
             self.not_editable = Some("image".into());
@@ -404,6 +420,8 @@ impl Preview {
         } else {
             text.clone()
         };
+        static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
+        self.edit_session = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
         self.editing = true;
         self.dirty = false;
         self.conflict = None;
@@ -428,6 +446,8 @@ impl Preview {
     /// Everything a save needs, detached from the preview so it can run on another thread. The
     /// job holds the bytes to write, but not a second copy of the buffer: only what the preview
     /// shows afterwards and a fingerprint to tell whether the buffer changed while it ran.
+    /// `force` (Overwrite) confirms the current [`Preview::conflict`] only: if the file on disk
+    /// has changed identity again since, the save stops with a new conflict instead.
     pub fn save_job(&self, force: bool) -> SaveJob {
         let mut out = Vec::with_capacity(self.buffer.len() + 3);
         if self.bom {
@@ -451,7 +471,8 @@ impl Preview {
             shown: truncate_at_char(&self.buffer, PREVIEW_BYTES),
             truncated,
         };
-        SaveJob { path: self.path.clone(), out, saved, loaded: self.loaded, force }
+        let confirmed = if force { self.conflict.map(|kind| (kind, self.conflict_file)) } else { None };
+        SaveJob { path: self.path.clone(), out, saved, loaded: self.loaded, confirmed }
     }
 
     /// Applies a finished save. Edits made while it ran keep the buffer dirty.
@@ -465,12 +486,15 @@ impl Preview {
                 let saved = done.saved;
                 self.dirty = self.editing && (self.buffer.len() != saved.len || text_hash(&self.buffer) != saved.hash);
                 self.conflict = None;
+                // The save wrote one line-ending style throughout.
+                self.mixed_newlines = false;
                 self.content = Content::Text { text: saved.shown, truncated: saved.truncated };
                 Ok(())
             }
             Err(e) => {
                 if let SaveError::Conflict(kind) = e {
                     self.conflict = Some(kind);
+                    self.conflict_file = done.seen;
                 }
                 Err(e)
             }
@@ -501,7 +525,8 @@ pub struct SaveJob {
     out: Vec<u8>,
     saved: SavedText,
     loaded: Option<FileVersion>,
-    force: bool,
+    /// The conflict Overwrite was confirmed for, with the file that had the name then.
+    confirmed: Option<(Conflict, Option<FileId>)>,
 }
 
 /// The outcome of a [`SaveJob`], for [`Preview::finish_save`].
@@ -509,6 +534,8 @@ pub struct SaveDone {
     path: PathBuf,
     saved: SavedText,
     result: Result<FileVersion, SaveError>,
+    /// The file that had the name when a conflict was found.
+    seen: Option<FileId>,
 }
 
 impl SaveDone {
@@ -520,47 +547,92 @@ impl SaveDone {
 
 impl SaveJob {
     /// Writes the file. Refuses when it was changed, replaced or deleted on disk since it was
-    /// loaded, unless `force`. The file is checked and written through one handle, so swapping
-    /// the path (rename, link, junction) in between cannot redirect the write. Memory stays
+    /// loaded, unless Overwrite confirmed that very conflict: the file must still be the one
+    /// the conflict was about, and a confirmed deletion only ever creates a new file (a file
+    /// that appeared since is a new conflict). The file is checked and written through one
+    /// handle, so swapping the path (rename, link, junction) in between cannot redirect the write. Memory stays
     /// within the loaded size: a different length is a conflict found without reading, and
     /// Overwrite streams the backup however large the file has grown (FC-13).
     pub fn run(self) -> SaveDone {
-        let result = self.write();
-        SaveDone { path: self.path, saved: self.saved, result }
+        let mut seen = None;
+        let result = self.write(&mut seen);
+        SaveDone { path: self.path, saved: self.saved, result, seen }
     }
 
-    fn write(&self) -> Result<FileVersion, SaveError> {
+    fn write(&self, seen: &mut Option<FileId>) -> Result<FileVersion, SaveError> {
         let io_err = |e: io::Error| SaveError::Io(e.to_string());
+        let replaced = Err(SaveError::Conflict(Conflict::Replaced));
+        let recreate = matches!(self.confirmed, Some((Conflict::Deleted, _)));
         let file = match open_for_save(&self.path) {
             Ok(mut file) => {
-                if !self.force {
-                    self.check_unchanged(&file)?;
+                let id = file_id(&file).map_err(io_err)?;
+                *seen = Some(id);
+                match self.confirmed {
+                    None => self.check_unchanged(&file, id)?,
+                    // Overwrite was confirmed for this very file.
+                    Some((Conflict::Changed | Conflict::Replaced, Some(confirmed))) if confirmed == id => {}
+                    // A file appeared, or another one took the name, after the conflict shown.
+                    Some(_) => return replaced,
                 }
-                let name = self.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                write_in_place(&mut file, &name, &self.out, &backup_dir()).map_err(io_err)?;
+                if !self.still_named(id, seen) {
+                    return replaced;
+                }
+                write_in_place(&mut file, &self.out, &backup_dir()).map_err(io_err)?;
                 file
             }
-            // Deleted on disk: only an explicit Overwrite recreates it.
-            Err(e) if e.kind() == io::ErrorKind::NotFound && !self.force => {
+            // Deleted on disk: only an Overwrite confirmed for that deletion recreates it.
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !recreate => {
                 return Err(SaveError::Conflict(Conflict::Deleted));
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                let mut file = fs::File::options().write(true).create_new(true).open(&self.path).map_err(io_err)?;
+                let mut file = match fs::File::options().write(true).create_new(true).open(&self.path) {
+                    Ok(file) => file,
+                    // Created by someone else just now: never written into unconfirmed.
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                        *seen = fs::File::open(&self.path).and_then(|f| file_id(&f)).ok();
+                        return replaced;
+                    }
+                    Err(e) => return Err(io_err(e)),
+                };
                 file.write_all(&self.out).and_then(|()| file.sync_all()).map_err(io_err)?;
                 file
             }
             Err(e) => return Err(io_err(e)),
         };
+        // Written into a file another program has since renamed away: the name now holds its
+        // file, not this save. Reported as a conflict, so the buffer stays unsaved.
+        if !self.still_named(file_id(&file).map_err(io_err)?, seen) {
+            return replaced;
+        }
         FileVersion::of(&file, &self.out).map_err(io_err)
+    }
+
+    /// Whether the path still names the open file `id`. On Windows the save's sharing mode keeps
+    /// other programs from renaming or deleting it meanwhile; Linux and macOS have no such lock,
+    /// so another editor's save (a new file renamed over this one) is caught by checking again.
+    /// Otherwise `seen` is set to the file that has the name now, if any.
+    fn still_named(&self, id: FileId, seen: &mut Option<FileId>) -> bool {
+        #[cfg(windows)]
+        {
+            let _ = (id, seen);
+            true
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let now = fs::metadata(&self.path).ok().map(|m| (m.dev(), u128::from(m.ino())));
+            *seen = now;
+            now == Some(id)
+        }
     }
 
     /// A conflict when the open file is not the version that was loaded. The content is read
     /// only when the identity and length match, so never more than the loaded size.
-    fn check_unchanged(&self, file: &fs::File) -> Result<(), SaveError> {
+    fn check_unchanged(&self, file: &fs::File, id: FileId) -> Result<(), SaveError> {
         let io = |e: io::Error| SaveError::Io(e.to_string());
         let conflict = |kind| Err(SaveError::Conflict(kind));
         let Some(loaded) = self.loaded else { return conflict(Conflict::Changed) };
-        if file_id(file).map_err(io)? != loaded.id {
+        if id != loaded.id {
             return conflict(Conflict::Replaced);
         }
         if file.metadata().map_err(io)?.len() != loaded.len {
@@ -650,7 +722,7 @@ fn backup_dir() -> PathBuf {
     if cfg!(test) {
         // One folder for every test run: backup names already carry the process id, and each
         // backup is deleted when its save completes, so nothing builds up between runs (MIN-04).
-        std::env::temp_dir().join("filecraft-test-backup")
+        std::env::temp_dir().join("anything-test-backup")
     } else {
         crate::index::data_dir().join("backup")
     }
@@ -679,9 +751,9 @@ fn remove_stale_backups(dir: &Path, max_age: Duration) {
 /// links are kept. The current content is first streamed to `backup_dir` (constant memory,
 /// whatever the file's size); the copy is deleted once the write completes or the original has
 /// been streamed back after a failure. Otherwise the error names it.
-fn write_in_place(file: &mut fs::File, name: &str, new: &[u8], backup_dir: &Path) -> io::Result<()> {
+fn write_in_place(file: &mut fs::File, new: &[u8], backup_dir: &Path) -> io::Result<()> {
     file.seek(SeekFrom::Start(0))?;
-    let backup = write_backup(backup_dir, name, file)?;
+    let backup = write_backup(backup_dir, file)?;
     match overwrite(file, new) {
         Ok(()) => {
             let _ = fs::remove_file(&backup);
@@ -695,11 +767,14 @@ fn write_in_place(file: &mut fs::File, name: &str, new: &[u8], backup_dir: &Path
     }
 }
 
-fn write_backup(dir: &Path, name: &str, source: &mut impl Read) -> io::Result<PathBuf> {
+/// Streams `source` to a new `{pid}-{n}.bak` in `dir`. The name never includes the original's:
+/// a name near the 255-character limit would make it too long, and on Windows a trailing dot or
+/// space would be stripped from it.
+fn write_backup(dir: &Path, source: &mut impl Read) -> io::Result<PathBuf> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     crate::index::ensure_own_dir(dir)?;
     loop {
-        let path = dir.join(format!("{}-{}-{name}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let path = dir.join(format!("{}-{}.bak", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
         let mut file = match fs::File::options().write(true).create_new(true).open(&path) {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -807,7 +882,7 @@ mod tests {
     /// Writes a fixture. The folder is shared by every run and each name belongs to one test, so
     /// a run overwrites the files of the last one instead of leaving a new folder behind.
     fn temp(name: &str, bytes: &[u8]) -> PathBuf {
-        let dir = std::env::temp_dir().join("filecraft-test-preview");
+        let dir = std::env::temp_dir().join("anything-test-preview");
         fs::create_dir_all(&dir).unwrap();
         let p = dir.join(name);
         fs::write(&p, bytes).unwrap();
@@ -832,6 +907,7 @@ mod tests {
         p.begin_edit().unwrap();
         assert!(p.save(false).is_ok());
         assert_eq!(fs::read(&path).unwrap(), b"a\nb\nc\n");
+        assert_eq!(p.mixed_newlines_saved_as(), None, "the warning outlived the save that fixed it");
 
         assert_eq!(Preview::load(&temp("only-crlf.txt", b"a\r\nb\r\n"), false).mixed_newlines_saved_as(), None);
     }
@@ -897,14 +973,14 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn backups_do_not_write_through_junctions() {
-        let dir = std::env::temp_dir().join(format!("filecraft-backup-junction-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("anything-backup-junction-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let target = dir.join("target");
         fs::create_dir_all(&target).unwrap();
         let link = dir.join("link");
         crate::index::tests::junction(&link, &target);
 
-        assert!(write_backup(&link, "f.txt", &mut &b"secret"[..]).is_err());
+        assert!(write_backup(&link, &mut &b"secret"[..]).is_err());
         assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
         fs::remove_dir(&link).unwrap();
         fs::remove_dir_all(&dir).unwrap();
@@ -915,7 +991,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn trailing_dot_names_are_previewed_and_saved_themselves() {
-        let dir = std::env::temp_dir().join(format!("filecraft-preview-dots-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("anything-preview-dots-{}", std::process::id()));
         let vdir = crate::util::fs_path(&dir.to_string_lossy());
         fs::create_dir_all(&vdir).unwrap();
         fs::write(vdir.join("report.txt"), "OTHER").unwrap();
@@ -972,6 +1048,20 @@ mod tests {
         let job = p.save_job(false);
         let mut other = Preview::load(&temp("save-job-other.txt", b"x"), false);
         assert!(other.finish_save(job.run()).is_err());
+    }
+
+    /// A name at the 255-character component limit used to make the backup name too long, so
+    /// every save of that file failed.
+    #[test]
+    fn files_with_maximal_names_can_be_saved() {
+        let path = temp(&format!("{}.txt", "n".repeat(251)), b"before");
+        let mut p = Preview::load(&path, false);
+        p.begin_edit().unwrap();
+        p.buffer = "after".into();
+        p.dirty = true;
+        assert!(p.save(false).is_ok());
+        assert_eq!(fs::read(&path).unwrap(), b"after");
+        fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -1037,6 +1127,72 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), "replacement");
     }
 
+    /// The editor keeps undo history per session: every new session must be told apart, even
+    /// when the same preview is edited again, while F4 on a session in progress keeps it.
+    #[test]
+    fn every_edit_session_is_distinct() {
+        let mut a = Preview::load(&temp("session-a.txt", b"a"), false);
+        let mut b = Preview::load(&temp("session-b.txt", b"b"), false);
+        a.begin_edit().unwrap();
+        let first = a.edit_session;
+        a.begin_edit().unwrap();
+        assert_eq!(a.edit_session, first, "F4 again continues the session");
+        a.cancel_edit();
+        a.begin_edit().unwrap();
+        b.begin_edit().unwrap();
+        assert!(first != 0 && a.edit_session != first && b.edit_session != a.edit_session);
+    }
+
+    /// On Linux and macOS another editor can rename its new file over this one while a save
+    /// writes it. The save then reported success for a file the name no longer reached.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_renamed_away_is_not_reported_as_saved() {
+        let path = temp("renamed-away.txt", b"original");
+        let p = {
+            let mut p = Preview::load(&path, false);
+            p.begin_edit().unwrap();
+            p.buffer = "mine".into();
+            p
+        };
+        let job = p.save_job(false);
+        let other = temp("renamed-away-other.txt", b"from another editor");
+        // Opened by the save, then replaced by the other editor's file before the final check.
+        let mut file = open_for_save(&path).unwrap();
+        let id = file_id(&file).unwrap();
+        fs::rename(&other, &path).unwrap();
+        let mut seen = None;
+        assert!(!job.still_named(id, &mut seen));
+        assert_eq!(seen, Some(file_id(&fs::File::open(&path).unwrap()).unwrap()));
+        write_in_place(&mut file, b"mine", &backup_dir()).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "from another editor");
+    }
+
+    /// Overwrite confirmed for a deletion wrote into whatever file had appeared at the path by
+    /// the time it was clicked; confirmed for one file, it wrote into any other that replaced it.
+    #[test]
+    fn overwrite_applies_only_to_the_conflict_shown() {
+        let path = temp("overwrite-bound.txt", b"original");
+        let mut p = Preview::load(&path, false);
+        p.begin_edit().unwrap();
+        p.buffer = "mine".into();
+        fs::remove_file(&path).unwrap();
+        assert!(matches!(p.save(false), Err(SaveError::Conflict(Conflict::Deleted))));
+
+        fs::write(&path, b"created elsewhere").unwrap();
+        assert!(matches!(p.save(true), Err(SaveError::Conflict(Conflict::Replaced))));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "created elsewhere");
+
+        // Shown that file, but another replaced it before Overwrite: not written either.
+        let other = temp("overwrite-bound-other.txt", b"another file");
+        fs::rename(&other, &path).unwrap();
+        assert!(matches!(p.save(true), Err(SaveError::Conflict(Conflict::Replaced))));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "another file");
+        // Overwrite confirmed for the file now there writes into it.
+        assert!(p.save(true).is_ok());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "mine");
+    }
+
     /// FC-04: keeping the modification time does not hide a rewritten or replaced file.
     #[test]
     fn same_mtime_changes_are_conflicts() {
@@ -1062,10 +1218,10 @@ mod tests {
     #[test]
     fn failed_write_keeps_a_copy_of_the_original() {
         let path = temp("failed-write.txt", b"original");
-        let dir = std::env::temp_dir().join(format!("filecraft-backup-failed-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("anything-backup-failed-{}", std::process::id()));
         // A read-only handle makes both the write and the restore fail.
         let mut file = fs::File::open(&path).unwrap();
-        let err = write_in_place(&mut file, "failed-write.txt", b"new content", &dir).unwrap_err();
+        let err = write_in_place(&mut file, b"new content", &dir).unwrap_err();
         assert_eq!(fs::read(&path).unwrap(), b"original");
         let backups: Vec<PathBuf> = fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).collect();
         assert_eq!(backups.len(), 1);
@@ -1077,9 +1233,9 @@ mod tests {
     #[test]
     fn successful_saves_leave_no_backup() {
         let path = temp("no-backup.txt", b"before");
-        let dir = std::env::temp_dir().join(format!("filecraft-backup-ok-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("anything-backup-ok-{}", std::process::id()));
         let mut file = open_for_save(&path).unwrap();
-        write_in_place(&mut file, "no-backup.txt", b"after, and longer", &dir).unwrap();
+        write_in_place(&mut file, b"after, and longer", &dir).unwrap();
         drop(file);
         assert_eq!(fs::read(&path).unwrap(), b"after, and longer");
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
@@ -1090,7 +1246,7 @@ mod tests {
     /// Week-old ones are now swept at startup; recent ones may still be needed and stay.
     #[test]
     fn stale_backups_are_swept() {
-        let dir = std::env::temp_dir().join(format!("filecraft-backup-sweep-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("anything-backup-sweep-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let old = dir.join("1-0-old.txt");
@@ -1112,7 +1268,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn backup_sweep_does_not_follow_junctions() {
-        let dir = std::env::temp_dir().join(format!("filecraft-backup-sweep-junction-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("anything-backup-sweep-junction-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let target = dir.join("target");
         fs::create_dir_all(&target).unwrap();
@@ -1170,10 +1326,26 @@ mod tests {
         // `#`, spaces and non-ASCII characters broke URI-based loading.
         let path = temp("wide #1 ünïcode.png", &png(4096, 1024));
         match Preview::load(&path, false).content {
-            Content::Image(ImagePreview { pixels: Some(pixels), .. }) => assert_eq!(pixels.size, [2048, 512]),
+            Content::Image(ImagePreview { pixels: Some(pixels), .. }) => assert_eq!(pixels.resolution(), [2048, 512]),
             _ => panic!("expected a decoded image"),
         }
         fs::remove_file(path).unwrap();
+    }
+
+    /// Opening a FIFO with no writer blocks; the preview must refuse it instead of hanging.
+    #[cfg(unix)]
+    #[test]
+    fn special_files_are_not_opened() {
+        let dir = std::env::temp_dir().join(format!("anything-fifo-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        for name in ["pipe", "pipe.png"] {
+            let fifo = dir.join(name);
+            assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+            let p = Preview::load(&fifo, false);
+            assert!(matches!(&p.content, Content::Message(m) if m.starts_with("Not a regular file")));
+            assert_eq!(p.not_editable.as_deref(), Some("not a regular file"));
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1200,7 +1372,7 @@ mod tests {
     /// listing stops as soon as a newer preview is requested.
     #[test]
     fn folder_listing_is_bounded_and_cancellable() {
-        let dir = std::env::temp_dir().join(format!("filecraft-preview-big-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("anything-preview-big-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("Zed folder")).unwrap();
         for i in 0..DIR_LIMIT + 5 {

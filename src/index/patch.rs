@@ -5,17 +5,20 @@
 //! so changes may arrive late, twice or out of order, including those made while the scan that
 //! built the index was running: applying them again does nothing.
 //!
+//! Paths are resolved one component at a time by binary search in the name order, which lists
+//! equal names by folder, so a lookup costs the same however many items share a name.
+//!
 //! Entries keep their ids. New entries get new slots, removed ones leave unused slots (parent
 //! [`NONE`]) and their names stay in the arenas until the index is compacted. The four sort orders
 //! are updated by taking the changed entries out and merging them back in, which costs a pass
 //! over each order instead of a full sort.
 
 use super::{
-    ATTR_DIRECTORY, ATTR_REPARSE_POINT, Entry, NONE, VolumeBuilder, VolumeIndex, ancestors, directory_ranks, lower_key, par_sort_by,
-    store_name, valid_name,
+    ATTR_DIRECTORY, ATTR_REPARSE_POINT, Entry, NONE, VolumeBuilder, VolumeIndex, ancestors, by_name_order, directory_ranks, lower_key,
+    par_sort_by, store_name, valid_name,
 };
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// What the file system reports about one item.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,10 +68,30 @@ pub enum Change {
 pub struct Applied {
     /// The index changed.
     pub changed: bool,
-    /// Some change could not be stored (the drive ran out of entry ids or name space): only a new
-    /// scan brings the index up to date.
+    /// Some change could not be stored (the drive ran out of entry ids or name space), or one
+    /// held back in [`Deferred`] was never resolved: only a new scan brings the index up to date.
     pub rescan: bool,
 }
+
+/// Changes whose folder was gone from the disk when they were checked. The folder was moved (its
+/// rename, which may come in a later batch, checks them again at the new place) or deleted (its
+/// own change removes them). They are kept from one [`VolumeIndex::apply`] to the next while the
+/// index still has the folder; one still waiting after [`DEFERRED_BATCHES`] more batches asks for
+/// a rescan.
+#[derive(Clone, Debug, Default)]
+pub struct Deferred {
+    /// Each path with the number of batches it has waited.
+    paths: Vec<(String, u8)>,
+}
+
+impl Deferred {
+    pub fn is_empty(&self) -> bool {
+        self.paths.is_empty()
+    }
+}
+
+/// Batches a deferred change may wait for its folder's rename or deletion.
+const DEFERRED_BATCHES: u8 = 2;
 
 /// More changed entries than this re-sort the path order instead of merging into it.
 const PATH_MERGE_LIMIT: usize = 10_000;
@@ -99,11 +122,11 @@ fn kind(attrs: u32) -> (bool, bool) {
 }
 
 /// Ids of entries a patch named (or moved) that the name order does not list under their current
-/// name and parent yet, and the names that renamed entries are still listed under there.
+/// name and parent yet, and the name and folder that changed entries are still listed under there.
 #[derive(Default)]
 struct Lookup {
     fresh: HashMap<(u32, String), u32>,
-    listed_as: HashMap<u32, String>,
+    listed_as: HashMap<u32, (String, u32)>,
 }
 
 impl Lookup {
@@ -117,45 +140,29 @@ impl Lookup {
         {
             return Some(id);
         }
-        let listed = |id: u32| self.listed_as.get(&id).map_or_else(|| v.lower_name(id), String::as_str);
-        let start = v.by_name.partition_point(|&id| listed(id) < key);
-        v.by_name[start..].iter().copied().take_while(|&id| listed(id) == key).find(|&id| is_it(id))
+        // Where the name order lists an entry: equal names are ordered by folder.
+        let listed = |id: u32| match self.listed_as.get(&id) {
+            Some((name, parent)) => (name.as_str(), *parent),
+            None => (v.lower_name(id), v.entries[id as usize].parent),
+        };
+        let start = v.by_name.partition_point(|&id| listed(id) < (key, parent));
+        v.by_name[start..].iter().copied().take_while(|&id| listed(id) == (key, parent)).find(|&id| is_it(id))
     }
 
     fn find(&self, v: &VolumeIndex, path: &str) -> Option<u32> {
         components(path).try_fold(0, |dir, name| self.child(v, dir, name))
     }
+
+    /// Remembers where the name order lists `id`, before its name or folder changes.
+    fn unlist(&mut self, v: &VolumeIndex, id: u32) {
+        self.listed_as.entry(id).or_insert_with(|| (v.lower_name(id).to_owned(), v.entries[id as usize].parent));
+    }
 }
 
 impl VolumeIndex {
-    /// Whether the index already matches the disk at every path in `changes`, so applying them
-    /// would change nothing. Checked first because applying needs a writable copy of the index.
-    pub fn is_current(&self, changes: &[Change], disk: &dyn Disk) -> bool {
-        let lookup = Lookup::default();
-        let current = |path: &str| {
-            let found = lookup.find(self, path);
-            match (found, disk.stat(path)) {
-                (Some(0), _) | (_, Stat::Unknown) | (None, Stat::Missing) => true,
-                (Some(id), Stat::Found(m)) => {
-                    let e = self.entry(id);
-                    let name = split_last(path).map_or("", |(_, n)| n);
-                    kind(e.attrs) == kind(m.attrs)
-                        && e.attrs == m.attrs
-                        && e.mtime == m.mtime
-                        && (e.is_dir() || e.size == m.size)
-                        && self.name(id) == name
-                }
-                _ => false,
-            }
-        };
-        changes.iter().all(|c| match c {
-            Change::Path(p) => current(p),
-            Change::Renamed { from, to } => lookup.find(self, from).is_none() && current(to),
-        })
-    }
-
-    /// Brings the index in line with the disk at every path in `changes`.
-    pub fn apply(&mut self, changes: &[Change], disk: &dyn Disk) -> Applied {
+    /// Brings the index in line with the disk at every path in `changes`. `deferred` carries the
+    /// changes that wait for their folder's rename from one batch to the next.
+    pub fn apply(&mut self, changes: &[Change], deferred: &mut Deferred, disk: &dyn Disk) -> Applied {
         let mut p = Patcher {
             v: self,
             disk,
@@ -166,7 +173,8 @@ impl VolumeIndex {
             sized: Vec::new(),
             dated: Vec::new(),
             dir_moved: false,
-            deferred: Vec::new(),
+            deferred_set: deferred.paths.iter().map(|(d, _)| d.clone()).collect(),
+            deferred: std::mem::take(&mut deferred.paths),
             out_of_room: false,
             changed: false,
         };
@@ -176,10 +184,27 @@ impl VolumeIndex {
                 Change::Renamed { from, to } => p.rename(from, to),
             }
         }
-        let applied = Applied { changed: p.changed, rescan: p.out_of_room };
+        let mut applied = Applied { changed: p.changed, rescan: p.out_of_room };
+        let mut waiting = std::mem::take(&mut p.deferred);
         if p.changed {
             p.finish();
         }
+        // Resolved once the index no longer has the folder there: it was moved (a rename of a
+        // folder the index did not have adds it with its contents) or removed with its contents.
+        let lookup = Lookup::default();
+        waiting.retain_mut(|(path, batches)| {
+            if split_last(path).is_none_or(|(parent, _)| lookup.find(self, &parent).is_none()) {
+                return false;
+            }
+            *batches += 1;
+            if *batches > DEFERRED_BATCHES {
+                // The folder's change never came (it was lost): only a scan finds out.
+                applied.rescan = true;
+                return false;
+            }
+            true
+        });
+        deferred.paths = waiting;
         applied
     }
 }
@@ -199,9 +224,11 @@ struct Patcher<'a> {
     dated: Vec<u32>,
     /// A folder got another name or parent, so its whole subtree moves in the path order.
     dir_moved: bool,
-    /// Paths whose folder was gone when they were checked; a later rename of that folder in the
-    /// same batch checks them again at their new place.
-    deferred: Vec<String>,
+    /// Paths whose folder was gone when they were checked (see [`Deferred`]), with the number of
+    /// batches they have waited.
+    deferred: Vec<(String, u8)>,
+    /// The paths in `deferred`, so a large batch is not checked against the whole list for each.
+    deferred_set: HashSet<String>,
     out_of_room: bool,
     changed: bool,
 }
@@ -228,7 +255,7 @@ impl Patcher<'_> {
         {
             // Its folder is gone too: it was moved along with it (a rename reported later), or
             // deleted with it. That folder's own change handles both; see `Patcher::rename`.
-            self.deferred.push(path.to_owned());
+            self.defer(path);
             return;
         }
         match (found, stat) {
@@ -244,6 +271,13 @@ impl Patcher<'_> {
                 }
             }
             (None, Stat::Found(m)) => self.add(path, m),
+        }
+    }
+
+    /// Holds the change at `path` back until its folder's rename or removal (see [`Deferred`]).
+    fn defer(&mut self, path: &str) {
+        if self.deferred_set.insert(path.to_owned()) {
+            self.deferred.push((path.to_owned(), 0));
         }
     }
 
@@ -327,6 +361,7 @@ impl Patcher<'_> {
         if id == 0 || e.parent == NONE {
             return;
         }
+        self.lookup.unlist(self.v, id);
         self.shrink(e.parent, e.size);
         self.removed_dir |= e.is_dir();
         self.v.dead_name_bytes += e.name_len as usize + e.lower_len as usize;
@@ -368,6 +403,7 @@ impl Patcher<'_> {
             self.out_of_room = true;
             return;
         };
+        self.lookup.unlist(self.v, id);
         let e = &mut self.v.entries[id as usize];
         self.v.dead_name_bytes += e.name_len as usize + e.lower_len as usize;
         (e.name_off, e.name_len, e.lower_off, e.lower_len) = (n.name_off, n.name_len, n.lower_off, n.lower_len);
@@ -378,7 +414,6 @@ impl Patcher<'_> {
             self.named.push(id);
         }
         self.lookup.fresh.insert((parent, new), id);
-        self.lookup.listed_as.entry(id).or_insert(old);
         self.changed = true;
     }
 
@@ -386,19 +421,46 @@ impl Patcher<'_> {
     /// index has it.
     fn rename(&mut self, from: &str, to: &str) {
         if !self.try_move(from, to) {
-            self.refresh(from);
+            // Something stands at the old path again (the item moved on before this was applied,
+            // A → B → C, and a new A was made): what the index has below it belongs to the moved
+            // folder, not to the new one, so the new one is read from the disk.
+            if let Some(id) = self.find(from).filter(|&id| id != 0)
+                && walked_dir(self.entry(id).attrs)
+                && let Stat::Found(m) = self.disk.stat(from)
+                && walked_dir(m.attrs)
+            {
+                self.remove(id);
+                self.add(from, m);
+            } else {
+                self.refresh(from);
+            }
             self.refresh(to);
         } else if from.to_lowercase() != to.to_lowercase() {
             // A new item may have taken the old name since (unless only the case changed).
             self.refresh(from);
+            // A folder made with the old name since: a change below the old path checked after
+            // it was made (earlier in this batch, or in an earlier one) found that folder, not
+            // the moved one, and may have dropped an item that moved along. The moved folder is
+            // read again.
+            if matches!(self.disk.stat(from), Stat::Found(_))
+                && let Some(id) = self.find(to)
+                && walked_dir(self.entry(id).attrs)
+                && let Stat::Found(m) = self.disk.stat(to)
+            {
+                self.remove(id);
+                self.add(to, m);
+            }
         }
         // Changes reported below the old path before the move happened below the new one.
         let prefix = format!("{}\\", from.to_lowercase());
         let depth = components(from).count();
-        let (moved, rest): (Vec<String>, Vec<String>) =
-            std::mem::take(&mut self.deferred).into_iter().partition(|d| d.to_lowercase().starts_with(&prefix));
+        let (moved, rest): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.deferred).into_iter().partition(|(d, _)| d.to_lowercase().starts_with(&prefix));
         self.deferred = rest;
-        for d in moved {
+        for (d, _) in &moved {
+            self.deferred_set.remove(d);
+        }
+        for (d, _) in moved {
             let below: Vec<&str> = components(&d).skip(depth).collect();
             self.refresh(&format!("{to}\\{}", below.join("\\")));
         }
@@ -411,19 +473,23 @@ impl Patcher<'_> {
         if !valid_name(name) || kind(self.entry(id).attrs) != kind(m.attrs) {
             return false;
         }
-        // Moving onto an existing item (saving through a temporary file) replaces it.
-        if let Some(old) = self.find(to)
-            && old != id
-        {
-            self.remove(old);
-        }
+        // The destination folder first: when the index does not have it yet, adding it lists its
+        // contents, which already hold the moved item (replaced below).
         let Some(parent) = self.folder(&parent_path) else { return false };
         // A folder cannot move into itself; nor can anything go below a link.
         if !walked_dir(self.entry(parent).attrs) || ancestors(&self.v.entries, parent).any(|a| a == id) || self.find(from) != Some(id) {
             return false;
         }
+        // Moving onto an existing item (saving through a temporary file) replaces it, as it
+        // replaces the copy listed with a destination folder added just now.
+        if let Some(old) = self.find(to)
+            && old != id
+        {
+            self.remove(old);
+        }
         let e = self.entry(id);
         if e.parent != parent {
+            self.lookup.unlist(self.v, id);
             self.shrink(e.parent, e.size);
             self.v.entries[id as usize].parent = parent;
             self.grow(parent, e.size);
@@ -490,7 +556,7 @@ impl Patcher<'_> {
         let by_size = |a: u32, b: u32| entries[a as usize].size.cmp(&entries[b as usize].size).then(a.cmp(&b));
         let by_date = |a: u32, b: u32| entries[a as usize].mtime.cmp(&entries[b as usize].mtime).then(a.cmp(&b));
 
-        reorder(&mut v.by_name, &self.named, any_removed, entries, &mut mark, &by_lower);
+        reorder(&mut v.by_name, &self.named, any_removed, entries, &mut mark, &|a, b| by_name_order(entries, &lower_of, a, b));
         reorder(&mut v.by_size, &self.sized, any_removed, entries, &mut mark, &by_size);
         reorder(&mut v.by_date, &self.dated, any_removed, entries, &mut mark, &by_date);
 
@@ -640,6 +706,7 @@ fn compact(v: &mut VolumeIndex) {
     }
     let mut fresh = b.finish(v.source, v.build_time);
     fresh.built_at = v.built_at;
+    fresh.volume_id = v.volume_id;
     *v = fresh;
 }
 
@@ -769,7 +836,12 @@ mod tests {
     }
 
     fn apply(v: &mut VolumeIndex, disk: &FakeDisk, changes: &[Change]) -> Applied {
-        let applied = v.apply(changes, disk);
+        apply_after(v, disk, changes, &mut Deferred::default())
+    }
+
+    /// Applies one batch of several, carrying `deferred` from the batches before.
+    fn apply_after(v: &mut VolumeIndex, disk: &FakeDisk, changes: &[Change], deferred: &mut Deferred) -> Applied {
+        let applied = v.apply(changes, deferred, disk);
         assert_matches(v, disk);
         applied
     }
@@ -790,9 +862,8 @@ mod tests {
         assert!(apply(&mut v, &disk, &[path(r"src\lib.rs")]).changed);
 
         disk.put(r"docs\readme.md", file(250, 21));
-        assert!(!v.is_current(&[path(r"docs\readme.md")], &disk));
-        apply(&mut v, &disk, &[path(r"docs\readme.md")]);
-        assert!(v.is_current(&[path(r"docs\readme.md")], &disk));
+        assert!(apply(&mut v, &disk, &[path(r"docs\readme.md")]).changed);
+        assert!(!apply(&mut v, &disk, &[path(r"docs\readme.md")]).changed);
 
         disk.delete("big.bin");
         apply(&mut v, &disk, &[path("big.bin")]);
@@ -804,7 +875,6 @@ mod tests {
         let disk = sample_disk();
         let mut v = disk.scan();
         let changes = [path(r"docs\readme.md"), path("never-existed.txt"), path(r"no\such\folder"), path("")];
-        assert!(v.is_current(&changes, &disk));
         assert!(!apply(&mut v, &disk, &changes).changed);
     }
 
@@ -813,7 +883,7 @@ mod tests {
         let mut disk = sample_disk();
         let mut v = disk.scan();
         disk.denied.insert("src".into());
-        assert!(!v.apply(&[path("src")], &disk).changed);
+        assert!(!v.apply(&[path("src")], &mut Deferred::default(), &disk).changed);
         assert!(contents(&v).iter().any(|c| c.0 == r"T:\src\main.rs"));
     }
 
@@ -920,6 +990,25 @@ mod tests {
         assert_eq!(v.entry(a).size, 55);
     }
 
+    /// The folder's rename can come in a later batch than the change below it: the change waits
+    /// for it instead of being dropped.
+    #[test]
+    fn changes_before_a_folder_rename_wait_for_a_later_batch() {
+        let mut disk = sample_disk();
+        let mut v = disk.scan();
+        let a = v.by_name.iter().copied().find(|&i| v.name(i) == "a.txt").unwrap();
+        disk.put(r"docs\old\a.txt", file(55, 40));
+        disk.put(r"docs\old\new.txt", file(6, 41));
+        disk.rename(r"docs\old", "older");
+        let mut deferred = Deferred::default();
+        let first = v.apply(&[path(r"docs\old\a.txt"), path(r"docs\old\new.txt")], &mut deferred, &disk);
+        assert!(!first.rescan && !deferred.is_empty());
+        let second = apply_after(&mut v, &disk, &[renamed(r"docs\old", "older")], &mut deferred);
+        assert!(!second.rescan && deferred.is_empty());
+        assert_eq!(v.full_path(a), r"T:\older\a.txt");
+        assert_eq!(v.entry(a).size, 55);
+    }
+
     /// The same for a folder that was deleted: its own change removes what was below it.
     #[test]
     fn changes_before_a_folder_delete_go_with_it() {
@@ -927,12 +1016,87 @@ mod tests {
         let mut v = disk.scan();
         disk.delete(r"docs\old");
         apply(&mut v, &disk, &[path(r"docs\old\a.txt"), path(r"docs\old")]);
-        // Reported without the folder's change (lost), the file stays until the next scan.
+        // The folder's change in the next batch resolves the waiting one.
         let mut disk = sample_disk();
         let mut v = disk.scan();
         disk.delete(r"docs\old");
-        v.apply(&[path(r"docs\old\a.txt")], &disk);
-        assert!(contents(&v).iter().any(|c| c.0 == r"T:\docs\old\a.txt"));
+        let mut deferred = Deferred::default();
+        v.apply(&[path(r"docs\old\a.txt")], &mut deferred, &disk);
+        let applied = apply_after(&mut v, &disk, &[path(r"docs\old")], &mut deferred);
+        assert!(!applied.rescan && deferred.is_empty());
+    }
+
+    /// Without the folder's change (it was lost), the file stays until the next scan, which the
+    /// waiting change asks for once it has waited long enough.
+    #[test]
+    fn a_waiting_change_whose_folder_change_is_lost_asks_for_a_rescan() {
+        let mut disk = sample_disk();
+        let mut v = disk.scan();
+        disk.delete(r"docs\old");
+        let mut deferred = Deferred::default();
+        let mut rescan = false;
+        for batch in 0..=DEFERRED_BATCHES {
+            let changes = if batch == 0 { vec![path(r"docs\old\a.txt")] } else { Vec::new() };
+            rescan = v.apply(&changes, &mut deferred, &disk).rescan;
+            assert!(contents(&v).iter().any(|c| c.0 == r"T:\docs\old\a.txt"));
+            assert_eq!(rescan, batch == DEFERRED_BATCHES);
+        }
+        assert!(rescan && deferred.is_empty());
+    }
+
+    /// A move into a folder the index does not have yet: adding that folder lists its contents,
+    /// which already hold the moved item. The entry used to be moved next to that copy, which
+    /// doubled it (and a moved folder's whole subtree) and the folder sizes.
+    #[test]
+    fn moving_into_a_new_folder_does_not_duplicate_a_file() {
+        let mut disk = sample_disk();
+        let mut v = disk.scan();
+        let big = v.by_name.iter().copied().find(|&i| v.name(i) == "big.bin").unwrap();
+        disk.put("new", dir());
+        disk.put(r"new\deeper", dir());
+        disk.rename("big.bin", r"new\deeper\big.bin");
+        apply(&mut v, &disk, &[renamed("big.bin", r"new\deeper\big.bin")]);
+        assert_eq!(v.full_path(big), r"T:\new\deeper\big.bin");
+        assert_eq!(contents(&v).iter().filter(|c| c.0.ends_with("big.bin")).count(), 1);
+        assert_eq!(v.entry(0).size, 100 + 5 + 300 + 1000);
+    }
+
+    #[test]
+    fn moving_a_folder_into_a_new_folder_does_not_duplicate_it() {
+        let mut disk = sample_disk();
+        let mut v = disk.scan();
+        let a = v.by_name.iter().copied().find(|&i| v.name(i) == "a.txt").unwrap();
+        disk.put("new", dir());
+        disk.rename(r"docs\old", r"new\old");
+        apply(&mut v, &disk, &[renamed(r"docs\old", r"new\old")]);
+        assert_eq!(v.full_path(a), r"T:\new\old\a.txt");
+        assert_eq!(contents(&v).iter().filter(|c| c.0.ends_with("a.txt")).count(), 1);
+        let new = v.by_name.iter().copied().find(|&i| v.name(i) == "new").unwrap();
+        assert_eq!(v.entry(new).size, 5);
+        assert_eq!(v.entry(0).size, 100 + 5 + 300 + 1000);
+    }
+
+    /// Many items with the same name in different folders (`index.js`, `.git`): each is found in
+    /// its own folder.
+    #[test]
+    fn items_sharing_a_name_are_told_apart_by_folder() {
+        let mut disk = FakeDisk::default();
+        for d in 0..50 {
+            disk.put(&format!("d{d}"), dir());
+            disk.put(&format!(r"d{d}\index.js"), file(d, 1));
+        }
+        let mut v = disk.scan();
+        let mut changes = Vec::new();
+        for d in (0..50).step_by(7) {
+            disk.put(&format!(r"d{d}\index.js"), file(1000 + d, 2));
+            changes.push(path(&format!(r"d{d}\index.js")));
+        }
+        disk.rename(r"d1\index.js", r"d2\INDEX.js");
+        changes.push(renamed(r"d1\index.js", r"d2\INDEX.js"));
+        disk.delete(r"d3\index.js");
+        changes.push(path(r"d3\index.js"));
+        apply(&mut v, &disk, &changes);
+        assert!(!apply(&mut v, &disk, &changes).changed);
     }
 
     #[test]
@@ -985,6 +1149,7 @@ mod tests {
     fn churn_is_compacted_and_still_caches() {
         let mut disk = sample_disk();
         let mut v = disk.scan();
+        v.volume_id = 0x1234_5678;
         for round in 0..20 {
             let name = format!(r"src\tmp{round}.txt");
             disk.put(&name, file(round, round as i64));
@@ -993,8 +1158,10 @@ mod tests {
             apply(&mut v, &disk, &[path(&name)]);
         }
         assert!(v.slots() < 20, "unused slots were not reclaimed: {}", v.slots());
+        // A compacted index whose volume id was dropped was saved as another volume's cache.
+        assert_eq!(v.volume_id, 0x1234_5678);
 
-        let dir = std::env::temp_dir().join(format!("filecraft-test-patch-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("anything-test-patch-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let file_path = dir.join("T.idx");
         disk.put(r"docs\new.txt", file(1, 1));
@@ -1004,6 +1171,65 @@ mod tests {
         let loaded = VolumeIndex::load(&file_path, 'T').unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(contents(&loaded), contents(&v));
+        assert_eq!(loaded.volume_id, 0x1234_5678);
+    }
+
+    /// The same when the change came in the batch before the move: it was checked when the new
+    /// folder already stood at the old path, which removed the file.
+    #[test]
+    fn a_moved_folder_whose_old_name_is_taken_again_is_read_again() {
+        let mut disk = sample_disk();
+        let mut v = disk.scan();
+        disk.put(r"docs\old\a.txt", file(55, 40));
+        disk.rename(r"docs\old", "older");
+        disk.put(r"docs\old", dir());
+        let mut deferred = Deferred::default();
+        v.apply(&[path(r"docs\old\a.txt")], &mut deferred, &disk);
+        apply_after(&mut v, &disk, &[renamed(r"docs\old", "older"), path(r"docs\old")], &mut deferred);
+        assert!(contents(&v).iter().any(|c| c.0 == r"T:\older\a.txt" && c.2 == 55));
+    }
+
+    /// A → B, B → C, and a new A, all before the batch is applied: the first rename cannot be
+    /// followed (B is gone), and the new A kept the moved folder's contents in the index.
+    #[test]
+    fn a_folder_renamed_twice_whose_old_name_is_taken_again_loses_its_old_contents() {
+        let mut disk = sample_disk();
+        let mut v = disk.scan();
+        disk.rename(r"docs\old", "b");
+        disk.rename("b", "c");
+        disk.put(r"docs\old", dir());
+        apply(&mut v, &disk, &[renamed(r"docs\old", "b"), renamed("b", "c"), path(r"docs\old")]);
+        assert!(!contents(&v).iter().any(|c| c.0 == r"T:\docs\old\a.txt"));
+        assert!(contents(&v).iter().any(|c| c.0 == r"T:\c\a.txt"));
+    }
+
+    /// A change reported many times while it waits is kept once.
+    #[test]
+    fn a_waiting_change_is_kept_once() {
+        let mut disk = sample_disk();
+        let mut v = disk.scan();
+        disk.rename(r"docs\old", "older");
+        let mut deferred = Deferred::default();
+        let changes = vec![path(r"docs\old\a.txt"); 1000];
+        v.apply(&changes, &mut deferred, &disk);
+        v.apply(&changes, &mut deferred, &disk);
+        assert_eq!(deferred.paths.len(), 1);
+        apply_after(&mut v, &disk, &[renamed(r"docs\old", "older")], &mut deferred);
+        assert!(deferred.is_empty());
+    }
+
+    /// A file changed, then its folder moved, and a new folder made with the old name, all
+    /// before the batch is applied: the change used to be checked at the old path, where the new
+    /// folder has no such file, so the file was removed and the moved folder lacked it.
+    #[test]
+    fn changes_follow_a_moved_folder_whose_old_name_is_taken_again() {
+        let mut disk = sample_disk();
+        let mut v = disk.scan();
+        disk.put(r"docs\old\a.txt", file(55, 40));
+        disk.rename(r"docs\old", "older");
+        disk.put(r"docs\old", dir());
+        apply(&mut v, &disk, &[path(r"docs\old\a.txt"), renamed(r"docs\old", "older"), path(r"docs\old")]);
+        assert!(contents(&v).iter().any(|c| c.0 == r"T:\older\a.txt" && c.2 == 55));
     }
 
     /// Path order merges are checked against a full sort on a wider tree.

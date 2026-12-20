@@ -5,6 +5,9 @@
 //! straight from this thread, so it appears without waiting for a repaint of the hidden main window;
 //! the bar then takes the foreground, which Windows allows the process that received a hotkey.
 
+// The hotkey and tray icon exist on Windows only; elsewhere this is the parser and a stub.
+#![cfg_attr(not(windows), allow(dead_code))]
+
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -160,11 +163,11 @@ pub enum Event {
 }
 
 #[cfg(windows)]
-pub use platform::{Background, activate_running_instance, focus_bar, hide_bar, show_bar};
+pub use platform::{Background, activate_running_instance, finish_shutdown, focus_bar, hide_bar, show_bar};
 
 /// Other platforms have no quick search: `start` fails, so the window just closes as usual.
 #[cfg(not(windows))]
-pub use stub::{Background, activate_running_instance, focus_bar, hide_bar, show_bar};
+pub use stub::{Background, activate_running_instance, finish_shutdown, focus_bar, hide_bar, show_bar};
 
 #[cfg(not(windows))]
 mod stub {
@@ -188,6 +191,8 @@ mod stub {
         false
     }
 
+    pub fn finish_shutdown() {}
+
     pub fn hide_bar() {}
 
     pub fn show_bar() {}
@@ -204,14 +209,17 @@ mod platform {
     use crossbeam_channel::{Receiver, Sender, unbounded};
     use eframe::egui;
     use std::cell::{Cell, RefCell};
+    use std::hash::{BuildHasher, RandomState};
     use std::io;
     use std::rc::Rc;
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Condvar, Mutex};
     use std::time::Duration;
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcessId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey};
     use windows_sys::Win32::UI::Shell::{
         NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_SETVERSION, NIN_SELECT, NINF_KEY, NOTIFYICON_VERSION_4,
@@ -219,7 +227,7 @@ mod platform {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AllowSetForegroundWindow, AppendMenuW, CW_USEDEFAULT, ChangeWindowMessageFilterEx, CreatePopupMenu, CreateWindowExW,
-        DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowExW, FindWindowW,
+        DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowExW,
         GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId, HICON, IMAGE_ICON,
         IsWindowVisible, LR_SHARED, LoadImageW, MF_STRING, MSG, MSGFLT_ALLOW, PostMessageW, PostQuitMessage, RegisterClassW,
         RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON, SW_HIDE, SW_SHOWNORMAL, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE,
@@ -227,7 +235,7 @@ mod platform {
         TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY, WM_NULL, WNDCLASSW, WS_OVERLAPPED,
     };
 
-    const CLASS_NAME: &str = "FileCraftBackgroundWindow";
+    const CLASS_NAME: &str = "AnythingBackgroundWindow";
     const HOTKEY_ID: i32 = 1;
     const TRAY_ID: u32 = 1;
     const WM_TRAY: u32 = WM_APP + 1;
@@ -236,10 +244,12 @@ mod platform {
     /// As in `shellapi.h`; `windows-sys` has only its two parts.
     const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
     /// `Background::drop`'s request to end the thread. It is not WM_CLOSE, which anyone can send:
-    /// `taskkill` sends that to every top-level window, and it means "exit the program".
+    /// `taskkill` sends that to every top-level window, and it means "exit the program". The class
+    /// name is no secret either, so `wparam` has to carry the thread's random `shutdown_cookie`.
     const WM_SHUTDOWN: u32 = WM_APP + 4;
-    /// How long dropping `Background` waits for the thread to remove the tray icon. The main thread
-    /// handles no messages meanwhile, and a thread blocked on one of its windows would never finish.
+    /// How long the next hotkey thread waits for the previous one to free the hotkey, and the end
+    /// of `main` for the last one to remove the tray icon. A thread blocked on one of its windows
+    /// would never finish.
     const SHUTDOWN_WAIT: Duration = Duration::from_secs(1);
     const MENU_OPEN: usize = 1;
     const MENU_SEARCH: usize = 2;
@@ -256,7 +266,48 @@ mod platform {
         next_hotkey: Arc<Mutex<Option<Hotkey>>>,
         signals: Arc<BarSignals>,
         registered: Cell<bool>,
+        shutdown_cookie: usize,
+        ending: Arc<Ending>,
     }
+
+    /// How far a hotkey thread has got with ending. Dropping `Background` only asks the thread to
+    /// end, since the UI would freeze while it waited; the next thread waits instead, before it
+    /// registers the hotkey, and the end of `main` before the process takes the tray icon with it.
+    #[derive(Default)]
+    struct Ending {
+        stage: Mutex<Stage>,
+        changed: Condvar,
+    }
+
+    #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+    enum Stage {
+        #[default]
+        Running,
+        /// The window is being or has been destroyed, and its hotkey is free again.
+        HotkeyReleased,
+        /// The thread is done; the tray icon is gone.
+        Ended,
+    }
+
+    impl Ending {
+        fn reach(&self, stage: Stage) {
+            let mut current = self.stage.lock().unwrap_or_else(|e| e.into_inner());
+            *current = (*current).max(stage);
+            self.changed.notify_all();
+        }
+
+        fn reached(&self, stage: Stage) -> bool {
+            *self.stage.lock().unwrap_or_else(|e| e.into_inner()) >= stage
+        }
+
+        fn wait_for(&self, stage: Stage, timeout: Duration) {
+            let current = self.stage.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = self.changed.wait_timeout_while(current, timeout, |current| *current < stage);
+        }
+    }
+
+    /// The thread of the last `Background` dropped, until the next one has waited for it.
+    static RETIRED: Mutex<Option<Arc<Ending>>> = Mutex::new(None);
 
     thread_local! {
         static STATE: RefCell<Option<Rc<State>>> = const { RefCell::new(None) };
@@ -418,7 +469,7 @@ mod platform {
         data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         data.uCallbackMessage = WM_TRAY;
         data.hIcon = small_icon();
-        for (slot, unit) in data.szTip.iter_mut().zip("FileCraft".encode_utf16()) {
+        for (slot, unit) in data.szTip.iter_mut().zip("Anything".encode_utf16()) {
             *slot = unit;
         }
         // SAFETY: `data` is fully initialized for the flags it sets, and the version is the union
@@ -449,7 +500,7 @@ mod platform {
     }
 
     fn tray_menu(hwnd: HWND, (x, y): (i32, i32)) {
-        let items = [(MENU_OPEN, "Open FileCraft"), (MENU_SEARCH, "Quick search"), (MENU_EXIT, "Exit")];
+        let items = [(MENU_OPEN, "Open Anything"), (MENU_SEARCH, "Quick search"), (MENU_EXIT, "Exit")];
         // SAFETY: the strings outlive the calls that read them. Taking the foreground first is what
         // Windows requires for the menu to close when the user clicks elsewhere, and the posted
         // message is its documented companion. The menu is destroyed on this thread.
@@ -491,12 +542,16 @@ mod platform {
             // From outside, such as `taskkill`: exit properly, rather than losing this window and
             // leaving a process nobody can reach.
             WM_CLOSE => with_state(|state| state.send(Event::Quit)),
-            // SAFETY: `hwnd` is this thread's own window.
-            WM_SHUTDOWN => unsafe {
-                DestroyWindow(hwnd);
-            },
+            WM_SHUTDOWN => with_state(|state| {
+                if wparam == state.shutdown_cookie {
+                    // SAFETY: `hwnd` is this thread's own window.
+                    unsafe {
+                        DestroyWindow(hwnd);
+                    }
+                }
+            }),
             WM_SET_HOTKEY => with_state(|state| {
-                let next = state.next_hotkey.lock().unwrap().take();
+                let next = state.next_hotkey.lock().unwrap_or_else(|e| e.into_inner()).take();
                 if let Some(hotkey) = next {
                     state.register(hwnd, hotkey);
                 }
@@ -504,13 +559,16 @@ mod platform {
             WM_SHOW_MAIN => with_state(|state| state.send(Event::ShowMain)),
             WM_DESTROY => {
                 // The hotkey goes first and explicitly: removing the icon waits for Explorer, and
-                // a new instance or a restarted thread has to be able to register the hotkey even
-                // if this one is still stuck there when `Background::drop` stops waiting.
-                // SAFETY: `hwnd` is the window being destroyed, which still exists here, and the
-                // data identifies the icon it added. Unregistering a hotkey that is not
-                // registered only fails.
+                // the next thread has to be able to register the hotkey even if this one is still
+                // stuck there when it stops waiting.
+                // SAFETY: `hwnd` is the window being destroyed, which still exists here.
+                // Unregistering a hotkey that is not registered only fails.
                 unsafe {
                     UnregisterHotKey(hwnd, HOTKEY_ID);
+                }
+                with_state(|state| state.ending.reach(Stage::HotkeyReleased));
+                // SAFETY: the window still exists here, and the data identifies the icon it added.
+                unsafe {
                     Shell_NotifyIconW(NIM_DELETE, &tray_data(hwnd));
                     PostQuitMessage(0);
                 }
@@ -571,9 +629,11 @@ mod platform {
         /// may call, also with a window that no longer exists.
         hwnd: isize,
         next_hotkey: Arc<Mutex<Option<Hotkey>>>,
+        /// What `WM_SHUTDOWN` has to carry to be obeyed.
+        shutdown_cookie: usize,
         /// Disconnects if the thread ever ends without being asked to.
         pub events: Receiver<Event>,
-        stopped: std::sync::mpsc::Receiver<()>,
+        ending: Arc<Ending>,
     }
 
     impl Background {
@@ -581,12 +641,21 @@ mod platform {
             let (events_tx, events) = unbounded();
             let next_hotkey = Arc::new(Mutex::new(None));
             let next_hotkey_thread = Arc::clone(&next_hotkey);
+            // `RandomState` is keyed from the system's random generator, so hashing anything with
+            // it gives a number other processes cannot guess.
+            let shutdown_cookie = RandomState::new().hash_one(()) as usize;
             let (started_tx, started) = std::sync::mpsc::channel();
-            let (stopped_tx, stopped) = std::sync::mpsc::channel();
+            let ending = Arc::new(Ending::default());
+            let ending_thread = Arc::clone(&ending);
+            // The previous thread may still hold the hotkey; this one waits for it to let go.
+            let previous = RETIRED.lock().unwrap_or_else(|e| e.into_inner()).take();
             std::thread::Builder::new().name("hotkey and tray".into()).spawn(move || {
                 let hwnd = match create_window() {
                     Ok(hwnd) => hwnd,
                     Err(e) => {
+                        // Still to be waited for, by the next start or the end of `main`. The UI
+                        // thread waits for `started` meanwhile, so nothing else can be retired.
+                        *RETIRED.lock().unwrap_or_else(|e| e.into_inner()) = previous;
                         let _ = started_tx.send(Err(e));
                         return;
                     }
@@ -596,18 +665,25 @@ mod platform {
                 // The app only notices that the thread has ended when it next runs its logic, which
                 // a hidden window does not do unless asked to.
                 let wake = ctx.clone();
-                let state = State {
+                let state = Rc::new(State {
                     ctx,
                     events: events_tx,
                     next_hotkey: next_hotkey_thread,
                     signals,
                     registered: Cell::new(false),
-                };
-                state.register(hwnd, hotkey);
-                STATE.set(Some(Rc::new(state)));
-                // Before the icon: adding it waits for Explorer, which can take seconds while the
-                // taskbar restarts, and the caller is the UI thread. Nothing here needs the icon.
+                    shutdown_cookie,
+                    ending: Arc::clone(&ending_thread),
+                });
+                STATE.set(Some(Rc::clone(&state)));
+                // Before waiting for the previous thread, registering the hotkey and adding the
+                // icon: the caller is the UI thread, and adding the icon waits for Explorer, which
+                // can take seconds while the taskbar restarts. The hotkey's outcome is an event.
                 let _ = started_tx.send(Ok(hwnd as isize));
+                if let Some(previous) = previous {
+                    previous.wait_for(Stage::HotkeyReleased, SHUTDOWN_WAIT);
+                }
+                state.register(hwnd, hotkey);
+                drop(state);
                 add_tray_icon(hwnd);
 
                 // SAFETY: the standard message loop; `msg` is zeroable and written by `GetMessageW`
@@ -620,17 +696,19 @@ mod platform {
                         DispatchMessageW(&msg);
                     }
                 }
+                // Before the state goes, which disconnects `events`: an app that sees that drops
+                // `Background`, which must then know that the window has gone.
+                ending_thread.reach(Stage::Ended);
                 STATE.set(None);
-                let _ = stopped_tx.send(());
                 wake.request_repaint();
             })?;
             let hwnd = started.recv().map_err(|_| io::Error::other("the hotkey thread stopped"))??;
-            Ok(Background { hwnd, next_hotkey, events, stopped })
+            Ok(Background { hwnd, next_hotkey, shutdown_cookie, events, ending })
         }
 
         /// Replaces the hotkey. The outcome arrives as `Event::HotkeyRegistered`.
         pub fn set_hotkey(&self, hotkey: Hotkey) {
-            *self.next_hotkey.lock().unwrap() = Some(hotkey);
+            *self.next_hotkey.lock().unwrap_or_else(|e| e.into_inner()) = Some(hotkey);
             // SAFETY: posting to a window that no longer exists fails harmlessly.
             unsafe {
                 PostMessageW(self.hwnd as HWND, WM_SET_HOTKEY, 0, 0);
@@ -640,30 +718,82 @@ mod platform {
 
     impl Drop for Background {
         fn drop(&mut self) {
-            // SAFETY: posting to a window that no longer exists fails harmlessly.
-            unsafe {
-                PostMessageW(self.hwnd as HWND, WM_SHUTDOWN, 0, 0);
+            // A window that has been destroyed may since have given its handle to another
+            // program's window: only a thread whose window still exists is asked to stop.
+            if !self.ending.reached(Stage::HotkeyReleased) {
+                // SAFETY: posting to a window that no longer exists fails harmlessly.
+                unsafe {
+                    PostMessageW(self.hwnd as HWND, WM_SHUTDOWN, self.shutdown_cookie, 0);
+                }
             }
-            let _ = self.stopped.recv_timeout(SHUTDOWN_WAIT);
+            *RETIRED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&self.ending));
         }
     }
 
-    /// If FileCraft is already running in the background, asks it to show its window and returns
+    /// Gives the thread of the last `Background` dropped a moment to remove its tray icon, which
+    /// Windows otherwise only notices is dead when the pointer crosses it. For the end of `main`,
+    /// when no window is left to freeze.
+    pub fn finish_shutdown() {
+        let retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(retired) = retired {
+            retired.wait_for(Stage::Ended, SHUTDOWN_WAIT);
+        }
+    }
+
+    /// The full Win32 path of a process's executable, or `None` if it cannot be read.
+    fn process_image(pid: u32) -> Option<String> {
+        let mut path = vec![0u16; 32_768];
+        let mut len = path.len() as u32;
+        // SAFETY: `len` is the buffer's length in characters, which the call replaces with the
+        // length it wrote; the handle is checked before use and closed after it. Limited query
+        // access is granted for elevated processes too.
+        let ok = unsafe {
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if process.is_null() {
+                return None;
+            }
+            let ok = QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, path.as_mut_ptr(), &mut len) != 0;
+            CloseHandle(process);
+            ok
+        };
+        ok.then(|| String::from_utf16_lossy(&path[..len as usize]))
+    }
+
+    /// If Anything is already running in the background, asks it to show its window and returns
     /// `true`. Otherwise a second start would quietly load every index a second time.
+    ///
+    /// The class name is no secret, so a window of that class only counts if it belongs to a
+    /// process running this same executable; anything else would make every start exit at once.
     pub fn activate_running_instance() -> bool {
+        // SAFETY: plain Win32 call.
+        let own_pid = unsafe { GetCurrentProcessId() };
+        let Some(own_image) = process_image(own_pid) else { return false };
+        let own_image = own_image.to_lowercase();
         let class = wide(CLASS_NAME);
-        // SAFETY: `class` is NUL-terminated and outlives the call; the other calls take the window
-        // just found, and fail harmlessly if it has gone in the meantime.
-        unsafe {
-            let hwnd = FindWindowW(class.as_ptr(), std::ptr::null());
+        let mut after: HWND = std::ptr::null_mut();
+        loop {
+            // SAFETY: `class` is NUL-terminated and outlives the call; `after` is null or a window
+            // this loop was just given.
+            let hwnd = unsafe { FindWindowExW(std::ptr::null_mut(), after, class.as_ptr(), std::ptr::null()) };
             if hwnd.is_null() {
                 return false;
             }
             let mut pid = 0;
-            GetWindowThreadProcessId(hwnd, &mut pid);
-            // We were just started by the user, so we may pass the foreground on.
-            AllowSetForegroundWindow(pid);
-            PostMessageW(hwnd, WM_SHOW_MAIN, 0, 0) != 0
+            // SAFETY: `pid` is a valid place to write the process id to.
+            unsafe {
+                GetWindowThreadProcessId(hwnd, &mut pid);
+            }
+            // Paths compare without case, as the file system does: a shortcut and a command line
+            // may spell the same executable differently.
+            if pid != own_pid && process_image(pid).is_some_and(|image| image.to_lowercase() == own_image) {
+                // SAFETY: plain Win32 calls; they fail harmlessly if the window has gone meanwhile.
+                // We were just started by the user, so we may pass the foreground on.
+                return unsafe {
+                    AllowSetForegroundWindow(pid);
+                    PostMessageW(hwnd, WM_SHOW_MAIN, 0, 0) != 0
+                };
+            }
+            after = hwnd;
         }
     }
 
