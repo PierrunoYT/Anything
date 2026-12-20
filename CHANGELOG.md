@@ -12,8 +12,10 @@ All notable changes to this project are documented here. The format follows
 
 - Development: `tools/daytona/ci.py` runs CI's Linux and macOS checks on the local working tree
   in Daytona sandboxes, so platform-specific failures show up before pushing.
-- Releases: pushing a `vX.Y.Z` tag builds Windows x64, Linux x64 and macOS (arm64 and x64)
-  archives named `anything-vX.Y.Z-<platform>`, with `SHA256SUMS`, and publishes them as a GitHub
+- Installers: a Windows setup (Inno Setup; per-user by default, Start menu entry, uninstaller), a
+  universal macOS disk image with `Anything.app`, and Linux `.deb` and `.rpm` packages that
+  install the `anything` command with a desktop entry and icon. Pushing a `vX.Y.Z` tag builds
+  them, named `anything-vX.Y.Z-<platform>`, with `SHA256SUMS`, and publishes them as a GitHub
   Release with the version's changelog section as notes. The README has a Download section.
 - Anything: a Windows desktop app (egui) modelled on Everything, with one search box over
   every fixed drive.

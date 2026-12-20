@@ -76,23 +76,22 @@ Measured on a machine with 7 drives and 13 million files, without admin rights:
 ## Download
 
 Get the latest version from the [Releases page](https://github.com/PierrunoYT/Anything/releases/latest).
-Each release has one archive per platform, named `anything-vX.Y.Z-<platform>`, and a
+Each release has an installer per platform, named `anything-vX.Y.Z-<platform>`, and a
 `SHA256SUMS` file to check them:
 
-| Platform | File |
-| --- | --- |
-| Windows 10/11 (x64) | `anything-vX.Y.Z-windows-x64.zip` |
-| Linux (x64) | `anything-vX.Y.Z-linux-x64.tar.gz` |
-| macOS (Apple silicon) | `anything-vX.Y.Z-macos-arm64.tar.gz` |
-| macOS (Intel) | `anything-vX.Y.Z-macos-x64.tar.gz` |
+| Platform | File | Install |
+| --- | --- | --- |
+| Windows 10/11 (x64) | `anything-vX.Y.Z-windows-x64-setup.exe` | Run it. It installs for your user without a UAC prompt (or for all users, if you choose), adds a Start menu entry and an uninstaller in **Settings → Apps**. |
+| macOS 11+ (Apple silicon and Intel) | `anything-vX.Y.Z-macos-universal.dmg` | Open it and drag **Anything** to **Applications**. |
+| Debian, Ubuntu (x64) | `anything-vX.Y.Z-linux-x64.deb` | `sudo apt install ./anything-vX.Y.Z-linux-x64.deb` |
+| Fedora, openSUSE (x64) | `anything-vX.Y.Z-linux-x64.rpm` | `sudo dnf install ./anything-vX.Y.Z-linux-x64.rpm` |
 
-Unpack the archive and run `Anything.exe` (Windows) or `Anything` (Linux, macOS). Nothing is
-installed. The binaries are not code-signed yet:
+On Linux the command is `anything`, and the app appears in the desktop's app menu. The installers
+are not code-signed yet:
 
 - **Windows:** SmartScreen may warn about an unknown publisher; choose **More info → Run anyway**.
-- **macOS:** Gatekeeper blocks the first start. Run `xattr -d com.apple.quarantine Anything` in the
-  unpacked folder, or allow it under **System Settings → Privacy & Security**.
-- **Linux:** needs a Wayland or X11 desktop with `libxkbcommon` installed (it is on most desktops).
+- **macOS:** Gatekeeper blocks the first start. Run `xattr -d com.apple.quarantine /Applications/Anything.app`,
+  or allow it under **System Settings → Privacy & Security**.
 
 ## Build and run
 
@@ -170,8 +169,11 @@ Versions follow [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html)
    `git tag -a vX.Y.Z -m "Anything vX.Y.Z"; git push origin vX.Y.Z`
 
 The tag starts [`.github/workflows/release.yml`](.github/workflows/release.yml), which checks the
-tag matches `Cargo.toml`, builds every platform, and publishes a GitHub Release with the archives,
-`SHA256SUMS`, and the changelog section as its notes.
+tag matches `Cargo.toml`, builds the installers, and publishes a GitHub Release with them,
+`SHA256SUMS`, and the changelog section as its notes. The installer sources are in `packaging/`
+(Inno Setup script, macOS `Info.plist`, Linux `.desktop` file) and `Cargo.toml`
+(`[package.metadata.deb]`, `[package.metadata.generate-rpm]`). Running the workflow by hand
+(**Actions → Release → Run workflow**) builds the installers as artifacts without publishing.
 
 ## License
 

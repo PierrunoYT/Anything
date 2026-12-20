@@ -52,6 +52,38 @@ windows-sys = { version = "0.101", features = [
 [target.'cfg(not(windows))'.dependencies]
 libc = "0.2"
 
+# Linux installers, built by .github/workflows/release.yml with cargo-deb and cargo-generate-rpm.
+# The binary is installed as `anything`, the usual lower-case command name.
+[package.metadata.deb]
+name = "anything"
+maintainer = "Pierruno <https://pierruno.dev/>"
+copyright = "Pierruno"
+section = "utils"
+# `$auto` adds the shared libraries the binary links; xkbcommon is loaded at run time.
+depends = "$auto, libxkbcommon0"
+extended-description = "Instant file search: indexes every file and folder once and filters millions of entries on every keystroke."
+assets = [
+    ["target/release/Anything", "usr/bin/anything", "755"],
+    ["packaging/linux/anything.desktop", "usr/share/applications/anything.desktop", "644"],
+    ["assets/logos/icon.png", "usr/share/icons/hicolor/256x256/apps/anything.png", "644"],
+    ["README.md", "usr/share/doc/anything/README.md", "644"],
+    ["CHANGELOG.md", "usr/share/doc/anything/CHANGELOG.md", "644"],
+]
+
+[package.metadata.generate-rpm]
+name = "anything"
+assets = [
+    { source = "target/release/Anything", dest = "/usr/bin/anything", mode = "755" },
+    { source = "packaging/linux/anything.desktop", dest = "/usr/share/applications/anything.desktop", mode = "644" },
+    { source = "assets/logos/icon.png", dest = "/usr/share/icons/hicolor/256x256/apps/anything.png", mode = "644" },
+    { source = "README.md", dest = "/usr/share/doc/anything/README.md", mode = "644", doc = true },
+    { source = "CHANGELOG.md", dest = "/usr/share/doc/anything/CHANGELOG.md", mode = "644", doc = true },
+    { source = "LICENSE", dest = "/usr/share/licenses/anything/LICENSE", mode = "644" },
+]
+
+[package.metadata.generate-rpm.requires]
+libxkbcommon = "*"
+
 [build-dependencies]
 winresource = "0.1"
 

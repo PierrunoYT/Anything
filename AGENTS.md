@@ -18,4 +18,4 @@
 - On release, move `[Unreleased]` entries to `## [X.Y.Z] - YYYY-MM-DD`, bump `version` in `Cargo.toml`
   to match, and tag the release commit `vX.Y.Z` (annotated tag, pushed with the commit).
 - Name versioned files consistently with the same version: `anything-vX.Y.Z-<platform>.<ext>`
-  (for example `anything-v0.1.0-windows-x64.zip`).
+  (for example `anything-v0.1.0-windows-x64-setup.exe`).

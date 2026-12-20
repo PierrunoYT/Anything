@@ -1,61 +1,132 @@
 name: Release
 
-# Pushing a tag vX.Y.Z builds Anything for every platform and publishes a GitHub Release with
-# the matching CHANGELOG.md section as its notes. Files are named anything-vX.Y.Z-<platform>.<ext>.
+# Pushing a tag vX.Y.Z builds Anything's installers and publishes a GitHub Release with the
+# matching CHANGELOG.md section as its notes. Files are named anything-vX.Y.Z-<platform>.<ext>:
+# a Windows setup.exe (Inno Setup), a universal macOS .dmg, and Linux .deb and .rpm packages.
 on:
   push:
     tags: ["v*.*.*"]
+  # A manual run builds the installers as workflow artifacts without publishing a release.
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  build:
-    name: Build (${{ matrix.platform }})
-    strategy:
-      fail-fast: true
-      matrix:
-        include:
-          - { platform: windows-x64, os: windows-latest, target: x86_64-pc-windows-msvc, exe: Anything.exe, archive: zip }
-          - { platform: linux-x64, os: ubuntu-latest, target: x86_64-unknown-linux-gnu, exe: Anything, archive: tar.gz }
-          - { platform: macos-arm64, os: macos-latest, target: aarch64-apple-darwin, exe: Anything, archive: tar.gz }
-          - { platform: macos-x64, os: macos-latest, target: x86_64-apple-darwin, exe: Anything, archive: tar.gz }
-    runs-on: ${{ matrix.os }}
+  version:
+    name: Check the tag matches Cargo.toml
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y pkg-config libwayland-dev libxkbcommon-dev
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable branch
-        with:
-          toolchain: stable
-          targets: ${{ matrix.target }}
-      - name: Check the tag matches Cargo.toml
-        shell: bash
+      - id: v
         run: |
           # `.*$` also drops the carriage return of a CRLF Cargo.toml.
           version=$(sed -n 's/^version = "\([^"]*\)".*$/\1/p' Cargo.toml | head -1)
-          test "v$version" = "$GITHUB_REF_NAME" || { echo "Tag $GITHUB_REF_NAME does not match Cargo.toml version $version"; exit 1; }
-      - run: cargo build --locked --release --target ${{ matrix.target }}
-      - name: Package
-        shell: bash
-        run: |
-          name="anything-${GITHUB_REF_NAME}-${{ matrix.platform }}"
-          mkdir "$name"
-          cp "target/${{ matrix.target }}/release/${{ matrix.exe }}" LICENSE README.md CHANGELOG.md "$name/"
-          if [ "${{ matrix.archive }}" = zip ]; then
-            7z a -tzip "$name.zip" "$name" > /dev/null
-          else
-            tar -czf "$name.tar.gz" "$name"
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match Cargo.toml version $version"; exit 1
           fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  windows:
+    name: Windows installer
+    needs: version
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable branch
+        with:
+          toolchain: stable
+      - run: cargo build --locked --release
+      - run: choco install innosetup --yes --no-progress
+      - name: Build the installer
+        run: >
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          "/DAppVersion=${{ needs.version.outputs.version }}"
+          "/DSourceExe=$PWD\target\release\Anything.exe"
+          "/DOutputDir=$PWD\dist"
+          packaging\windows\anything.iss
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ${{ matrix.platform }}
-          path: anything-*.${{ matrix.archive }}
+          name: windows
+          path: dist/*.exe
+          if-no-files-found: error
+
+  macos:
+    name: macOS disk image
+    needs: version
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable branch
+        with:
+          toolchain: stable
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - run: cargo build --locked --release --target aarch64-apple-darwin
+      - run: cargo build --locked --release --target x86_64-apple-darwin
+      - name: Build Anything.app and the disk image
+        run: |
+          version="${{ needs.version.outputs.version }}"
+          app=dmg/Anything.app
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+          # One universal binary runs natively on Apple silicon and Intel Macs.
+          lipo -create -output "$app/Contents/MacOS/Anything" \
+            target/aarch64-apple-darwin/release/Anything target/x86_64-apple-darwin/release/Anything
+          sed "s/@VERSION@/$version/g" packaging/macos/Info.plist > "$app/Contents/Info.plist"
+          iconset=$(mktemp -d)/Anything.iconset
+          mkdir "$iconset"
+          for size in 16 32 128 256; do
+            sips -z $size $size assets/logos/icon.png --out "$iconset/icon_${size}x${size}.png" > /dev/null
+          done
+          for size in 16 128; do
+            double=$((size * 2))
+            sips -z $double $double assets/logos/icon.png --out "$iconset/icon_${size}x${size}@2x.png" > /dev/null
+          done
+          iconutil -c icns "$iconset" -o "$app/Contents/Resources/Anything.icns"
+          # Ad-hoc signature: required for arm64 code; it is not a Developer ID signature.
+          codesign --force --deep --sign - "$app"
+          cp LICENSE dmg/LICENSE.txt
+          ln -s /Applications dmg/Applications
+          mkdir dist
+          hdiutil create -volname "Anything $version" -srcfolder dmg -fs HFS+ -format UDZO \
+            "dist/anything-v$version-macos-universal.dmg"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos
+          path: dist/*.dmg
+          if-no-files-found: error
+
+  linux:
+    name: Linux packages
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: sudo apt-get update && sudo apt-get install -y pkg-config libwayland-dev libxkbcommon-dev
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable branch
+        with:
+          toolchain: stable
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: cargo-deb,cargo-generate-rpm
+      - run: cargo build --locked --release
+      - name: Build the .deb and .rpm packages
+        run: |
+          version="${{ needs.version.outputs.version }}"
+          mkdir dist
+          cargo deb --no-build --output "dist/anything-v$version-linux-x64.deb"
+          cargo generate-rpm --output "dist/anything-v$version-linux-x64.rpm"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux
+          path: dist/*
           if-no-files-found: error
 
   publish:
     name: Publish release
-    needs: build
+    needs: [windows, macos, linux]
+    if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:
       contents: write
