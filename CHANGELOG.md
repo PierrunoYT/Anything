@@ -2,9 +2,12 @@
 
 All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
-[Semantic Versioning](https://semver.org/).
+[Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
+## [0.1.0] - 2026-12-20
+
 ### Fixed
 
 - Build: Linux and macOS builds pass `cargo clippy -D warnings` again; converting a timestamp to
@@ -659,3 +662,6 @@ All notable changes to this project are documented here. The format follows
   connected: it could feed in a made-up index (fake names offered for open, edit and delete, and
   saved to the cache) and lock the real helper out. Anything now checks that the connected
   process is the helper it started, disconnects anyone else and keeps waiting for the helper.
+
+[Unreleased]: https://github.com/PierrunoYT/Anything/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/PierrunoYT/Anything/releases/tag/v0.1.0
