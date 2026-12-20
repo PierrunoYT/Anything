@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <a href="#build-and-run">Get started</a> ·
+  <a href="#download">Download</a> ·
   <a href="#features">Features</a> ·
   <a href="docs/user-guide.md">User guide</a> ·
   <a href="#development">Development</a>
@@ -73,9 +73,30 @@ Measured on a machine with 7 drives and 13 million files, without admin rights:
 | All 13 M entries, unfiltered | 35 ms |
 | Memory use | ~1.6 GB |
 
+## Download
+
+Get the latest version from the [Releases page](https://github.com/PierrunoYT/Anything/releases/latest).
+Each release has one archive per platform, named `anything-vX.Y.Z-<platform>`, and a
+`SHA256SUMS` file to check them:
+
+| Platform | File |
+| --- | --- |
+| Windows 10/11 (x64) | `anything-vX.Y.Z-windows-x64.zip` |
+| Linux (x64) | `anything-vX.Y.Z-linux-x64.tar.gz` |
+| macOS (Apple silicon) | `anything-vX.Y.Z-macos-arm64.tar.gz` |
+| macOS (Intel) | `anything-vX.Y.Z-macos-x64.tar.gz` |
+
+Unpack the archive and run `Anything.exe` (Windows) or `Anything` (Linux, macOS). Nothing is
+installed. The binaries are not code-signed yet:
+
+- **Windows:** SmartScreen may warn about an unknown publisher; choose **More info → Run anyway**.
+- **macOS:** Gatekeeper blocks the first start. Run `xattr -d com.apple.quarantine Anything` in the
+  unpacked folder, or allow it under **System Settings → Privacy & Security**.
+- **Linux:** needs a Wayland or X11 desktop with `libxkbcommon` installed (it is on most desktops).
+
 ## Build and run
 
-You need a recent stable [Rust toolchain](https://rustup.rs/).
+To build from source instead, you need a recent stable [Rust toolchain](https://rustup.rs/).
 
 **Windows**
 
@@ -138,6 +159,19 @@ and release), Linux and macOS, and checks dependencies with `cargo deny` (policy
 [`deny.toml`](deny.toml)) and `cargo audit`. It also runs weekly so new advisories show up between
 pushes. Third-party actions are pinned to commit SHAs; Dependabot keeps them and the crates in
 `Cargo.lock` current.
+
+### Releasing
+
+Versions follow [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html). To release:
+
+1. Move the `[Unreleased]` entries in `CHANGELOG.md` to `## [X.Y.Z] - YYYY-MM-DD` and set
+   `version` in `Cargo.toml` to `X.Y.Z`; commit and push.
+2. Tag the commit and push the tag:
+   `git tag -a vX.Y.Z -m "Anything vX.Y.Z"; git push origin vX.Y.Z`
+
+The tag starts [`.github/workflows/release.yml`](.github/workflows/release.yml), which checks the
+tag matches `Cargo.toml`, builds every platform, and publishes a GitHub Release with the archives,
+`SHA256SUMS`, and the changelog section as its notes.
 
 ## License
 
