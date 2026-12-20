@@ -6,6 +6,7 @@ without pushing. Needs DAYTONA_API_KEY; DAYTONA_V2_API_URL optionally picks a re
     python tools/daytona/ci.py            # Linux and macOS in parallel
     python tools/daytona/ci.py linux      # one platform
     python tools/daytona/ci.py --keep     # leave the sandboxes running afterwards
+    python tools/daytona/ci.py macos --macos-region us-east-iad-1
 """
 
 from __future__ import annotations
@@ -67,12 +68,12 @@ def pack_tree() -> Path:
     return Path(path)
 
 
-def create(daytona: Daytona, platform: str):
+def create(daytona: Daytona, platform: str, macos_region: str | None):
     labels = {"project": "anything", "purpose": "ci"}
     if platform == "linux":
         sandbox = daytona.v2.create_from_build(LINUX_IMAGE, labels=labels, resources=LINUX_RESOURCES)
     else:
-        sandbox = daytona.v2.create_macos("base-macos", region="macos-1", labels=labels)
+        sandbox = daytona.v2.create_macos("base-macos", region=macos_region, labels=labels)
     return sandbox.wait(timeout=START_TIMEOUT)
 
 
@@ -99,11 +100,13 @@ def run(sandbox, script: str, cwd: str, label: str) -> int:
     return -1 if exit_code is None else exit_code
 
 
-def check(daytona: Daytona, platform: str, tarball: Path, keep: bool, results: dict) -> None:
+def check(
+    daytona: Daytona, platform: str, macos_region: str | None, tarball: Path, keep: bool, results: dict
+) -> None:
     sandbox = None
     try:
         print(f"[{platform}] creating sandbox", flush=True)
-        sandbox = create(daytona, platform)
+        sandbox = create(daytona, platform, macos_region)
         print(f"[{platform}] sandbox {sandbox.id} is {sandbox.state}", flush=True)
         home = sandbox.exec('printf %s "$HOME"').stdout
         sandbox.fs.upload_file(tarball, f"{home}/anything.tar.gz")
@@ -126,6 +129,10 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("platforms", nargs="*", choices=["linux", "macos"], default=["linux", "macos"])
     parser.add_argument("--keep", action="store_true", help="don't delete the sandboxes afterwards")
+    parser.add_argument(
+        "--macos-region",
+        help="region of the Mac reservation (e.g. us-east-iad-1); default: the API's choice",
+    )
     args = parser.parse_args()
     if not os.environ.get("DAYTONA_API_KEY"):
         sys.exit("Set DAYTONA_API_KEY (app.daytona.io > Keys).")
@@ -135,7 +142,9 @@ def main() -> int:
     try:
         with Daytona() as daytona:
             threads = [
-                threading.Thread(target=check, args=(daytona, p, tarball, args.keep, results))
+                threading.Thread(
+                    target=check, args=(daytona, p, args.macos_region, tarball, args.keep, results)
+                )
                 for p in dict.fromkeys(args.platforms)
             ]
             for t in threads:

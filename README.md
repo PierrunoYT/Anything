@@ -122,6 +122,8 @@ pip install -r tools/daytona/requirements.txt
 python tools/daytona/ci.py           # or: linux, macos; --keep leaves the sandboxes running
 ```
 
+`--macos-region` picks the region of your Mac reservation (`mac_models.catalog()` lists them).
+
 The macOS sandbox runs on a Mac reserved by your Daytona organization; without a reservation
 (or auto-reserve) it fails with `NO_ACTIVE_RESERVATION`.
 
