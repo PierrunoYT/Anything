@@ -114,6 +114,17 @@ cargo test --locked
 cargo deny check
 ```
 
+To run CI's Linux and macOS checks on your working tree, including uncommitted changes, in
+[Daytona](https://www.daytona.io/docs) sandboxes (`DAYTONA_API_KEY` must be set):
+
+```powershell
+pip install -r tools/daytona/requirements.txt
+python tools/daytona/ci.py           # or: linux, macos; --keep leaves the sandboxes running
+```
+
+The macOS sandbox runs on a Mac reserved by your Daytona organization; without a reservation
+(or auto-reserve) it fails with `NO_ACTIVE_RESERVATION`.
+
 To benchmark against a real drive:
 
 ```powershell
