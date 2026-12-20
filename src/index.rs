@@ -9,6 +9,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+/// Live updates follow the drive's changes on Windows only.
+#[cfg(windows)]
+pub mod patch;
+
 /// Parent value of a volume's root entry.
 pub const NONE: u32 = u32::MAX;
 
@@ -71,6 +75,7 @@ impl Source {
     }
 }
 
+#[derive(Clone)]
 pub struct VolumeIndex {
     pub letter: char,
     /// Which volume the index was built from (its serial number; on Linux and macOS the root's
@@ -78,6 +83,7 @@ pub struct VolumeIndex {
     /// another one that now has the same letter.
     pub volume_id: u64,
     pub source: Source,
+    /// When the scan this index comes from started; live updates (see [`patch`]) keep it.
     pub built_at: SystemTime,
     pub build_time: Duration,
     names: String,
@@ -88,6 +94,9 @@ pub struct VolumeIndex {
     pub by_path: Vec<u32>,
     pub by_size: Vec<u32>,
     pub by_date: Vec<u32>,
+    /// Bytes of the name arenas that no entry uses any more (renamed or removed by live updates).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    dead_name_bytes: usize,
 }
 
 impl VolumeIndex {
@@ -268,36 +277,17 @@ impl VolumeBuilder {
     }
 
     fn make_entry(&mut self, name: &str, parent: u32, attrs: u32, size: u64, mtime: i64) -> Entry {
-        let name = truncate_name(name);
-        // ASCII names (nearly all) are lowercased in place; others may change length.
-        let lowered = (!name.is_ascii()).then(|| name.to_lowercase());
-        let lowered_len = lowered.as_ref().map_or(name.len(), String::len);
-        if self.full
-            || self.names.len() + name.len() > self.arena_limit
-            || self.lower.len() + lowered_len > self.arena_limit
-        {
+        let stored = if self.full { None } else { store_name(&mut self.names, &mut self.lower, self.arena_limit, name) };
+        let Some(n) = stored else {
             self.full = true;
             return Entry { parent, attrs, size, mtime, ..Entry::default() };
-        }
-        let name_off = self.names.len() as u32;
-        self.names.push_str(name);
-        let lower_off = self.lower.len() as u32;
-        match &lowered {
-            Some(l) => self.lower.push_str(l),
-            None => self.lower.extend(name.bytes().map(|b| b.to_ascii_lowercase() as char)),
-        }
-        // Lowercasing can lengthen a name; cut on a character boundary so the range stays valid.
-        let mut lower_end = self.lower.len().min(lower_off as usize + u16::MAX as usize);
-        while !self.lower.is_char_boundary(lower_end) {
-            lower_end -= 1;
-        }
-        let lower_len = (lower_end - lower_off as usize) as u16;
+        };
         Entry {
-            name_off,
-            lower_off,
+            name_off: n.name_off,
+            lower_off: n.lower_off,
             parent,
-            name_len: name.len() as u16,
-            lower_len,
+            name_len: n.name_len,
+            lower_len: n.lower_len,
             attrs,
             size,
             mtime,
@@ -342,8 +332,10 @@ impl VolumeBuilder {
 
         // One sort at a time: each already uses every core, and running them side by side
         // multiplied the threads and the merge buffers by four.
+        // Equal names are ordered by folder, so live updates find a folder's child by binary
+        // search however many items share its name.
         let mut by_name = ids.clone();
-        par_sort_by(&mut by_name, |&a, &b| lower_of(a).cmp(lower_of(b)).then(a.cmp(&b)));
+        par_sort_by(&mut by_name, |&a, &b| by_name_order(entries, &lower_of, a, b));
         let mut by_path = ids.clone();
         {
             let rank = directory_ranks(entries, &lower_of);
@@ -371,6 +363,7 @@ impl VolumeBuilder {
             by_path,
             by_size,
             by_date,
+            dead_name_bytes: 0,
         }
     }
 }
@@ -390,6 +383,72 @@ pub fn valid_name(name: &str) -> bool {
 fn arena_str(arena: &str, off: u32, len: u16) -> Option<&str> {
     let start = off as usize;
     arena.get(start..start.checked_add(len as usize)?)
+}
+
+/// Where [`store_name`] put a name and its lowercase form.
+struct StoredName {
+    name_off: u32,
+    name_len: u16,
+    lower_off: u32,
+    lower_len: u16,
+}
+
+/// The name order: lowercase name, then parent folder, then id.
+fn by_name_order<'a>(entries: &[Entry], lower_of: &impl Fn(u32) -> &'a str, a: u32, b: u32) -> Ordering {
+    lower_of(a)
+        .cmp(lower_of(b))
+        .then(entries[a as usize].parent.cmp(&entries[b as usize].parent))
+        .then(a.cmp(&b))
+}
+
+/// The lowercase form [`store_name`] stores for `name`, which live updates look names up by.
+/// Cut to `u16::MAX` bytes on a character boundary.
+#[cfg(windows)]
+fn lower_key(name: &str) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    let name = truncate_name(name);
+    // ASCII names (nearly all) keep their length; others may grow when lowercased.
+    let lowered: Cow<str> = if !name.is_ascii() {
+        Cow::Owned(name.to_lowercase())
+    } else if name.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(name.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(name)
+    };
+    if lowered.len() <= u16::MAX as usize {
+        return lowered;
+    }
+    let mut end = u16::MAX as usize;
+    while !lowered.is_char_boundary(end) {
+        end -= 1;
+    }
+    Cow::Owned(lowered[..end].to_owned())
+}
+
+/// Appends `name` (truncated) and its lowercase form to the arenas, or returns `None`, leaving
+/// them as they were, when either would grow past `limit` bytes.
+fn store_name(names: &mut String, lower: &mut String, limit: usize, name: &str) -> Option<StoredName> {
+    let name = truncate_name(name);
+    // ASCII names (nearly all) are lowercased in place, without allocating; others may change
+    // length.
+    let lowered = (!name.is_ascii()).then(|| name.to_lowercase());
+    let lowered_len = lowered.as_ref().map_or(name.len(), String::len);
+    if names.len() + name.len() > limit || lower.len() + lowered_len > limit {
+        return None;
+    }
+    let name_off = names.len() as u32;
+    names.push_str(name);
+    let lower_off = lower.len() as u32;
+    match &lowered {
+        Some(l) => lower.push_str(l),
+        None => lower.extend(name.bytes().map(|b| b.to_ascii_lowercase() as char)),
+    }
+    // Lowercasing can lengthen a name; cut on a character boundary so the range stays valid.
+    let mut lower_end = lower.len().min(lower_off as usize + u16::MAX as usize);
+    while !lower.is_char_boundary(lower_end) {
+        lower_end -= 1;
+    }
+    Some(StoredName { name_off, name_len: name.len() as u16, lower_off, lower_len: (lower_end - lower_off as usize) as u16 })
 }
 
 fn truncate_name(name: &str) -> &str {
@@ -575,7 +634,8 @@ where
 
 // ─── Disk cache ─────────────────────────────────────────────────────────────
 
-const CACHE_MAGIC: &[u8; 8] = b"FFSIDX\0\x03";
+/// Version 4 orders equal names by folder (see [`by_name_order`]).
+const CACHE_MAGIC: &[u8; 8] = b"FFSIDX\0\x04";
 /// Largest cache file that is read: about 40 million entries at roughly 100 bytes each.
 const MAX_CACHE_BYTES: u64 = 4 << 30;
 /// Most entries a cache may hold, the NTFS reader's record limit. The file size alone allowed
@@ -914,6 +974,7 @@ impl VolumeIndex {
             by_path,
             by_size,
             by_date,
+            dead_name_bytes: 0,
         })
     }
 
@@ -936,7 +997,7 @@ fn check_orders(entries: &[Entry], lower: &str, by_name: &[u32], by_path: &[u32]
     let by_lower = |a: u32, b: u32| lower_of(a).cmp(lower_of(b)).then(a.cmp(&b));
     let increasing = |order: &[u32], cmp: &dyn Fn(u32, u32) -> Ordering| order.windows(2).all(|w| cmp(w[0], w[1]) == Ordering::Less);
 
-    let sorted = increasing(by_name, &by_lower)
+    let sorted = increasing(by_name, &|a, b| by_name_order(entries, &lower_of, a, b))
         && increasing(by_size, &|a, b| entries[a as usize].size.cmp(&entries[b as usize].size).then(a.cmp(&b)))
         && increasing(by_date, &|a, b| entries[a as usize].mtime.cmp(&entries[b as usize].mtime).then(a.cmp(&b)));
     if !sorted {

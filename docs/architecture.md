@@ -5,6 +5,8 @@
 | `src/main.rs` | Window setup (`eframe`) and app icon; dispatches `--mft-helper` to the helper |
 | `src/app.rs` | The UI: search box, results table, preview/editor, status bar, settings, keys |
 | `src/index.rs` | `VolumeIndex` data model, builder, sort orders, folder sizes, disk cache |
+| `src/index/patch.rs` | Live updates (Windows): applies reported file system changes to a `VolumeIndex` in place |
+| `src/watch.rs` | Follows a drive's changes with `ReadDirectoryChangesW` (Windows, no admin) |
 | `src/mft.rs` | NTFS master file table reader (administrator) |
 | `src/mft_helper.rs` | The elevated helper process that runs `mft.rs` for the unelevated window, and its pipe protocol |
 | `src/walk.rs` | Parallel directory walk (fallback, no admin) |
@@ -19,9 +21,10 @@
 ## Index layout
 
 Each drive is one immutable `VolumeIndex`, shared through `Arc` and swapped atomically when a
-re-index completes. Entries are fixed-size structs (parent id, attributes, size, FILETIME,
-offsets into two string arenas: original names and lowercased names). Entry 0 is the drive root;
-full paths are rebuilt on demand by walking parent ids, so no path strings are stored.
+re-index completes or, on Windows, when followed changes were applied to a copy (see Live
+updates below). Entries are fixed-size structs (parent id, attributes, size, FILETIME, offsets
+into two string arenas: original names and lowercased names). Entry 0 is the drive root; full
+paths are rebuilt on demand by walking parent ids, so no path strings are stored.
 
 Four sort orders (`by_name`, `by_path`, `by_size`, `by_date`) are precomputed with a parallel
 merge sort when the index is built, one after another so a build never runs more sort threads
@@ -103,7 +106,89 @@ Folder sizes are the sum of all files below them, propagated up the parent chain
   if the cache is missing or too old (MFT for NTFS drives when the helper runs or the window
   itself is elevated, else walk, with walk as the fallback when the MFT read fails or panics),
   save the cache and publish again. Each drive has its own cancel flag. Progress is exposed through
-  atomics that the status bar reads.
+  atomics that the status bar reads. Each job has a generation number; it updates the drive's
+  status and sends an index only under the status lock and while its generation is the drive's
+  current one, and the window takes a queued index only if its generation is still current, so
+  neither a superseded job nor one whose drive was removed can replace a newer index or bring the
+  drive back. On Windows the thread then stays on to follow the drive (below) until its job is
+  cancelled.
+- **Live updates** (Windows only: `watch.rs`, `index/patch.rs`) — the job starts a watcher before
+  it loads or builds the index, and `Watcher::start` returns only once the first read is armed,
+  so changes made meanwhile are queued, not missed. The watcher thread keeps an overlapped
+  `ReadDirectoryChangesW` on the verbatim drive root (whole subtree, 512 KiB buffer) and waits on
+  it in 250 ms steps so it can stop. A failed wait (anything but done or timed out) cancels the
+  read and reports the failure. Whether a read has finished with its buffer is asked of the
+  request itself (`GetOverlappedResult` without waiting, until it is no longer incomplete), not
+  of its event, so the buffer is never freed under a pending read. The `OVERLAPPED` and the
+  buffer live on the heap and are reached only through raw pointers, as Windows writes to them
+  while a read is outstanding. A read that ends in any other error, a cancelled one included,
+  and a watcher thread that ended without a word (its channel disconnected) count as failures
+  too. Each buffer becomes a list of changes: a path to check,
+  or a rename (old and new name paired). 8.3 short names are turned into long names with
+  `GetLongPathNameW`. Batches are queued without ever blocking, up to 8 MiB; beyond
+  that, and when the buffer overflowed (`ERROR_NOTIFY_ENUM_DIR`, or zero bytes), the watcher sets
+  a shared overflow flag that the job checks every 250 ms, so lost changes are noticed even if
+  the drive then goes quiet. While a scan runs, a second thread keeps taking the queued changes.
+  The job collects them (a path already waiting is not queued twice, up to 16 MiB; more count as
+  lost) and applies them at most once a second, waiting twenty times as long as the last batch
+  took (up to 30 s), so a busy drive costs a few percent of a core at most.
+  - **Reconciling.** A change only names a path. `VolumeIndex::apply` compares the index with the
+    disk at that path now, so late, repeated or reordered changes are harmless. An item that
+    exists but is not in the index is added, a new folder with everything below it (listed like
+    the walk, links not entered). One that is gone is removed, a folder with its subtree. One that
+    exists is updated (attributes, size, time, and the name's case). A path whose folder is gone
+    too is held back (`Deferred`, kept from batch to batch): a rename of that folder, in this
+    batch or a later one, checks it again at the new place, and a deletion of the folder removes
+    it anyway. One still waiting two batches later, while the index still has its folder, asks
+    for a rescan. A rename keeps the entry and moves it (and so its subtree), replacing an item
+    already at the new path; when the index lacks the destination folder, that folder is added
+    first and the copy of the moved item it lists is replaced. When a folder stands at a moved
+    folder's old path again, a change below that path checked since (in this batch or an earlier
+    one) may have found the new folder and dropped an item that moved along, so the moved folder
+    is read again from the disk. A rename that cannot be followed (the item moved on, A → B → C)
+    whose old path holds a folder again reads that folder from the disk too, as what the index
+    has below it belongs to the moved one. An item that cannot be checked (no access) is left as
+    it is.
+  - **Lookups.** Paths are resolved component by component from the root by binary search in
+    `by_name`, which orders equal names by parent id, so a lookup costs `O(log n)` however many
+    items share a name (`index.js`, `.git`). Entries a batch adds, renames or moves are found
+    through a small map; the name and parent they are still listed under are remembered until
+    the batch merges them back in.
+  - **Sort orders.** Entries keep their ids; new ones are appended, removed ones become unused
+    slots. Folder sizes are adjusted up the parent chain. Each order then drops the changed and
+    removed entries and merges the changed ones back in by binary search, a pass over the order
+    rather than a sort. The path order compares two entries by the chains of folder names above
+    them, which orders them like the folder ranks without computing those, because folders keep
+    their relative order. When a folder was renamed or moved (its whole subtree moves), or more
+    than 10,000 entries changed, the path order is sorted again instead. Once unused slots or
+    dead names make up half of the index, it is rebuilt without them.
+  - **Copies.** The window holds the published index, so changes go to another copy (`Copies`):
+    one nothing else holds any more, which first replays the batches it missed. Only when the
+    window holds every copy is a new one made, up to four (the window holds at most three: the
+    newest, the one its results show and the quick search bar's); after that changes wait. So a
+    busy drive is not copied for every batch. A copy is published like a scanned index when the
+    batch changed it, or when it is not the published copy and replayed batches: a change undone
+    since reads the same to both, yet the published copy still shows it. The window searches it
+    again when it is visible, and the selection is restored by path. While the window is hidden
+    or minimized, searches wait until it is shown. The replayed batches are kept for the copy
+    furthest behind; a copy that missed more than 64 batches, or batches of more than 32 MiB, is
+    let go.
+  - **Saving and recovery.** A patched index is saved to the cache 30 minutes per million entries
+    after its first unsaved change (10 minutes to 6 hours), as each save rewrites the whole cache;
+    its build time stays that of the scan, so the cache age still decides when the drive is
+    scanned again at startup. Lost changes (an overflow, an index that ran out of ids or name
+    space, or a held-back change whose folder change never came) mark the drive as behind until a
+    rescan succeeds: the first is at least five minutes, or three times the last scan's time,
+    after the last scan, and each failed one doubles the wait, up to an hour. When the watcher
+    fails (the drive was unplugged, locked or dismounted), it is started again after 30 s,
+    doubling up to 10 minutes, and the drive is scanned again once it runs. While no watcher
+    runs, no change is applied. Before it starts again, the drive's volume serial is read; while
+    it cannot be read, the watcher is not started. When another disk now has the letter, the job
+    hands the drive to a new job under a new generation, with the new disk's details and no
+    index, which indexes it like a new drive, and tells the window (`IndexEvent::Replaced`,
+    generation-checked like an index): the window takes the new disk's details for later
+    re-indexes and drops the old disk's index from the search at once. Nothing of the old disk's
+    index or changes is kept.
 - **NTFS helper** (`mft_helper.rs`) — the window never needs administrator rights.
   - **Start.** *Fast NTFS indexing* creates a named pipe with a random name, single instance
     (`FILE_FLAG_FIRST_PIPE_INSTANCE`) and local only, then starts `Anything.exe --mft-helper
@@ -132,6 +217,8 @@ magic and version, drive letter (`/` on Linux and macOS), volume id (the volume 
 on Linux and macOS the root's device number), source, build time, both name arenas, the entry
 table and the four sort orders. A cache whose volume id differs from the drive's (another disk
 that now has the letter) is not loaded, and does not count as a newer snapshot when saving.
+Version 4 orders equal names in `by_name` by parent id; a version 3 cache is not loaded, so the
+drive is indexed again once.
 
 Each save writes and syncs its own staging file, `<letter>.<pid>-<n>.tmp`, created exclusively so
 concurrent saves never share one, and renames it into place, so readers always see a whole

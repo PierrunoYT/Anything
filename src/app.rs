@@ -3,7 +3,7 @@
 use crate::actions;
 use crate::hotkey::{self, Background, BarSignals, DEFAULT_HOTKEY, Hotkey};
 use crate::index::{ATTR_HIDDEN, ATTR_SYSTEM, Index, SortKey, Source, data_dir};
-use crate::indexer::{Drive, IndexEvent, Indexer, Phase, fixed_drives};
+use crate::indexer::{Drive, Indexer, Phase, Update, fixed_drives};
 use crate::mft_helper::MftHelper;
 use crate::preview::{Content, Preview, PreviewLoader, SaveError};
 use crate::quick_bar::{self, QuickBar};
@@ -197,6 +197,10 @@ pub struct AnythingApp {
     /// The order `hits` are in, which `sort` gets ahead of while a search runs.
     shown_sort: Sort,
     needs_search: bool,
+    /// The window is shown (not hidden in the notification area or minimized). Searches wait
+    /// until it is: a drive followed live publishes a new index every few seconds, and searching
+    /// each one for nobody would keep a core busy.
+    window_visible: bool,
     latest_generation: u64,
     searching: bool,
     search_error: Option<String>,
@@ -323,6 +327,7 @@ impl AnythingApp {
             sort,
             shown_sort: sort,
             needs_search: true,
+            window_visible: true,
             latest_generation: 0,
             searching: false,
             search_error: None,
@@ -565,12 +570,18 @@ impl AnythingApp {
     // ── Background results ──
 
     fn poll(&mut self) {
-        while let Ok(IndexEvent::Ready(volume)) = self.indexer.events.try_recv() {
-            if !self.excluded.contains(&volume.letter) {
-                self.index = self.index.with_volume(volume);
-                self.needs_search = true;
-                self.publish_index();
+        while let Some(update) = self.indexer.next_update() {
+            match update {
+                Update::Ready(volume) => {
+                    if self.excluded.contains(&volume.letter) {
+                        continue;
+                    }
+                    self.index = self.index.with_volume(volume);
+                }
+                Update::Replaced(drive) => self.index = replace_drive(&mut self.drives, &self.index, drive),
             }
+            self.needs_search = true;
+            self.publish_index();
         }
 
         while let Ok(res) = self.searcher.results.try_recv() {
@@ -601,7 +612,7 @@ impl AnythingApp {
             }
         }
 
-        if self.needs_search {
+        if self.needs_search && self.window_visible {
             self.needs_search = false;
             self.searching = true;
             self.latest_generation = self.searcher.submit(self.index.clone(), &self.query, self.options, self.sort);
@@ -1872,6 +1883,17 @@ fn show_content(ui: &mut egui::Ui, content: &mut Content) {
     }
 }
 
+/// Another volume took `drive`'s letter: its details replace the old volume's in `drives` (so a
+/// later re-index is of the new volume), and the old volume's files leave the index, which is
+/// returned.
+fn replace_drive(drives: &mut [Drive], index: &Index, drive: Drive) -> Index {
+    let letter = drive.letter;
+    if let Some(d) = drives.iter_mut().find(|d| d.letter == letter) {
+        *d = drive;
+    }
+    index.without_volume(letter)
+}
+
 fn drive_chip(ui: &mut egui::Ui, s: &crate::indexer::VolumeStatus) {
     use std::sync::atomic::Ordering;
     let letter = volume_name(s.drive.letter);
@@ -1901,6 +1923,14 @@ fn drive_chip(ui: &mut egui::Ui, s: &crate::indexer::VolumeStatus) {
             }
             if s.refreshing {
                 tip.push_str(" · refreshing now");
+            }
+            if s.watching {
+                tip.push_str("\nNew, changed and deleted files are picked up as they happen");
+                if let Some(at) = s.updated_at {
+                    tip.push_str(&format!(" (last update {})", ago(at)));
+                }
+            } else if let Some(err) = &s.watch_error {
+                tip.push_str(&format!("\nChanges are not followed right now ({err}); Anything keeps trying"));
             }
             if s.skipped > 0 {
                 tip.push_str(&format!("\n{} items could not be read and are missing", group_digits(s.skipped)));
@@ -1969,6 +1999,7 @@ impl eframe::App for AnythingApp {
     /// Also runs while the window is hidden, when `ui` does not: everything that has to keep going
     /// then (the tray icon, indexing for the bar, closing) belongs here.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.window_visible = ctx.input(|i| i.viewport().visible() != Some(false) && i.viewport().minimized != Some(true));
         self.handle_close_request(ctx);
         self.poll_background(ctx);
         self.poll();
@@ -2049,6 +2080,20 @@ impl eframe::App for AnythingApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A disk that took a drive's letter: the old disk's files stayed searchable, and a later
+    /// re-index (F5, excluding and including the drive) used the old disk's serial.
+    #[test]
+    fn a_replaced_drive_drops_the_old_volume() {
+        let drive = |letter, volume_id| Drive { letter, filesystem: "NTFS".into(), label: String::new(), volume_id };
+        let mut drives = vec![drive('C', 1), drive('D', 5)];
+        let mut d = crate::index::tests::sample();
+        d.letter = 'D';
+        let index = Index::default().with_volume(Arc::new(crate::index::tests::sample())).with_volume(Arc::new(d));
+        let index = replace_drive(&mut drives, &index, drive('C', 2));
+        assert_eq!(drives, [drive('C', 2), drive('D', 5)]);
+        assert_eq!(index.volumes.iter().map(|v| v.letter).collect::<Vec<_>>(), ['D']);
+    }
 
     #[test]
     fn the_notice_comes_once_before_the_first_hide() {

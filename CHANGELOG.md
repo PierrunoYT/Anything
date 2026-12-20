@@ -6,6 +6,26 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Live index updates on Windows. Anything follows each drive's changes with
+  `ReadDirectoryChangesW`, whether the index came from the master file table or a folder scan,
+  and without administrator rights. Files and folders that are created, deleted, renamed, moved
+  or modified show up without a re-index, usually a second or two after they change; on a drive
+  that changes all the time, updates wait longer, up to 30 seconds, so keeping up takes only a
+  few percent of a core. The updated index is written to the cache ten minutes after a change on
+  smaller drives and less often on drives with millions of files. A drive whose notifications
+  overflowed is re-indexed in the background until a re-index succeeds, and a drive that cannot
+  be watched (unplugged, locked or dismounted) is watched again as soon as possible; another disk
+  that took its letter meanwhile replaces the old one in the results and is indexed as a new
+  drive. The drive's hover text says whether changes are followed. While the window is hidden or
+  minimized, the open search runs again only when it is shown.
+
+### Changed
+
+- The index cache format changed (equal names are now ordered by folder), so the first start
+  after updating indexes every drive again.
+
 ## [0.1.0] - 2026-12-20
 
 ### Added

@@ -32,6 +32,8 @@ Anything is one of the open-source desktop apps from [Pierruno](https://pierruno
   reads each drive's master file table directly, indexing a drive in seconds. The main window never
   needs administrator rights; without the helper, Anything uses a parallel folder scan.
 - **Instant startup.** Indexes are cached on disk and refreshed in the background.
+- **Live updates (Windows).** New, changed, renamed and deleted files show up while Anything runs,
+  usually a second or two after they change, without a re-index or administrator rights.
 - **Everything-style queries.** Combine filters, wildcards and operators:
 
   | Query | Finds |
@@ -57,6 +59,7 @@ Anything is one of the open-source desktop apps from [Pierruno](https://pierruno
 | --- | :---: | :---: | :---: |
 | Folder scan indexing | ✓ | ✓ (from `/`) | ✓ (from `/`) |
 | Fast NTFS indexing | ✓ | | |
+| Live updates | ✓ | | |
 | Quick search bar | ✓ | | |
 | Properties dialog | ✓ | | |
 | Search, preview, editing | ✓ | ✓ | ✓ |

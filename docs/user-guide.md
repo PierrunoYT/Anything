@@ -45,7 +45,8 @@ indexing, the quick search bar, the notification area icon and Properties are no
   `…` waiting, `45%` reading the MFT, `1,234,567` entries found by a folder scan so far,
   `✔` ready, `⟳` refreshing in the background, `✖` failed (hover for details). The hover text
   also says how many items a folder scan could not read, how many linked folders (junctions,
-  symbolic links, drives mounted into a folder) it listed without entering, and whether the
+  symbolic links, drives mounted into a folder) it listed without entering, whether changes on
+  the drive are being followed (Windows, see [Live updates](#live-updates)), and whether the
   index could not be cached. The contents of a drive mounted into a folder are only indexed when
   it also has a drive letter.
 
@@ -107,8 +108,31 @@ helper ends when Anything closes. A folder scan cannot see into folders your acc
 everything on the volume. A heavily fragmented master file table is read in full too; if its
 layout cannot be read consistently, Anything uses the folder scan instead of a partial index.
 
-The index does not follow changes live: files created or deleted after the last index appear on
-the next re-index.
+### Live updates
+
+On Windows, while Anything runs, it follows the changes on every indexed drive, whichever mode
+built the index: files and folders that are created, deleted, renamed, moved or modified show up
+in the results without a re-index, and the open search updates by itself. A folder that is copied
+or unpacked in is read in full. This needs no administrator rights. Changes are applied at most
+once a second, usually a second or two after they happen. When a drive changes all the time,
+Anything waits longer between updates, up to 30 seconds, so that keeping up never takes more than
+a small share of the processor. While the window is hidden or minimized, the open search is run
+again only when it is shown. The drive's hover text says when the index was last updated this way.
+
+- Changes made while Anything was closed appear on the next re-index (the cache age setting
+  above, or F5). The updated index is written to the cache from time to time (ten minutes after
+  a change on drives with up to a few hundred thousand files, up to six hours on the biggest), so
+  changes Anything followed survive a restart.
+- When so much changes at once that Windows drops some notifications, Anything re-indexes the
+  drive in the background, at most every five minutes, and keeps trying until a re-index
+  succeeds.
+- If a drive cannot be watched (it was unplugged, locked or dismounted), its hover text says why.
+  Anything tries again, at first after 30 seconds, and re-indexes the drive once it can watch it
+  again. When another disk has taken the drive letter meanwhile, the old disk's files leave the
+  results at once and the new disk is indexed as a new drive.
+
+On Linux and macOS the index does not follow changes live: files created or deleted after the
+last index appear on the next re-index.
 
 ## Search syntax
 

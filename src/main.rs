@@ -13,6 +13,8 @@ mod quick_bar;
 mod search;
 mod util;
 mod walk;
+#[cfg(windows)]
+mod watch;
 
 use eframe::egui;
 
