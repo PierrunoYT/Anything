@@ -128,6 +128,10 @@ All notable changes to this project are documented here. The format follows
   `Notes.TXT` with it on). `dm:today` ends at midnight and `dm:24h`, `dm:7d` and the like end now,
   so files dated in the future no longer match them.
 
+### Changed
+
+- Dependencies: egui, eframe and egui_extras 0.37 → 0.38.1 (together; they must share a
+  version), windows-sys 0.61 → 0.101, taiki-e/install-action 2.90.3 → 2.91.3.
 
 ### Added
 

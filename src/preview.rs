@@ -1326,7 +1326,7 @@ mod tests {
         // `#`, spaces and non-ASCII characters broke URI-based loading.
         let path = temp("wide #1 ünïcode.png", &png(4096, 1024));
         match Preview::load(&path, false).content {
-            Content::Image(ImagePreview { pixels: Some(pixels), .. }) => assert_eq!(pixels.size, [2048, 512]),
+            Content::Image(ImagePreview { pixels: Some(pixels), .. }) => assert_eq!(pixels.resolution(), [2048, 512]),
             _ => panic!("expected a decoded image"),
         }
         fs::remove_file(path).unwrap();
