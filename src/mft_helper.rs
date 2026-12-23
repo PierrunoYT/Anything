@@ -25,7 +25,7 @@
 use crate::index::VolumeIndex;
 use std::io::{self, Read, Write};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 /// Command-line switch that runs the helper instead of the window.
@@ -39,6 +39,32 @@ const PROGRESS_EVERY: Duration = Duration::from_millis(150);
 /// while another program holds the pipe. The same bound on both sides: a shorter one on the
 /// helper's let a program that reconnects in a loop outlast it while the window still waited.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Longest gap between two looks at a [`Patience`] that counts: well above the time between two
+/// progress messages or watchdog polls.
+const MAX_GAP: Duration = Duration::from_secs(2);
+
+/// How long something has been waited for, not counting the time the computer slept: `Instant`
+/// goes on during sleep, so the first look after it would find any timeout exceeded. It is
+/// looked at again and again while waiting; a longer gap than [`MAX_GAP`] means that this
+/// process did not run meanwhile, and counts only as that much.
+struct Patience {
+    waited: Duration,
+    looked: Instant,
+}
+
+impl Patience {
+    fn new(now: Instant) -> Patience {
+        Patience { waited: Duration::ZERO, looked: now }
+    }
+
+    /// The time waited by `now`.
+    fn look(&mut self, now: Instant) -> Duration {
+        self.waited += now.saturating_duration_since(self.looked).min(MAX_GAP);
+        self.looked = now;
+        self.waited
+    }
+}
 
 type ReadVolume<'a> = dyn Fn(char, &AtomicUsize, &AtomicUsize, &AtomicBool) -> anyhow::Result<VolumeIndex> + Sync + 'a;
 
@@ -201,7 +227,7 @@ fn request(
     conn.write_all(&[b'R', letter as u8])?;
     conn.flush()?;
     let mut cancel_sent = false;
-    let (mut last, mut moved) = (None, Instant::now());
+    let (mut last, mut still) = (None, Patience::new(Instant::now()));
     loop {
         let mut kind = [0u8; 1];
         conn.read_exact(&mut kind)?;
@@ -210,8 +236,8 @@ fn request(
                 let (done, of) = (read_u64(conn)?, read_u64(conn)?);
                 let building = of > 0 && done >= of;
                 if last != Some((done, of)) || building {
-                    (last, moved) = (Some((done, of)), Instant::now());
-                } else if moved.elapsed() > stall {
+                    (last, still) = (Some((done, of)), Patience::new(Instant::now()));
+                } else if still.look(Instant::now()) > stall {
                     anyhow::bail!("the NTFS helper made no progress reading the drive");
                 }
                 progress.store(done as usize, Ordering::Relaxed);
@@ -248,16 +274,16 @@ fn request(
 
 /// Longest silence from the helper during a request, and longest time its progress may stay
 /// the same while it reads. It sends progress every [`PROGRESS_EVERY`] and its record count
-/// grows, so this passes only when it hangs (a stuck disk, or a stuck helper).
+/// grows, so this passes only when it hangs (a stuck disk, or a stuck helper). Time the computer
+/// sleeps does not count ([`Patience`]).
 const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// The window's end of the pipe during one request: notes when the helper last sent something
-/// and fails every read once the watchdog has given up on it.
+/// The window's end of the pipe during one request: notes that the helper sent something and
+/// fails every read once the watchdog has given up on it.
 struct Watched<'a> {
     pipe: &'a mut std::fs::File,
-    start: Instant,
-    /// Milliseconds after `start` when bytes last arrived.
-    heard: &'a AtomicU64,
+    /// How many times bytes arrived.
+    heard: &'a AtomicUsize,
     timed_out: &'a AtomicBool,
 }
 
@@ -267,7 +293,7 @@ impl Read for Watched<'_> {
             return Err(io::ErrorKind::TimedOut.into());
         }
         let n = self.pipe.read(buf)?;
-        self.heard.store(self.start.elapsed().as_millis() as u64, Ordering::Relaxed);
+        self.heard.fetch_add(1, Ordering::Relaxed);
         Ok(n)
     }
 }
@@ -283,11 +309,15 @@ impl Write for Watched<'_> {
 
 /// Runs until `done` closes. Once nothing has been `heard` for `idle`, marks the request as
 /// `timed_out` and keeps calling `interrupt`: a read can start just after an interruption.
-fn watchdog(done: std::sync::mpsc::Receiver<()>, idle: Duration, start: Instant, heard: &AtomicU64, timed_out: &AtomicBool, interrupt: impl Fn()) {
+fn watchdog(done: std::sync::mpsc::Receiver<()>, idle: Duration, heard: &AtomicUsize, timed_out: &AtomicBool, interrupt: impl Fn()) {
     let poll = (idle / 4).min(Duration::from_secs(1));
+    let (mut last, mut silent) = (heard.load(Ordering::Relaxed), Patience::new(Instant::now()));
     while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = done.recv_timeout(poll) {
-        let silent = start.elapsed().saturating_sub(Duration::from_millis(heard.load(Ordering::Relaxed)));
-        if silent > idle || timed_out.load(Ordering::Relaxed) {
+        let now_heard = heard.load(Ordering::Relaxed);
+        if now_heard != last {
+            (last, silent) = (now_heard, Patience::new(Instant::now()));
+        }
+        if silent.look(Instant::now()) > idle || timed_out.load(Ordering::Relaxed) {
             timed_out.store(true, Ordering::Relaxed);
             interrupt();
         }
@@ -340,13 +370,13 @@ impl MftHelper {
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         anyhow::ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
         let Some(pipe) = conn.as_mut() else { anyhow::bail!("the NTFS helper has stopped") };
-        let (start, heard, timed_out) = (Instant::now(), AtomicU64::new(0), AtomicBool::new(false));
+        let (heard, timed_out) = (AtomicUsize::new(0), AtomicBool::new(false));
         let interrupt = interrupter(pipe);
         let reply = std::thread::scope(|s| {
             let (done, done_rx) = std::sync::mpsc::channel::<()>();
             let (heard, timed_out, idle) = (&heard, &timed_out, self.idle_timeout);
-            s.spawn(move || watchdog(done_rx, idle, start, heard, timed_out, interrupt));
-            let reply = request(&mut Watched { pipe, start, heard, timed_out }, letter, progress, total, cancel, idle);
+            s.spawn(move || watchdog(done_rx, idle, heard, timed_out, interrupt));
+            let reply = request(&mut Watched { pipe, heard, timed_out }, letter, progress, total, cancel, idle);
             drop(done);
             reply
         });
@@ -875,6 +905,23 @@ mod tests {
         drop(window);
         // With the pipe closed, the helper cancels its read and ends.
         assert!(helper.join().unwrap().is_err());
+    }
+
+    /// A computer that sleeps for hours during a read wakes up with a healthy helper. The clock
+    /// runs on during sleep, so the helper was given up on right after waking. Time that passes
+    /// while awake still adds up.
+    #[test]
+    fn sleep_does_not_count_as_waiting() {
+        let start = Instant::now();
+        let mut waiting = Patience::new(start);
+        assert_eq!(waiting.look(start + Duration::from_secs(1)), Duration::from_secs(1));
+        let woken = start + Duration::from_secs(8 * 3600);
+        assert!(waiting.look(woken) < IDLE_TIMEOUT / 10);
+        let mut waited = Duration::ZERO;
+        for second in 1..=130 {
+            waited = waiting.look(woken + Duration::from_secs(second));
+        }
+        assert!(waited > IDLE_TIMEOUT);
     }
 
     /// Once every record is read, the progress stands still while the helper builds and sorts

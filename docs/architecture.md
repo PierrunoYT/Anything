@@ -228,7 +228,8 @@ Folder sizes are the sum of all files below them, propagated up the parent chain
     aborted with `CancelIoEx` and the helper is no longer used. The same happens when the
     progress stays the same for two minutes during the read (a stuck drive), but not after it:
     the progress reaches the total only when nothing is left to read, and building the index may
-    take as long as it needs. A cancelled job also stops between the stages of the build.
+    take as long as it needs. Time the computer sleeps does not count towards either timeout.
+    A cancelled job also stops between the stages of the build.
 
 ## Cache format
 

@@ -60,6 +60,8 @@ All notable changes to this project are documented here. The format follows
 - Fast NTFS indexing: on a slow computer with a very large drive, putting the index together
   for more than two minutes no longer counts as a stuck drive, which turned fast indexing off
   just before the index was done. Cancelling a drive now also works in that phase.
+- Fast NTFS indexing: putting the computer to sleep while a drive is being read no longer turns
+  fast indexing off. The time asleep counted as silence from the helper.
 
 ### Security
 
