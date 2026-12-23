@@ -18,7 +18,7 @@ use super::{
     par_sort_by, store_name, valid_name,
 };
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 /// What the file system reports about one item.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,8 +80,10 @@ pub struct Applied {
 /// a rescan.
 #[derive(Clone, Debug, Default)]
 pub struct Deferred {
-    /// Each path with the number of batches it has waited.
-    paths: Vec<(String, u8)>,
+    /// The number of batches each path has waited. Keyed by the lowercase path, then the path as
+    /// reported, so the changes below a renamed folder are one range of the map: looking through
+    /// all of them for every rename took minutes when thousands of both came in one batch.
+    paths: BTreeMap<(String, String), u8>,
 }
 
 impl Deferred {
@@ -173,7 +175,6 @@ impl VolumeIndex {
             sized: Vec::new(),
             dated: Vec::new(),
             dir_moved: false,
-            deferred_set: deferred.paths.iter().map(|(d, _)| d.clone()).collect(),
             deferred: std::mem::take(&mut deferred.paths),
             out_of_room: false,
             changed: false,
@@ -192,7 +193,7 @@ impl VolumeIndex {
         // Resolved once the index no longer has the folder there: it was moved (a rename of a
         // folder the index did not have adds it with its contents) or removed with its contents.
         let lookup = Lookup::default();
-        waiting.retain_mut(|(path, batches)| {
+        waiting.retain(|(_, path), batches| {
             if split_last(path).is_none_or(|(parent, _)| lookup.find(self, &parent).is_none()) {
                 return false;
             }
@@ -224,11 +225,8 @@ struct Patcher<'a> {
     dated: Vec<u32>,
     /// A folder got another name or parent, so its whole subtree moves in the path order.
     dir_moved: bool,
-    /// Paths whose folder was gone when they were checked (see [`Deferred`]), with the number of
-    /// batches they have waited.
-    deferred: Vec<(String, u8)>,
-    /// The paths in `deferred`, so a large batch is not checked against the whole list for each.
-    deferred_set: HashSet<String>,
+    /// Paths whose folder was gone when they were checked (see [`Deferred::paths`]).
+    deferred: BTreeMap<(String, String), u8>,
     out_of_room: bool,
     changed: bool,
 }
@@ -276,9 +274,7 @@ impl Patcher<'_> {
 
     /// Holds the change at `path` back until its folder's rename or removal (see [`Deferred`]).
     fn defer(&mut self, path: &str) {
-        if self.deferred_set.insert(path.to_owned()) {
-            self.deferred.push((path.to_owned(), 0));
-        }
+        self.deferred.entry((path.to_lowercase(), path.to_owned())).or_insert(0);
     }
 
     /// The folder at `path`, added (with its contents) when the index does not have it yet.
@@ -452,16 +448,15 @@ impl Patcher<'_> {
             }
         }
         // Changes reported below the old path before the move happened below the new one.
-        let prefix = format!("{}\\", from.to_lowercase());
+        let below_from = (format!("{}\\", from.to_lowercase()), String::new());
         let depth = components(from).count();
-        let (moved, rest): (Vec<_>, Vec<_>) =
-            std::mem::take(&mut self.deferred).into_iter().partition(|(d, _)| d.to_lowercase().starts_with(&prefix));
-        self.deferred = rest;
-        for (d, _) in &moved {
-            self.deferred_set.remove(d);
+        let moved: Vec<_> =
+            self.deferred.range(&below_from..).map(|(key, _)| key).take_while(|(lower, _)| lower.starts_with(&below_from.0)).cloned().collect();
+        for key in &moved {
+            self.deferred.remove(key);
         }
-        for (d, _) in moved {
-            let below: Vec<&str> = components(&d).skip(depth).collect();
+        for (_, d) in &moved {
+            let below: Vec<&str> = components(d).skip(depth).collect();
             self.refresh(&format!("{to}\\{}", below.join("\\")));
         }
     }

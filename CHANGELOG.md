@@ -26,6 +26,11 @@ All notable changes to this project are documented here. The format follows
 - The index cache format changed (equal names are now ordered by folder), so the first start
   after updating indexes every drive again.
 
+### Fixed
+
+- A drive whose changes held thousands of renames along with thousands of changes below deleted
+  folders stopped updating for minutes, as each rename looked through every waiting change.
+
 ## [0.1.0] - 2026-12-20
 
 ### Added
