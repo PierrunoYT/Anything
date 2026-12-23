@@ -38,7 +38,7 @@ indexing, the quick search bar, the notification area icon and Properties are no
   query as a regular expression). The same options are in the **Search** menu.
 - **Results** — Name, Path (containing folder), Size and Date Modified. Click a column header to
   sort; click it again to reverse. Folder sizes are the total size of everything inside them.
-  Hidden and system items are shown dimmed.
+  Hidden and system items (on Linux and macOS, names that start with a dot) are shown dimmed.
 - **Preview pane** (F2) — shows the selected item: text files with an editor, images, a hex dump
   for binary files, or a folder's contents. Drag its left edge to resize it.
 - **Status bar** — number of results, search time, and one indicator per drive:

@@ -38,6 +38,8 @@ All notable changes to this project are documented here. The format follows
   apart.
 - Unplugging or locking a drive during a folder scan replaced its complete index, and the cached
   one, by the part read so far. Such a scan now fails and the previous index stays.
+- Files and folders whose names start with a dot are shown dimmed on Linux and macOS, as hidden
+  items are on Windows.
 
 ### Security
 

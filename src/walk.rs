@@ -1,6 +1,6 @@
 //! Fallback indexer: a parallel directory walk (works without administrator rights).
 
-use crate::index::{ATTR_DIRECTORY, ATTR_REPARSE_POINT, NONE, Source, VolumeBuilder, VolumeIndex, thread_count, valid_name};
+use crate::index::{ATTR_DIRECTORY, ATTR_HIDDEN, ATTR_REPARSE_POINT, NONE, Source, VolumeBuilder, VolumeIndex, thread_count, valid_name};
 use crossbeam_channel::{RecvTimeoutError, Sender, bounded, unbounded};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -255,7 +255,11 @@ fn read_one_dir(
             shared.skipped.fetch_add(1, Ordering::Relaxed);
             continue;
         };
-        let (attrs, size, mtime) = attributes(&meta);
+        let (mut attrs, size, mtime) = attributes(&meta);
+        // Outside Windows a leading dot is what hides an item.
+        if cfg!(not(windows)) && name.starts_with('.') {
+            attrs |= ATTR_HIDDEN;
+        }
         let Some(idx) = next_entry_id(&shared.next_id) else {
             shared.out_of_ids.store(true, Ordering::Relaxed);
             break;
@@ -346,6 +350,20 @@ mod tests {
             assert_eq!(usable_name(OsStr::new(name)), None, "{name}");
         }
         assert_eq!(usable_name(OsStr::new("..x")), Some("..x"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dotfiles_are_hidden() {
+        let root = std::env::temp_dir().join(format!("anything-walk-dot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".config")).unwrap();
+        std::fs::write(root.join("a.txt"), "x").unwrap();
+        let zero = || AtomicUsize::new(0);
+        let v = walk_volume('/', &root, &zero(), &zero(), &zero(), &AtomicBool::new(false)).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        let hidden: Vec<&str> = v.by_name.iter().filter(|&&i| v.entry(i).attrs & ATTR_HIDDEN != 0).map(|&i| v.name(i)).collect();
+        assert_eq!(hidden, [".config"]);
     }
 
     #[test]
