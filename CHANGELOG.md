@@ -74,6 +74,10 @@ All notable changes to this project are documented here. The format follows
 - Windows: opening a folder or a file without an extension (`Invoices`) could start a program of
   the same name beside it (`Invoices.exe`). Open and Properties now always act on the selected
   item itself.
+- Linux: the `.deb` and `.rpm` packages needed glibc 2.43, so they did not install on Debian 13,
+  Ubuntu 24.04 or Fedora 43. They are now built on Ubuntu 22.04 and need glibc 2.35 or newer
+  (Ubuntu 22.04, Debian 12, Fedora 36, openSUSE Leap 15.6 or later). The release stops if the
+  program ever needs a newer one.
 
 ### Security
 

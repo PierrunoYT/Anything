@@ -101,9 +101,23 @@ jobs:
     name: Linux packages
     needs: version
     runs-on: ubuntu-latest
+    # A binary needs at least the glibc it was linked against, so it is built on the oldest
+    # distribution the packages support, not on the runner's own (new) Ubuntu.
+    container: ubuntu:22.04
+    env:
+      MAX_GLIBC: "2.35"
+    defaults:
+      run:
+        shell: bash
     steps:
+      # The image has none of these. Git and the certificates come first: checkout uses them.
+      - run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git curl ca-certificates build-essential \
+            pkg-config libwayland-dev libxkbcommon-dev
+        env:
+          DEBIAN_FRONTEND: noninteractive
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: sudo apt-get update && sudo apt-get install -y pkg-config libwayland-dev libxkbcommon-dev
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable branch
         with:
           toolchain: stable
@@ -111,6 +125,11 @@ jobs:
         with:
           tool: cargo-deb,cargo-generate-rpm
       - run: cargo build --locked --release
+      - name: Check the glibc version the binary needs
+        run: |
+          needed=$(objdump -T target/release/Anything | grep -oE 'GLIBC_[0-9.]+' | cut -d_ -f2 | sort -uV | tail -1)
+          echo "The binary needs glibc $needed (at most $MAX_GLIBC allowed)"
+          [ "$(printf '%s\n' "$needed" "$MAX_GLIBC" | sort -V | tail -1)" = "$MAX_GLIBC" ]
       - name: Build the .deb and .rpm packages
         run: |
           version="${{ needs.version.outputs.version }}"
