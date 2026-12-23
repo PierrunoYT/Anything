@@ -175,6 +175,11 @@ pub struct QuickBar {
     latest_generation: u64,
     needs_search: bool,
     searching: bool,
+    /// The query of the latest search.
+    submitted: String,
+    /// The query the rows answer. While it is the one typed, a search still running only repeats
+    /// it on a newer index, and the rows can be acted on.
+    answered: String,
     /// Snapshot the rows refer to.
     shown: Index,
     rows: Vec<Hit>,
@@ -216,6 +221,8 @@ impl QuickBar {
             latest_generation: 0,
             needs_search: false,
             searching: false,
+            submitted: String::new(),
+            answered: String::new(),
             shown: Index::default(),
             rows: Vec::new(),
             total: 0,
@@ -247,6 +254,7 @@ impl QuickBar {
         self.selected = 0;
         self.error = None;
         self.searching = false;
+        self.answered.clear();
         self.shown = Index::default();
         // Results of a search still running are dropped when they arrive.
         self.latest_generation = 0;
@@ -271,6 +279,11 @@ impl QuickBar {
         self.signals.closed();
     }
 
+    /// The full path of the selected row.
+    fn selected_path(&self) -> Option<String> {
+        self.rows.get(self.selected).map(|hit| self.shown.volume(hit.vol).full_path(hit.idx))
+    }
+
     fn poll(&mut self) {
         while let Ok(res) = self.searcher.results.try_recv() {
             if res.generation != self.latest_generation {
@@ -278,11 +291,17 @@ impl QuickBar {
             }
             self.searching = false;
             self.error = res.error;
+            // The same query on a newer index can put the selected item in another row: the
+            // selection follows it. The results of a new query start at the top.
+            let keep = if self.answered == self.submitted { self.selected_path() } else { None };
+            self.answered.clone_from(&self.submitted);
             if self.error.is_none() {
                 self.rows = res.top;
                 self.total = res.hits.len();
-                self.selected = 0;
                 self.shown = res.index;
+                self.selected = keep
+                    .and_then(|path| self.rows.iter().position(|hit| self.shown.volume(hit.vol).full_path(hit.idx) == path))
+                    .unwrap_or(0);
             } else {
                 // The rows belong to an older query; Enter must not open one of them while the
                 // footer reports an error for what is typed now.
@@ -297,6 +316,7 @@ impl QuickBar {
                 self.clear_results();
             } else {
                 self.searching = true;
+                self.submitted.clone_from(&self.query);
                 self.latest_generation =
                     self.searcher.submit(self.index.clone(), &self.query, SearchOptions::default(), Sort::default());
             }
@@ -385,8 +405,8 @@ impl QuickBar {
                 ctx.request_repaint_of(egui::ViewportId::ROOT);
                 self.close();
             }
-            // The rows are those of an older query until its search has answered.
-            Command::Activate(_) if self.searching || self.needs_search => {}
+            // The rows are those of an older query until the search for this one has answered.
+            Command::Activate(_) if self.answered != self.query => {}
             Command::Activate(action) => self.activate(action, ctx),
         }
     }
@@ -693,15 +713,14 @@ mod tests {
         bar.total = hits.len();
         bar.rows = hits;
         bar.query = "code".into();
+        bar.submitted = "code".into();
+        bar.answered = "code".into();
         bar.is_open = true;
         bar
     }
 
-    #[test]
-    fn a_query_error_drops_the_rows_of_the_previous_query() {
-        let mut bar = bar_showing_rows();
-        bar.query = "regex:(".into();
-        bar.needs_search = true;
+    /// Runs the bar's search and takes its answer.
+    fn finish_search(bar: &mut QuickBar) {
         let start = std::time::Instant::now();
         loop {
             bar.poll();
@@ -711,6 +730,14 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(10), "the search never answered");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn a_query_error_drops_the_rows_of_the_previous_query() {
+        let mut bar = bar_showing_rows();
+        bar.query = "regex:(".into();
+        bar.needs_search = true;
+        finish_search(&mut bar);
         assert!(bar.error.is_some());
         assert!(bar.rows.is_empty(), "Enter would open a result of the old query");
     }
@@ -719,16 +746,58 @@ mod tests {
     fn enter_waits_for_the_search_of_what_was_typed() {
         let ctx = egui::Context::default();
         let copy = Command::Activate(Activate::CopyPath);
+        let mut bar = bar_showing_rows();
+        bar.query = "code t".into();
+        bar.needs_search = true;
+        bar.run(copy, &ctx);
+        assert!(bar.is_open, "acted on rows of an older query, before its search started");
+        bar.poll();
+        bar.run(copy, &ctx);
+        assert!(bar.is_open, "acted on rows of an older query, during the search");
+        let mut bar = bar_showing_rows();
+        bar.run(copy, &ctx);
+        assert!(!bar.is_open, "the bar should act on rows that match the query");
+    }
+
+    /// Followed drives publish an index every few seconds. The search it repeats used to swallow
+    /// an Enter pressed meanwhile.
+    #[test]
+    fn enter_works_while_the_same_query_is_refreshed() {
+        let ctx = egui::Context::default();
         for (searching, needs_search) in [(true, false), (false, true)] {
             let mut bar = bar_showing_rows();
             bar.searching = searching;
             bar.needs_search = needs_search;
-            bar.run(copy, &ctx);
-            assert!(bar.is_open, "acted on rows of an older query (searching: {searching})");
+            bar.run(Command::Activate(Activate::CopyPath), &ctx);
+            assert!(!bar.is_open, "ignored during a refresh (searching: {searching})");
         }
+    }
+
+    /// The refreshed results used to select the first row, so Enter opened another item.
+    #[test]
+    fn a_refresh_keeps_the_selected_item() {
         let mut bar = bar_showing_rows();
-        bar.run(copy, &ctx);
-        assert!(!bar.is_open, "the bar should act on rows that match the query");
+        bar.selected = 1;
+        assert!(bar.selected_path().is_some_and(|p| p.ends_with("code.txt")));
+
+        bar.set_index(index(&[("code.lnk", 0), ("code.exe", 0), ("code.txt", 0)]).0);
+        finish_search(&mut bar);
+        assert_eq!(bar.selected, 2);
+        assert!(bar.selected_path().is_some_and(|p| p.ends_with("code.txt")));
+
+        bar.set_index(index(&[("code.lnk", 0), ("code.exe", 0)]).0);
+        finish_search(&mut bar);
+        assert_eq!(bar.selected, 0, "the selected item is gone");
+    }
+
+    #[test]
+    fn a_new_query_starts_at_the_first_row() {
+        let mut bar = bar_showing_rows();
+        bar.selected = 1;
+        bar.query = "cod".into();
+        bar.needs_search = true;
+        finish_search(&mut bar);
+        assert_eq!((bar.rows.len(), bar.selected), (2, 0));
     }
 
     /// Alt+F4 in the frame the hotkey reopens the bar: the bar ends up open, so the next press

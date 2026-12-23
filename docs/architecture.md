@@ -358,9 +358,10 @@ thread to remove its tray icon, after the window has closed.
 
 Key presses are read before the text box takes the frame's typing but run after it (`read_keys`,
 then `run`), so a key pressed in the same frame as a character sees the new query. A click on a row
-goes through `run` too. Open, Show in folder and Copy path are ignored while the bar is searching or
-about to (`searching` or `needs_search`), because the rows are those of an older query until the
-searcher answers; a query error clears them.
+goes through `run` too. Open, Show in folder and Copy path are ignored while the rows answer an
+older query than the one typed (`answered`); a query error clears them. A search that repeats the
+query on a newer index snapshot does not block them, and its results keep the selected item by full
+path. The main window tells the two apart the same way.
 
 Ranking runs on the bar searcher's thread. It looks at no more than the first 500,000 hits and keeps
 the best few, comparing how the name matches the first plain search term or quoted phrase, then

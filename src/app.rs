@@ -43,6 +43,14 @@ const PREVIEW_TEXT_ID: &str = "preview_text";
 /// an edit session starts, so Undo never brings back another file's or an earlier session's text.
 const PREVIEW_EDIT_ID: &str = "preview_edit";
 
+/// What a search looks for, and the order of its results.
+#[derive(Clone, PartialEq)]
+struct Searched {
+    query: String,
+    options: SearchOptions,
+    sort: Sort,
+}
+
 enum Pending {
     /// The item to select, by lower-case name and full path: rows move when the index updates.
     Select { lower_name: String, path: String },
@@ -194,8 +202,11 @@ pub struct AnythingApp {
     /// The user's own options while the default ones of a query from the bar stand in for them.
     options_before_bar: Option<SearchOptions>,
     sort: Sort,
-    /// The order `hits` are in, which `sort` gets ahead of while a search runs.
-    shown_sort: Sort,
+    /// The latest search.
+    submitted: Searched,
+    /// The search `hits` answer, with the order they are in. While it is the one the window asks
+    /// for, a search still running only repeats it on a newer index, and the rows can be acted on.
+    answered: Searched,
     needs_search: bool,
     /// The window is shown (not hidden in the notification area or minimized). Searches wait
     /// until it is: a drive followed live publishes a new index every few seconds, and searching
@@ -316,6 +327,7 @@ impl AnythingApp {
             shell_errors.0.clone(),
         )));
 
+        let nothing_searched = Searched { query: String::new(), options, sort };
         let mut app = AnythingApp {
             indexer,
             searcher,
@@ -325,7 +337,8 @@ impl AnythingApp {
             options,
             options_before_bar: None,
             sort,
-            shown_sort: sort,
+            submitted: nothing_searched.clone(),
+            answered: nothing_searched,
             needs_search: true,
             window_visible: true,
             latest_generation: 0,
@@ -598,7 +611,7 @@ impl AnythingApp {
             self.search_time = res.elapsed;
             self.hits = res.hits;
             self.shown = res.index;
-            self.shown_sort = res.sort;
+            self.answered = self.submitted.clone();
             self.restore_selection(res.sort);
         }
 
@@ -615,6 +628,7 @@ impl AnythingApp {
         if self.needs_search && self.window_visible {
             self.needs_search = false;
             self.searching = true;
+            self.submitted = Searched { query: self.query.clone(), options: self.options, sort: self.sort };
             self.latest_generation = self.searcher.submit(self.index.clone(), &self.query, self.options, self.sort);
         }
     }
@@ -684,7 +698,7 @@ impl AnythingApp {
 
     /// Selects the item a pending selection named, wherever the latest results put it.
     fn select_pending(&mut self, lower_name: &str, path: &str) {
-        if let Some(row) = find_row(&self.shown, &self.hits, self.shown_sort, lower_name, path) {
+        if let Some(row) = find_row(&self.shown, &self.hits, self.answered.sort, lower_name, path) {
             self.select(row);
         }
     }
@@ -1096,11 +1110,19 @@ impl AnythingApp {
         action
     }
 
-    /// Runs a row action from the keyboard, unless the rows shown are not those of the query in
-    /// the box: typed in this same frame, still being searched, or invalid (an invalid query
-    /// keeps the previous results visible). Acting then would open a result of another query.
+    /// The rows shown answer the query in the box, though perhaps on an older index. They do not
+    /// if it was typed in this same frame, is still being searched for the first time, or is
+    /// invalid (an invalid query keeps the previous results visible).
+    fn rows_answer_query(&self) -> bool {
+        let Searched { query, options, sort } = &self.answered;
+        *query == self.query && *options == self.options && *sort == self.sort
+    }
+
+    /// Runs a row action from the keyboard, unless the rows shown are those of another query.
+    /// A search that only repeats this one on a newer index does not get in the way: a drive
+    /// followed live causes one every few seconds.
     fn run_key_action(&mut self, a: RowAction, ctx: &egui::Context) {
-        if self.searching || self.needs_search || self.search_error.is_some() {
+        if !self.rows_answer_query() {
             return;
         }
         if self.selected.is_none() && !self.hits.is_empty() && matches!(a, RowAction::Open) {

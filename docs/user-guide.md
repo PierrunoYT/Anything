@@ -76,7 +76,9 @@ the main window's status bar says why.
 The rows on screen can still belong to the previous keystroke while a search runs. `Enter`, a
 click, `Ctrl+Enter` and `Ctrl+Shift+C` do nothing until the results for what you typed have
 arrived, so they never act on an older result; try again once the footer shows the results. When
-the query is invalid, the old rows are cleared and the footer shows the error.
+files change on a drive meanwhile, the results update by themselves: the selection stays on its
+item, and the keys keep working. When the query is invalid, the old rows are cleared and the
+footer shows the error.
 
 While quick search is on, Anything keeps running in the notification area: closing the window only
 hides it, and the indexes stay in memory. Click the icon or start Anything again to bring the

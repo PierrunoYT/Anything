@@ -113,6 +113,10 @@ All notable changes to this project are documented here. The format follows
 - Files whose names store an accented letter as two characters, as names made on a Mac often do,
   are found by typing the letter: `übung` missed such a file before. Names are still shown, and
   files opened, exactly as they are on the disk.
+- Quick search and the main window: files changing on a drive while results were open could make
+  `Enter`, `Ctrl+Enter` or `Ctrl+Shift+C` act on the wrong item or do nothing. The updated
+  results reset the quick search selection to the first row, and a key pressed during the update
+  was dropped. The selection now stays on its item, and the keys work during an update.
 
 ### Security
 
