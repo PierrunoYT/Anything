@@ -71,10 +71,8 @@ def pack_tree() -> Path:
 def create(daytona: Daytona, platform: str, macos_region: str | None):
     labels = {"project": "anything", "purpose": "ci"}
     if platform == "linux":
-        sandbox = daytona.v2.create_from_build(LINUX_IMAGE, labels=labels, resources=LINUX_RESOURCES)
-    else:
-        sandbox = daytona.v2.create_macos("base-macos", region=macos_region, labels=labels)
-    return sandbox.wait(timeout=START_TIMEOUT)
+        return daytona.v2.create_from_build(LINUX_IMAGE, labels=labels, resources=LINUX_RESOURCES)
+    return daytona.v2.create_macos("base-macos", region=macos_region, labels=labels)
 
 
 def run(sandbox, script: str, cwd: str, label: str) -> int:
@@ -106,7 +104,9 @@ def check(
     sandbox = None
     try:
         print(f"[{platform}] creating sandbox", flush=True)
+        # Assigned before waiting, so a sandbox that never starts is deleted below as well.
         sandbox = create(daytona, platform, macos_region)
+        sandbox.wait(timeout=START_TIMEOUT)
         print(f"[{platform}] sandbox {sandbox.id} is {sandbox.state}", flush=True)
         home = sandbox.exec('printf %s "$HOME"').stdout
         sandbox.fs.upload_file(tarball, f"{home}/anything.tar.gz")
@@ -122,7 +122,10 @@ def check(
             if keep:
                 print(f"[{platform}] kept sandbox {sandbox.id}", flush=True)
             else:
-                sandbox.delete()
+                try:
+                    sandbox.delete()
+                except Exception as error:  # still running and billed: say which one
+                    print(f"[{platform}] could not delete sandbox {sandbox.id}: {error!r}", flush=True)
 
 
 def main() -> int:

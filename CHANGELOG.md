@@ -81,6 +81,8 @@ All notable changes to this project are documented here. The format follows
 - openSUSE: the `.rpm` package required a package named `libxkbcommon`, which openSUSE does not
   have, so it could not be installed. It now requires the library itself, whatever the package is
   called.
+- Development: `tools/daytona/ci.py` left a sandbox running when it did not start in time. It is
+  now deleted, and a sandbox that cannot be deleted is named.
 
 ### Security
 
