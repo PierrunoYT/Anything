@@ -778,6 +778,28 @@ fn create_private_dir(dir: &Path) -> io::Result<()> {
     }
 }
 
+/// Makes the data folder of an earlier version private like a new one ([`create_private_dir`]):
+/// 0.1.0 created it readable by every user. Nobody else can reach what is below it then.
+#[cfg(unix)]
+pub fn restrict_data_dir() -> io::Result<()> {
+    restrict_dir(&data_dir())
+}
+
+/// Takes the access of other users to `dir` away. A missing folder is fine, and so is a link:
+/// Anything does not use one ([`ensure_own_dir`]).
+#[cfg(unix)]
+fn restrict_dir(dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = match fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        meta => meta?,
+    };
+    if meta.is_dir() && meta.permissions().mode() & 0o077 != 0 {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
 fn is_reparse_point(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
@@ -1441,6 +1463,27 @@ pub mod tests {
         fs::remove_dir_all(&base).unwrap();
         remove_own_dir_in(&base.join("index"), &base).unwrap();
         assert!(!base.exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 0.1.0 left the data folder open to every user; a link's target is not Anything's to change.
+    #[cfg(unix)]
+    #[test]
+    fn an_open_data_folder_is_made_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let dir = cache_dir("restrict");
+        let (open, target, link) = (dir.join("open"), dir.join("target"), dir.join("link"));
+        for d in [&open, &target] {
+            fs::create_dir_all(d).unwrap();
+            fs::set_permissions(d, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        for d in [&open, &link, &dir.join("missing")] {
+            restrict_dir(d).unwrap();
+        }
+        assert_eq!((mode(&open), mode(&target)), (0o700, 0o755));
+        assert!(!dir.join("missing").exists());
         fs::remove_dir_all(&dir).unwrap();
     }
 

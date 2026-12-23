@@ -33,6 +33,11 @@ fn main() -> eframe::Result {
         return Ok(());
     }
 
+    #[cfg(unix)]
+    if let Err(e) = index::restrict_data_dir() {
+        eprintln!("Other users may be able to read {}: {e}", index::data_dir().display());
+    }
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Anything")

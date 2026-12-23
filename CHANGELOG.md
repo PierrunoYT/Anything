@@ -178,6 +178,8 @@ All notable changes to this project are documented here. The format follows
 - Linux and macOS: other users of the computer could read the backup copy Anything makes of a file
   while saving it, even when the file itself was private. New backup copies and Anything's own
   new folders are now accessible to your user only.
+- Linux and macOS: the folder 0.1.0 created for its indexes and backup copies stayed readable by
+  other users of the computer. It is made accessible to your user only when Anything starts.
 
 ## [0.1.0] - 2026-12-20
 
