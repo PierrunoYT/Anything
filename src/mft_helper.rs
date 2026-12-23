@@ -122,14 +122,7 @@ fn serve(conn: &mut (impl Read + Write + Pending), read_volume: &ReadVolume) -> 
             Ok(job.join())
         })?;
         match result {
-            Ok(Ok(v)) => {
-                // Streamed: a serialized copy next to `v` doubled the helper's peak memory.
-                conn.write_all(b"D")?;
-                conn.write_all(&v.serialized_len().to_le_bytes())?;
-                let mut w = io::BufWriter::with_capacity(1 << 20, &mut *conn);
-                v.serialize(&mut w)?;
-                w.flush()?;
-            }
+            Ok(Ok(v)) => send_index(conn, &v, MAX_INDEX_BYTES)?,
             Ok(Err(e)) => send_error(conn, &e.to_string())?,
             Err(_) => send_error(conn, "the NTFS reader panicked")?,
         }
@@ -156,6 +149,21 @@ fn send_progress(conn: &mut impl Write, progress: &AtomicUsize, total: &AtomicUs
     conn.write_all(&(progress.load(Ordering::Relaxed) as u64).to_le_bytes())?;
     conn.write_all(&(total.load(Ordering::Relaxed) as u64).to_le_bytes())?;
     conn.flush()
+}
+
+/// Sends `v`, or an error for this drive when it is over `limit` bytes. The window stops using a
+/// helper that sends more than that, which would end fast indexing for every other drive too.
+fn send_index(conn: &mut impl Write, v: &VolumeIndex, limit: u64) -> io::Result<()> {
+    let len = v.serialized_len();
+    if len > limit {
+        return send_error(conn, "the drive's index is over 4 GiB, more than the NTFS helper can send");
+    }
+    conn.write_all(b"D")?;
+    conn.write_all(&len.to_le_bytes())?;
+    // Streamed: a serialized copy next to `v` doubled the helper's peak memory.
+    let mut w = io::BufWriter::with_capacity(1 << 20, conn);
+    v.serialize(&mut w)?;
+    w.flush()
 }
 
 fn send_error(conn: &mut impl Write, message: &str) -> io::Result<()> {
@@ -619,6 +627,38 @@ mod tests {
 
         drop(window);
         helper.join().unwrap().unwrap();
+    }
+
+    /// The helper's messages, as the window reads them; what the window sends is dropped.
+    struct Messages(io::Cursor<Vec<u8>>);
+
+    impl Read for Messages {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.0.read(buf)
+        }
+    }
+
+    impl Write for Messages {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// An index too big to send is an error for its drive, and the next drive's answer follows
+    /// right behind it. The window refused it halfway, which retired the helper for all drives.
+    #[test]
+    fn an_oversized_index_fails_only_its_drive() {
+        let len = sample().serialized_len();
+        let mut sent = Vec::new();
+        send_index(&mut sent, &sample(), len - 1).unwrap();
+        send_index(&mut sent, &sample(), len).unwrap();
+        let mut conn = Messages(io::Cursor::new(sent));
+        let mut ask = |letter| request(&mut conn, letter, &AtomicUsize::new(0), &AtomicUsize::new(0), &GO, IDLE_TIMEOUT).unwrap();
+        assert!(matches!(ask('D'), Reply::Failed(m) if m.contains("over 4 GiB")));
+        assert!(matches!(ask('C'), Reply::Index(data) if data.len() as u64 == len));
     }
 
     /// A job cancelled while it waited for the pipe does not ask the helper to read the drive.

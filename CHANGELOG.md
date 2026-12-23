@@ -55,6 +55,8 @@ All notable changes to this project are documented here. The format follows
 - Fast NTFS indexing: when the memory runs out while the index is put together, the drive is
   indexed with the folder scan instead of the program or its helper crashing. The data read from
   the drive is also freed before the index is sorted, which lowers the peak memory use.
+- Fast NTFS indexing: a drive whose index is over 4 GiB no longer turns fast indexing off for
+  every drive; only that drive is indexed with the folder scan.
 
 ### Security
 

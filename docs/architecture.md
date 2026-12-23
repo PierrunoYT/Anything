@@ -215,8 +215,9 @@ Folder sizes are the sum of all files below them, propagated up the parent chain
     helper it started; any other client is disconnected and the window keeps waiting. Both sides
     wait up to the same 60 seconds: the helper retries a busy pipe as long as the window waits.
   - **Serve.** It answers one request at a time ("index drive X") with progress messages and
-    the index in the cache format. It writes no files, reads no settings, starts nothing, and
-    exits when the pipe closes. A progress message that cannot be sent cancels the read in
+    the index in the cache format, or with an error, also when the index is over the 4 GiB the
+    window accepts (that drive then gets the folder scan and the helper stays in use). It writes
+    no files, reads no settings, starts nothing, and exits when the pipe closes. A progress message that cannot be sent cancels the read in
     progress. So does a `C` from the window, which it sends after the next progress message once
     the drive's job is cancelled (superseded); the helper checks for it with `PeekNamedPipe`
     between progress messages, answers with an error, and skips a `C` that arrives after its reply.
