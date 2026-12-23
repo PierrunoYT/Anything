@@ -124,6 +124,9 @@ All notable changes to this project are documented here. The format follows
 - Signing out of Windows or shutting it down discarded unsaved changes in the inline editor
   without asking. Anything now holds it up, shows its window (also from the notification area)
   and asks whether to save them.
+- macOS: `Cmd+Q` quit without asking about unsaved changes in the inline editor. It now asks,
+  like closing the window. The system menu that quit the app directly is gone, and `Cmd+H` with
+  it.
 
 ### Security
 

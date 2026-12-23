@@ -55,6 +55,10 @@ windows-sys = { version = "0.101", features = [
 [target.'cfg(not(windows))'.dependencies]
 libc = "0.2"
 
+# `eframe`'s window library, only for the macOS setting that turns off its default menu (`main`).
+[target.'cfg(target_os = "macos")'.dependencies]
+winit = { version = "0.30", default-features = false }
+
 # Linux installers, built by .github/workflows/release.yml with cargo-deb and cargo-generate-rpm.
 # The binary is installed as `anything`, the usual lower-case command name.
 [package.metadata.deb]

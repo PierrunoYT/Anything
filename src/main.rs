@@ -40,6 +40,13 @@ fn main() -> eframe::Result {
             .with_min_inner_size([640.0, 400.0])
             .with_icon(app_icon()),
         persist_window: true,
+        // The menu winit adds has a Quit item that ends the process on Cmd+Q without asking about
+        // unsaved edits. Without it the key reaches the window, and the app quits properly.
+        #[cfg(target_os = "macos")]
+        event_loop_builder: Some(Box::new(|builder| {
+            use winit::platform::macos::EventLoopBuilderExtMacOS;
+            builder.with_default_menu(false);
+        })),
         ..Default::default()
     };
     let result = eframe::run_native(

@@ -191,6 +191,7 @@ dependencies = [
  "regex",
  "unicode-normalization",
  "windows-sys 0.101.0",
+ "winit",
  "winresource",
 ]
 

@@ -2108,6 +2108,10 @@ impl eframe::App for AnythingApp {
         if self.background.is_some() {
             quick_bar::register(&ctx, &self.quick_bar);
         }
+        // Whatever has the focus and also with a dialog open, like the menu item it replaces.
+        if cfg!(target_os = "macos") && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Q)) {
+            self.quit(&ctx);
+        }
         let key_action =
             if self.pending.is_none() && self.editor_confirm.is_none() && !self.close_notice { self.handle_keys(&ctx) } else { None };
         self.poll();

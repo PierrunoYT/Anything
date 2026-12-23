@@ -30,7 +30,8 @@ application, **Show in folder** selects the item in the Finder, and the default 
 the default text editor (`open -t`) unless `ANYTHING_EDITOR` (or the setting) names another.
 Folders that macOS privacy protection guards (such as Mail or Messages data) are only indexed when
 Anything has Full Disk Access; otherwise they count as items that could not be read. Fast NTFS
-indexing, the quick search bar, the notification area icon and Properties are not shown.
+indexing, the quick search bar, the notification area icon and Properties are not shown. `Cmd+Q`
+quits, asking first about unsaved edits; **Quit** in the Dock's menu does not ask.
 
 ## Window
 
