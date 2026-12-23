@@ -59,6 +59,52 @@ RECONNECT_DELAY = 5
 LINUX_RESOURCES = Resources(cpu=2, cpu_max=2, memory=8, memory_max=8, disk=20, disk_max=20)
 
 
+class Sandboxes:
+    """The sandboxes in use. Each is deleted (or kept, with `--keep`) once: by the thread that
+    runs its checks, or on Ctrl+C by the main thread, which also ends what that thread waits for.
+    """
+
+    def __init__(self, keep: bool) -> None:
+        self.keep = keep
+        self.stopping = threading.Event()
+        self._lock = threading.Lock()
+        self._running: dict[str, object] = {}
+
+    def add(self, platform: str, sandbox) -> None:
+        with self._lock:
+            self._running[platform] = sandbox
+
+    def release(self, platform: str) -> bool:
+        """Delete or keep the platform's sandbox. False if there is none, or not any more."""
+        with self._lock:
+            sandbox = self._running.pop(platform, None)
+        if sandbox is None:
+            return False
+        if self.keep:
+            print(f"[{platform}] kept sandbox {sandbox.id}", flush=True)
+            return True
+        try:
+            sandbox.delete()
+        except Exception as error:  # still running and billed: say which one
+            print(f"[{platform}] could not delete sandbox {sandbox.id}: {error!r}", flush=True)
+        return True
+
+    def stop(self, threads: dict[str, threading.Thread]) -> None:
+        """Release every sandbox, also one that is still being created, and end the checks."""
+        self.stopping.set()
+        # Without a sandbox, a thread is still creating it, or is deleting it already.
+        busy = [thread for platform, thread in threads.items() if not self.release(platform)]
+        wait_for(busy, START_TIMEOUT)
+
+
+def wait_for(threads: list[threading.Thread], timeout: float = float("inf")) -> None:
+    """Join `threads`. In short steps, as Windows does not deliver Ctrl+C during a join."""
+    end = time.monotonic() + timeout
+    while any(t.is_alive() for t in threads) and time.monotonic() < end:
+        for t in threads:
+            t.join(0.2)
+
+
 def pack_tree() -> Path:
     """Tar the working tree as git sees it, skipping ignored files such as target/."""
     names = subprocess.run(
@@ -81,7 +127,7 @@ def create(daytona: Daytona, platform: str, macos_region: str | None):
     return daytona.v2.create_macos("base-macos", region=macos_region, labels=labels)
 
 
-def run(sandbox, script: str, cwd: str, label: str) -> int:
+def run(sandbox, script: str, cwd: str, label: str, stopping: threading.Event) -> int:
     """Run `script` under bash, print its output line by line with `label`, return its exit code."""
     handle = sandbox.process.start(f"set -eu\n{script}", cwd=cwd, shell="bash")
     cursor, partial, result, drops = None, "", None, 0
@@ -99,22 +145,29 @@ def run(sandbox, script: str, cwd: str, label: str) -> int:
                 result = handle.wait()
         except DaytonaConnectionError:  # not Python's own ConnectionError
             drops += 1
-            if drops > RECONNECTS:
+            # The pause ends early on Ctrl+C; otherwise resume from the last cursor.
+            if drops > RECONNECTS or stopping.wait(RECONNECT_DELAY):
                 raise
-            time.sleep(RECONNECT_DELAY)  # then resume from the last cursor
     if partial:
         print(f"[{label}] {partial}", flush=True)
     return -1 if result.exit_code is None else result.exit_code  # None: ended by a signal
 
 
 def check(
-    daytona: Daytona, platform: str, macos_region: str | None, tarball: Path, keep: bool, results: dict
+    daytona: Daytona,
+    platform: str,
+    macos_region: str | None,
+    tarball: Path,
+    sandboxes: Sandboxes,
+    results: dict,
 ) -> None:
-    sandbox = None
     try:
         print(f"[{platform}] creating sandbox", flush=True)
-        # Assigned before waiting, so a sandbox that never starts is deleted below as well.
+        # Added before waiting, so a sandbox that never starts is deleted below as well.
         sandbox = create(daytona, platform, macos_region)
+        sandboxes.add(platform, sandbox)
+        if sandboxes.stopping.is_set():
+            return
         sandbox.wait(timeout=START_TIMEOUT)
         print(f"[{platform}] sandbox {sandbox.id} is {sandbox.state}", flush=True)
         home = sandbox.exec('printf %s "$HOME"').stdout
@@ -122,19 +175,14 @@ def check(
         workdir = f"{home}/anything"
         unpack = f"rm -rf {workdir} && mkdir {workdir} && tar -xzf {home}/anything.tar.gz -C {workdir}"
         setup = MACOS_SETUP if platform == "macos" else ""
-        results[platform] = run(sandbox, f"{unpack}\n{setup}\ncd {workdir}\n{CHECKS}", home, platform)
+        script = f"{unpack}\n{setup}\ncd {workdir}\n{CHECKS}"
+        results[platform] = run(sandbox, script, home, platform, sandboxes.stopping)
     except Exception as error:  # report per platform; the other one keeps running
-        print(f"[{platform}] failed: {error!r}", flush=True)
+        if not sandboxes.stopping.is_set():
+            print(f"[{platform}] failed: {error!r}", flush=True)
         results[platform] = -1
     finally:
-        if sandbox is not None:
-            if keep:
-                print(f"[{platform}] kept sandbox {sandbox.id}", flush=True)
-            else:
-                try:
-                    sandbox.delete()
-                except Exception as error:  # still running and billed: say which one
-                    print(f"[{platform}] could not delete sandbox {sandbox.id}: {error!r}", flush=True)
+        sandboxes.release(platform)
 
 
 def main() -> int:
@@ -151,18 +199,26 @@ def main() -> int:
 
     tarball = pack_tree()
     results: dict[str, int] = {}
+    sandboxes = Sandboxes(args.keep)
     try:
         with Daytona() as daytona:
-            threads = [
-                threading.Thread(
-                    target=check, args=(daytona, p, args.macos_region, tarball, args.keep, results)
+            # Daemons: after Ctrl+C, one that is stuck must not keep the program running.
+            threads = {
+                p: threading.Thread(
+                    target=check,
+                    args=(daytona, p, args.macos_region, tarball, sandboxes, results),
+                    daemon=True,
                 )
                 for p in dict.fromkeys(args.platforms)
-            ]
-            for t in threads:
-                t.start()
-            for t in threads:
-                t.join()
+            }
+            try:
+                for t in threads.values():
+                    t.start()
+                wait_for(list(threads.values()))
+            except KeyboardInterrupt:
+                print("Stopping; Ctrl+C again may leave sandboxes running.", flush=True)
+                sandboxes.stop(threads)
+                return 130
     finally:
         tarball.unlink()
 
