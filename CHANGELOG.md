@@ -145,6 +145,9 @@ All notable changes to this project are documented here. The format follows
 - `Enter` opened the first result when the selected file had just been deleted, renamed or moved.
   It now opens nothing and says that the item is no longer in the results; select another one or
   change the query to go on.
+- Messages in the status bar that came while the window was hidden or minimized, such as why
+  quick search could not open a file, had expired by the time it was shown. Their six seconds now
+  start when the window shows them.
 
 ### Security
 

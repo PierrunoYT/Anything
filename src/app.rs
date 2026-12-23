@@ -37,7 +37,7 @@ const KEY_HOTKEY: &str = "quick_search_hotkey";
 const KEY_CLOSE_NOTICE_SHOWN: &str = "close_notice_shown";
 /// Upper end of the "re-index when older than" setting: one week.
 const MAX_AGE_LIMIT_MINUTES: u64 = 10_080;
-/// How long a status message stays in the status bar.
+/// How long a status message stays in the status bar, once it can be seen there.
 const STATUS_DURATION: Duration = Duration::from_secs(6);
 /// The text fields the result keys (arrows, Enter, F4 …) keep working in: the search box and the
 /// read-only preview text. Any other focused text field gets those keys itself.
@@ -353,8 +353,9 @@ pub struct AnythingApp {
     focus_search: bool,
     /// The text field that had the focus and gets the keys itself, at the end of the last pass.
     was_typing_in: Option<egui::Id>,
-    status: Option<(String, Instant)>,
-    /// Wakes the window when the status text expires.
+    /// The status message, and since when it has been on screen.
+    status: Option<(String, Option<Instant>)>,
+    /// Wakes the window to show a status message.
     egui_ctx: egui::Context,
     /// The edit session whose state the inline editor holds ([`Preview::edit_session`]).
     editor_session: u64,
@@ -679,9 +680,8 @@ impl AnythingApp {
     }
 
     fn set_status(&mut self, msg: impl Into<String>) {
-        self.status = Some((msg.into(), Instant::now()));
-        // An idle window paints nothing on its own, and the text would stay up for good.
-        self.egui_ctx.request_repaint_after(STATUS_DURATION);
+        self.status = Some((msg.into(), None));
+        self.egui_ctx.request_repaint();
     }
 
     fn max_age(&self) -> Duration {
@@ -1366,14 +1366,17 @@ impl AnythingApp {
             } else if !self.hits.is_empty() || !self.query.is_empty() {
                 ui.weak(format!("{:.0} ms", self.search_time.as_secs_f64() * 1000.0));
             }
-            if let Some((msg, at)) = &self.status
-                && let Some(left) = STATUS_DURATION.checked_sub(at.elapsed()).filter(|d| !d.is_zero())
-            {
-                ui.separator();
-                ui.label(RichText::new(msg).color(ui.visuals().warn_fg_color));
-                // A repaint that came a little early would otherwise leave the message showing
-                // until the next input.
-                ui.ctx().request_repaint_after(left);
+            if let Some((msg, since)) = &mut self.status {
+                // This also runs for a hidden window, while the quick search bar shows: the
+                // message's time only starts when the user can read it.
+                let shown_for = if self.window_visible { since.get_or_insert_with(Instant::now).elapsed() } else { Duration::ZERO };
+                if let Some(left) = STATUS_DURATION.checked_sub(shown_for).filter(|d| !d.is_zero()) {
+                    ui.separator();
+                    ui.label(RichText::new(msg.as_str()).color(ui.visuals().warn_fg_color));
+                    // An idle window paints nothing on its own, and the text would stay up for
+                    // good. Asked for on every pass, as a repaint can come a little early.
+                    ui.ctx().request_repaint_after(left);
+                }
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2351,6 +2354,25 @@ mod tests {
         search(&mut app);
         assert_eq!(app.selected_row, None);
         assert!(!app.selection_lost);
+    }
+
+    /// A failure to open a result from quick search is reported in the main window, which is often
+    /// hidden then: the message had expired by the time the window was shown.
+    #[test]
+    fn a_status_message_waits_for_a_window_to_show_it() {
+        let ctx = egui::Context::default();
+        let mut app = app_showing(&[], "");
+        app.set_status("Failed");
+        let since = |app: &mut AnythingApp, visible| {
+            app.window_visible = visible;
+            let mut output = ctx.run_ui(Default::default(), |ui| app.status_bar(ui, &ctx));
+            output.textures_delta.clear();
+            app.status.as_ref().and_then(|(_, since)| *since)
+        };
+        assert_eq!(since(&mut app, false), None);
+        let first_shown = since(&mut app, true);
+        assert!(first_shown.is_some());
+        assert_eq!(since(&mut app, true), first_shown);
     }
 
     /// F5 compared only the letters, so the old disk's files stayed in the results and its status
