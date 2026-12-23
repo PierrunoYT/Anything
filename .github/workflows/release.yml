@@ -171,4 +171,9 @@ jobs:
       - name: Create the GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/* --title "Anything $GITHUB_REF_NAME" --notes-file notes.md --verify-tag
+        run: |
+          # A SemVer pre-release (v1.0.0-rc.1) must not become the latest release.
+          flags=()
+          case "$GITHUB_REF_NAME" in *-*) flags+=(--prerelease) ;; esac
+          gh release create "$GITHUB_REF_NAME" dist/* --title "Anything $GITHUB_REF_NAME" \
+            --notes-file notes.md --verify-tag "${flags[@]}"

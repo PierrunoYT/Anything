@@ -177,7 +177,8 @@ Versions follow [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html)
 
 The tag starts [`.github/workflows/release.yml`](.github/workflows/release.yml), which checks the
 tag matches `Cargo.toml`, builds the installers, and publishes a GitHub Release with them,
-`SHA256SUMS`, and the changelog section as its notes. The installer sources are in `packaging/`
+`SHA256SUMS`, and the changelog section as its notes. A version with a `-` (`1.0.0-rc.1`) is
+published as a pre-release, not as the latest release. The installer sources are in `packaging/`
 (Inno Setup script, macOS `Info.plist`, Linux `.desktop` file) and `Cargo.toml`
 (`[package.metadata.deb]`, `[package.metadata.generate-rpm]`). Running the workflow by hand
 (**Actions → Release → Run workflow**) builds the installers as artifacts without publishing.

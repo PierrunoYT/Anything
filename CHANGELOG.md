@@ -91,6 +91,8 @@ All notable changes to this project are documented here. The format follows
   covers Windows, Linux and macOS.
 - Development: running the release workflow by hand on a tag published a release. A manual run now
   only builds the installers, as documented.
+- Development: a pre-release version such as `1.0.0-rc.1` would have been published as the latest
+  release. It is now marked as a pre-release.
 
 ### Security
 
