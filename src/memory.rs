@@ -130,6 +130,16 @@ pub fn refill() -> bool {
     ALLOC.refill()
 }
 
+/// Gets the memory for 1 MiB of the calling thread's stack now, for the window's thread, which
+/// calls deep into `egui` and the graphics driver. Windows otherwise gets it as the stack grows,
+/// and ends the process when there is none; the 256 KiB `build.rs` sets for every thread are too
+/// little here.
+#[inline(never)]
+pub fn commit_stack() {
+    // Such a big frame has every page of it touched on entry; pages stay once they are there.
+    std::hint::black_box(&mut [0u8; 1 << 20]);
+}
+
 /// Whether the reserve was needed and there has not been the memory to set it aside again.
 pub fn is_low() -> bool {
     ALLOC.is_empty()

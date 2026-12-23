@@ -71,6 +71,8 @@ All notable changes to this project are documented here. The format follows
 - When the computer is almost out of memory, Anything no longer ends as soon as any small part of it
   asks for more. It keeps 32 MB aside for that, then waits up to ten seconds for memory to be freed,
   and shows "Low memory" in the status bar meanwhile.
+- Windows: without any memory left, Anything could still end with a "stack overflow", as Windows
+  gets the memory of a thread's stack only when it is used. Threads now have it from the start.
 - When the system refused to start another thread, as it does without memory, a drive could stay on
   "indexing" for good, or the NTFS helper ended. The drive is now scanned without that thread, or
   with the folder scan.

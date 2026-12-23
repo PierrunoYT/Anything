@@ -341,7 +341,9 @@ seconds, while the scan or search that used up the memory fails and frees its ow
 the process end. Bigger allocations fail at once on other threads, as the code of the big tables
 handles that, but get the same treatment on the UI thread and while an image is decoded
 (`memory::patiently`). `App::logic` sets the reserve aside again once there is memory for it; until
-then the status bar shows "Low memory".
+then the status bar shows "Low memory". On Windows a stack that cannot grow ends the process as
+well, so `build.rs` has the linker commit the first 256 KiB of every thread's stack, and the UI
+thread commits 1 MiB when it starts.
 
 ## Quick search and running in the background
 

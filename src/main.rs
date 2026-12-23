@@ -40,6 +40,10 @@ fn main() -> eframe::Result {
         eprintln!("Other users may be able to read {}: {e}", index::data_dir().display());
     }
 
+    if cfg!(windows) {
+        memory::commit_stack();
+    }
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Anything")
