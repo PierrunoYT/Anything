@@ -70,8 +70,10 @@ Folder sizes are the sum of all files below them, propagated up the parent chain
 
   When `$MFT` is fragmented enough, record 0 holds only the first piece of its run list, and an
   `$ATTRIBUTE_LIST` (resident or not) names every piece by starting VCN and the extension record
-  holding it. A stored list is read only up to its declared size (at most 16 MB). Those records
-  are read through the runs decoded so far. A piece that is missing,
+  holding it. A stored list is read only up to its declared size (at most 256 KiB, NTFS's own
+  limit). Those records
+  are read through the runs decoded so far, until the runs hold the whole table; cancelling the
+  job stops this between pieces. A piece that is missing,
   starts at the wrong VCN (a gap or overlap), or lies in a record those runs do not reach also
   fails closed.
 

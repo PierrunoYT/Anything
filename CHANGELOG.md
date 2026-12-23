@@ -48,6 +48,10 @@ All notable changes to this project are documented here. The format follows
 - Fast NTFS indexing: OneDrive, Dropbox and other cloud folders no longer disappear from the
   results, with everything in them, once something changes in them. The master file table marks
   them like links, a mark Windows hides from programs, so live updates took them for replaced.
+- Fast NTFS indexing: a damaged or crafted drive whose master file table claims an endless list
+  of fragments no longer keeps the reader busy with no way to cancel it, or uses up the memory.
+  Longer lists than NTFS allows are rejected, and reading stops when the job is cancelled or
+  the whole table is found.
 
 ### Security
 

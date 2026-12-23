@@ -29,6 +29,8 @@ const NAMESPACE_DOS: u8 = 2;
 const RECORD_IN_USE: u16 = 0x1;
 const RECORD_IS_DIRECTORY: u16 = 0x2;
 const REF_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
+/// NTFS never makes an `$ATTRIBUTE_LIST` longer than this.
+const MAX_ATTRIBUTE_LIST: usize = 256 << 10;
 /// File attributes Windows hides from ordinary programs on cloud placeholders (OneDrive,
 /// Dropbox and the like): `SPARSE_FILE`, `REPARSE_POINT` and `OFFLINE`.
 const HIDDEN_CLOUD_ATTRS: u32 = 0x200 | ATTR_REPARSE_POINT | 0x1000;
@@ -132,13 +134,12 @@ pub fn read_volume(
     let mut read_raw = |offset: u64, buf: &mut [u8]| {
         offset.checked_add(buf.len() as u64).is_some_and(|end| end <= volume_bytes) && read_exact_at(&volume, buf, offset).is_ok()
     };
-    let runs = mft_data_runs(&rec0, total_clusters, cluster, record_size, &mut read_raw)
-        .map_err(|e| anyhow::anyhow!("cannot locate valid $MFT data runs: {e}"))?;
-
     let record_count = mft_bytes / record_size as u64;
     if record_count > MAX_MFT_RECORDS {
         anyhow::bail!("$MFT has more than {MAX_MFT_RECORDS} records");
     }
+    let runs = mft_data_runs(&rec0, total_clusters, cluster, record_size, mft_bytes, cancel, &mut read_raw)
+        .map_err(|e| anyhow::anyhow!("cannot locate valid $MFT data runs: {e}"))?;
     // Fail closed when the runs cannot hold the whole table, so the folder scan runs instead of
     // an index that silently misses part of the volume (FC-14).
     if !runs_cover_records(&runs, cluster, record_size as u64, record_count) {
@@ -548,26 +549,38 @@ fn data_piece(record: &[u8], vcn: u64) -> Option<&[u8]> {
 /// by starting VCN and the record holding it; those records are read through `read` (raw volume
 /// bytes at an offset), located with the runs decoded so far. The pieces must follow each other
 /// without gaps or overlaps; anything else fails, and the caller falls back to the folder scan.
+///
+/// Reading stops once the runs hold the table's `mft_bytes`. Finding a record walks the runs
+/// decoded so far, so a crafted list of many pieces takes long; `cancel` ends it at any piece.
 fn mft_data_runs(
     rec0: &[u8],
     total_clusters: u64,
     cluster: u64,
     record_size: usize,
+    mft_bytes: u64,
+    cancel: &AtomicBool,
     read: &mut dyn FnMut(u64, &mut [u8]) -> bool,
 ) -> Result<Runs, String> {
     let Some(pieces) = attribute_list_data_pieces(rec0, cluster, total_clusters, read)? else {
         return mft_runs(rec0, total_clusters).ok_or_else(|| "invalid $MFT data runs".to_string());
     };
+    let needed_clusters = mft_bytes.div_ceil(cluster);
     let mut runs: Runs = Vec::new();
     let mut next_vcn = 0u64;
+    let mut record = vec![0u8; record_size];
     for (vcn, frn) in pieces {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("cancelled".into());
+        }
+        if !runs.is_empty() && next_vcn >= needed_clusters {
+            break;
+        }
         if vcn != next_vcn {
             return Err(format!("$MFT run list has a gap or overlap at VCN {vcn}"));
         }
         let piece_runs = if frn == 0 {
             data_piece(rec0, vcn).and_then(|a| decode_runs(a, total_clusters))
         } else {
-            let mut record = vec![0u8; record_size];
             let byte = frn.checked_mul(record_size as u64).ok_or_else(|| format!("$MFT extension record {frn} is out of range"))?;
             if !read_mft_bytes(&runs, cluster, byte, &mut record, read) || !apply_fixup(&mut record) {
                 return Err(format!("cannot read $MFT extension record {frn} from the runs read so far"));
@@ -582,6 +595,7 @@ fn mft_data_runs(
         for &(_, clusters) in &piece_runs {
             next_vcn = next_vcn.checked_add(clusters).ok_or("$MFT run list overflows")?;
         }
+        runs.try_reserve(piece_runs.len()).map_err(|_| "not enough memory for the $MFT run list")?;
         runs.extend(piece_runs);
     }
     if runs.is_empty() {
@@ -624,7 +638,7 @@ fn attribute_list_data_pieces(
         if list_attr.len() < 0x38 {
             return Err("invalid $ATTRIBUTE_LIST".into());
         }
-        let size = usize::try_from(u64_at(list_attr, 0x30)).ok().filter(|&s| s <= 16 << 20).ok_or("invalid $ATTRIBUTE_LIST size")?;
+        let size = usize::try_from(u64_at(list_attr, 0x30)).ok().filter(|&s| s <= MAX_ATTRIBUTE_LIST).ok_or("invalid $ATTRIBUTE_LIST size")?;
         let runs = decode_runs(list_attr, total_clusters).ok_or("invalid $ATTRIBUTE_LIST runs")?;
         let no_memory = "not enough memory for $ATTRIBUTE_LIST";
         let mut bytes = Vec::new();
@@ -663,6 +677,7 @@ fn attribute_list_data_pieces(
         }
         let entry = &list[pos..pos + entry_len];
         if u32_at(entry, 0) == ATTR_DATA && entry[6] == 0 {
+            pieces.try_reserve(1).map_err(|_| "not enough memory for $ATTRIBUTE_LIST")?;
             pieces.push((u64_at(entry, 8), u64_at(entry, 0x10) & REF_MASK));
         }
         pos += entry_len;
@@ -687,8 +702,8 @@ fn volume_offset(runs: &[(Option<u64>, u64)], cluster: u64, byte: u64) -> Option
 }
 
 /// Decodes the mapping pairs of a non-resident attribute. Fails on an empty run, a negative or
-/// overflowing LCN, a run that does not fit inside a volume of `total_clusters` (FC-10), or a
-/// sparse run longer than the volume.
+/// overflowing LCN, a run that does not fit inside a volume of `total_clusters` (FC-10), a
+/// sparse run longer than the volume, or when there is no memory for the runs.
 fn decode_runs(attr: &[u8], total_clusters: u64) -> Option<Runs> {
     if attr.len() < 0x22 {
         return None;
@@ -715,6 +730,7 @@ fn decode_runs(attr: &[u8], total_clusters: u64) -> Option<Runs> {
         if length == 0 {
             return None;
         }
+        runs.try_reserve(1).ok()?;
         if off_size == 0 {
             // Sparse: no clusters, but no longer than the volume either (it would overflow
             // byte counts later on).
@@ -1038,6 +1054,13 @@ mod tests {
         };
         assert_eq!(attribute_list_data_pieces(&rec0, CLUSTER, 1 << 40, &mut read), Ok(Some(vec![(0, 0)])));
         assert_eq!(longest, CLUSTER as usize);
+
+        // Longer than NTFS allows: only a crafted volume has it, and it would name pieces without end.
+        let mut attr = non_resident_data(MAX_ATTRIBUTE_LIST as u64 + 1, &[0x14, 0x00, 0x00, 0x00, 0x10, 0x1E]);
+        attr[0..4].copy_from_slice(&ATTR_ATTRIBUTE_LIST.to_le_bytes());
+        let mut rec0 = record(RECORD_IN_USE, 0, &[attr]);
+        assert!(apply_fixup(&mut rec0));
+        assert!(attribute_list_data_pieces(&rec0, CLUSTER, 1 << 40, &mut |_, _| true).is_err_and(|e| e.contains("size")));
     }
 
     /// FC-14: a fragmented $MFT whose run list continues through `$ATTRIBUTE_LIST` is read in
@@ -1045,6 +1068,8 @@ mod tests {
     #[test]
     fn mft_run_lists_continue_through_the_attribute_list() {
         const CLUSTER: u64 = 4096;
+        const MFT_BYTES: u64 = 16 * CLUSTER;
+        let go = AtomicBool::new(false);
         let mut disk = vec![0u8; 64 * CLUSTER as usize];
         // Piece 1: VCN 0-7 at LCN 2 (in record 0). Piece 2: VCN 8-15 at LCN 20 (in record 16).
         // Record 16 is byte 16 KiB of $MFT: VCN 4, so LCN 6.
@@ -1067,20 +1092,28 @@ mod tests {
             r
         };
 
-        let runs = mft_data_runs(&rec0(&[(0, 0), (8, 16)]), 64, CLUSTER, RECORD, &mut read).unwrap();
+        let runs = mft_data_runs(&rec0(&[(0, 0), (8, 16)]), 64, CLUSTER, RECORD, MFT_BYTES, &go, &mut read).unwrap();
         assert_eq!(runs, vec![(Some(2), 8), (Some(20), 8)]);
         assert!(runs_cover_records(&runs, CLUSTER, RECORD as u64, 64));
 
         // A gap between the pieces, and a piece in a record past the runs read so far.
-        assert!(mft_data_runs(&rec0(&[(0, 0), (9, 16)]), 64, CLUSTER, RECORD, &mut read).is_err());
-        assert!(mft_data_runs(&rec0(&[(0, 0), (8, 100)]), 64, CLUSTER, RECORD, &mut read).is_err());
+        assert!(mft_data_runs(&rec0(&[(0, 0), (9, 16)]), 64, CLUSTER, RECORD, MFT_BYTES, &go, &mut read).is_err());
+        assert!(mft_data_runs(&rec0(&[(0, 0), (8, 100)]), 64, CLUSTER, RECORD, MFT_BYTES, &go, &mut read).is_err());
+        // Neither matters once the runs hold the whole table: the rest is not read.
+        for rest in [(9, 16), (8, 100)] {
+            let runs = mft_data_runs(&rec0(&[(0, 0), rest]), 64, CLUSTER, RECORD, 8 * CLUSTER, &go, &mut read).unwrap();
+            assert_eq!(runs, vec![(Some(2), 8)]);
+        }
+        // A cancelled job stops between pieces.
+        let cancelled = mft_data_runs(&rec0(&[(0, 0), (8, 16)]), 64, CLUSTER, RECORD, MFT_BYTES, &AtomicBool::new(true), &mut read);
+        assert_eq!(cancelled, Err("cancelled".into()));
         let mut with_stored_list = record(RECORD_IN_USE, 0, &[non_resident_list, data_at(0, &[0x11, 0x08, 0x02])]);
         assert!(apply_fixup(&mut with_stored_list));
-        assert_eq!(mft_data_runs(&with_stored_list, 64, CLUSTER, RECORD, &mut read).unwrap(), runs);
+        assert_eq!(mft_data_runs(&with_stored_list, 64, CLUSTER, RECORD, MFT_BYTES, &go, &mut read).unwrap(), runs);
         // Without a list, record 0's piece is the whole run list, as before.
         let mut plain = record(RECORD_IN_USE, 0, &[data_at(0, &[0x11, 0x08, 0x02])]);
         assert!(apply_fixup(&mut plain));
-        assert_eq!(mft_data_runs(&plain, 64, CLUSTER, RECORD, &mut read).unwrap(), vec![(Some(2), 8)]);
+        assert_eq!(mft_data_runs(&plain, 64, CLUSTER, RECORD, MFT_BYTES, &go, &mut read).unwrap(), vec![(Some(2), 8)]);
 
         // A free record 16, or one extending another file, does not continue $MFT's runs.
         for (flags, base) in [(0, 0), (RECORD_IN_USE, 5 | (1 << 48))] {
@@ -1089,7 +1122,7 @@ mod tests {
                 let o = offset as usize;
                 disk.get(o..o + buf.len()).map(|src| buf.copy_from_slice(src)).is_some()
             };
-            let err = mft_data_runs(&rec0(&[(0, 0), (8, 16)]), 64, CLUSTER, RECORD, &mut read).unwrap_err();
+            let err = mft_data_runs(&rec0(&[(0, 0), (8, 16)]), 64, CLUSTER, RECORD, MFT_BYTES, &go, &mut read).unwrap_err();
             assert!(err.contains("not an extension record"), "{err}");
         }
     }
@@ -1112,7 +1145,7 @@ mod tests {
             let o = offset as usize;
             disk.get(o..o + buf.len()).map(|src| buf.copy_from_slice(src)).is_some()
         };
-        let runs = mft_data_runs(&rec0, 64, CLUSTER, RECORD, &mut read).unwrap();
+        let runs = mft_data_runs(&rec0, 64, CLUSTER, RECORD, 8 * CLUSTER, &AtomicBool::new(false), &mut read).unwrap();
         assert_eq!(runs, vec![(Some(10), 3), (Some(40), 3), (Some(50), 2)]);
     }
 
