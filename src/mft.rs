@@ -165,10 +165,7 @@ fn out_of_memory() -> anyhow::Error {
 
 /// `n` copies of `value`, or an error instead of aborting when the memory is not available.
 fn try_filled<T: Clone>(n: usize, value: T) -> anyhow::Result<Vec<T>> {
-    let mut v = Vec::new();
-    v.try_reserve_exact(n).map_err(|_| out_of_memory())?;
-    v.resize(n, value);
-    Ok(v)
+    crate::index::try_filled(n, value).map_err(|_| out_of_memory())
 }
 
 /// The per-record state and the name arena for `record_count` records. Allocated fallibly: a
@@ -872,7 +869,7 @@ fn build(letter: char, table: Table, cancel: &AtomicBool, start: Instant) -> any
     drop(ids);
     drop(table);
     check_cancel()?;
-    Ok(builder.finish(Source::Mft, start.elapsed()))
+    Ok(builder.finish(Source::Mft, start.elapsed())?)
 }
 
 #[cfg(test)]

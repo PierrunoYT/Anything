@@ -1139,7 +1139,7 @@ mod tests {
             b.push(&format!("f{i}"), dir, 0, 1, 0);
             parent = dir;
         }
-        b.finish(Source::Walk, Duration::ZERO)
+        b.finish(Source::Walk, Duration::ZERO).unwrap()
     }
 
     /// FC-12: incrementally built paths equal `full_path` in every order, both cases.
@@ -1186,7 +1186,7 @@ mod tests {
                 b.push(&format!("f{i}.txt"), dir, 0, u64::from(i % 97), i64::from(i % 13));
                 b.push(&format!("g{i}.rs"), dir, 0, u64::from(i % 89), i64::from(i % 7));
             }
-            index = index.with_volume(Arc::new(b.finish(Source::Walk, Duration::ZERO)));
+            index = index.with_volume(Arc::new(b.finish(Source::Walk, Duration::ZERO).unwrap()));
         }
         assert!(index.volumes.iter().map(|v| v.len()).sum::<usize>() >= PARALLEL_MIN);
         for text in ["1", "!7 ext:rs", "\\d12", "path:3\\f"].map(native) {
@@ -1343,7 +1343,7 @@ mod tests {
         for name in files {
             b.push(name, 0, 0, 1, 1);
         }
-        let index = Index::default().with_volume(Arc::new(b.finish(Source::Walk, Duration::ZERO)));
+        let index = Index::default().with_volume(Arc::new(b.finish(Source::Walk, Duration::ZERO).unwrap()));
         let q = Query::parse(text, opts).unwrap();
         let hits = search(&index, &q, Sort::default(), &|| false).unwrap();
         let hits: Vec<&str> = hits.iter().map(|h| index.volume(h.vol).name(h.idx)).collect();
@@ -1405,7 +1405,7 @@ mod tests {
         let mut b = VolumeBuilder::new('C');
         let dir = b.push("u\u{308}", 0, ATTR_DIRECTORY, 0, 0);
         let file = b.push("e\u{301}.txt", dir, 0, 1, 1);
-        let index = Index::default().with_volume(Arc::new(b.finish(Source::Walk, Duration::ZERO)));
+        let index = Index::default().with_volume(Arc::new(b.finish(Source::Walk, Duration::ZERO).unwrap()));
         let q = Query::parse("ü/é", SearchOptions::default()).unwrap();
         let hits = search(&index, &q, Sort::default(), &|| false).unwrap();
         assert_eq!(hits, [Hit { vol: 0, idx: file }]);
@@ -1537,7 +1537,7 @@ mod tests {
         let src = b.push("SRC", 0, ATTR_DIRECTORY, 0, 0);
         b.push("Main.rs", src, 0, 7, 7);
         b.push("readme.md", src, 0, 1, 1);
-        let d = b.finish(Source::Walk, Duration::ZERO);
+        let d = b.finish(Source::Walk, Duration::ZERO).unwrap();
         let index = Index::default().with_volume(Arc::new(sample())).with_volume(Arc::new(d));
         let q = Query::parse("", SearchOptions::default()).unwrap();
         for key in [SortKey::Name, SortKey::Path, SortKey::Size, SortKey::Modified] {
@@ -1564,7 +1564,7 @@ mod tests {
         let mut b = crate::index::VolumeBuilder::new('D');
         b.push("apple", 0, 0, 1, 1);
         b.push("zebra", 0, 0, 1, 1);
-        let d = b.finish(crate::index::Source::Walk, Duration::ZERO);
+        let d = b.finish(crate::index::Source::Walk, Duration::ZERO).unwrap();
         let index = Index::default().with_volume(Arc::new(sample())).with_volume(Arc::new(d));
         let q = Query::parse("file:", SearchOptions::default()).unwrap();
         let hits = search(&index, &q, Sort::default(), &|| false).unwrap();

@@ -35,7 +35,9 @@ original form.
 
 Four sort orders (`by_name`, `by_path`, `by_size`, `by_date`) are precomputed with a parallel
 merge sort when the index is built, one after another so a build never runs more sort threads
-or merge buffers than one sort needs. Searching walks the order for the requested column and keeps
+or merge buffers than one sort needs. The tables this takes are allocated fallibly: without memory
+for a merge buffer an order is sorted in place, and without the others the scan fails and the
+previous index stays. Searching walks the order for the requested column and keeps
 matching ids, so results come out already sorted and no per-query sort is needed. The path order
 sorts by (rank of the parent folder, name). Folder ranks follow the chain of names from the root,
 compared name by name (a folder before its subfolders). They are computed without building paths,

@@ -654,7 +654,7 @@ mod tests {
             let (name, parent) = name.strip_prefix('~').map_or((name, 0), |n| (n, deep));
             ids.push(b.push(name, parent, attrs, 0, 0));
         }
-        let v = b.finish(Source::Walk, Duration::ZERO);
+        let v = b.finish(Source::Walk, Duration::ZERO).unwrap();
         let index = Index::default().with_volume(Arc::new(v));
         let hits = ids.into_iter().map(|idx| Hit { vol: 0, idx }).collect();
         (index, hits)

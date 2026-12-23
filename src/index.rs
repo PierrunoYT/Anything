@@ -4,6 +4,7 @@
 use crate::util::{SEP, volume_name};
 use std::borrow::Cow;
 use std::cmp::Ordering;
+use std::collections::TryReserveError;
 use std::fs;
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -265,7 +266,7 @@ impl VolumeBuilder {
     /// when the memory is not available, instead of aborting the process while pushing them.
     /// Only the NTFS reader and live updates know this up front, and they run on Windows only.
     #[cfg_attr(not(windows), allow(dead_code))]
-    pub fn reserve(&mut self, entries: usize, name_bytes: usize) -> Result<(), std::collections::TryReserveError> {
+    pub fn reserve(&mut self, entries: usize, name_bytes: usize) -> Result<(), TryReserveError> {
         self.entries.try_reserve(entries)?;
         self.names.try_reserve(name_bytes)?;
         self.lower.try_reserve(name_bytes)
@@ -317,8 +318,11 @@ impl VolumeBuilder {
         self.entries[idx] = e;
     }
 
-    pub fn finish(mut self, source: Source, build_time: Duration) -> VolumeIndex {
-        compute_folder_sizes(&mut self.entries);
+    /// Sums up the folder sizes and sorts the entries. Fails when the memory for that is not
+    /// available, instead of aborting the process: the tables take hundreds of megabytes on a
+    /// drive with millions of files.
+    pub fn finish(mut self, source: Source, build_time: Duration) -> io::Result<VolumeIndex> {
+        compute_folder_sizes(&mut self.entries)?;
 
         let entries = &self.entries;
         let lower = &self.lower;
@@ -330,31 +334,30 @@ impl VolumeBuilder {
         };
 
         // Entry 0 is the root; ids left unfilled by `set` have no parent.
-        let ids: Vec<u32> = (1..entries.len() as u32)
-            .filter(|&i| entries[i as usize].parent != NONE)
-            .collect();
+        let ids = try_ids(|| (1..entries.len() as u32).filter(|&i| entries[i as usize].parent != NONE))?;
+        let copy = || try_ids(|| ids.iter().copied());
 
         // One sort at a time: each already uses every core, and running them side by side
         // multiplied the threads and the merge buffers by four.
         // Equal names are ordered by folder, so live updates find a folder's child by binary
         // search however many items share its name.
-        let mut by_name = ids.clone();
+        let mut by_name = copy()?;
         par_sort_by(&mut by_name, |&a, &b| by_name_order(entries, &lower_of, a, b));
-        let mut by_path = ids.clone();
+        let mut by_path = copy()?;
         {
-            let rank = directory_ranks(entries, &lower_of);
+            let rank = directory_ranks(entries, &lower_of)?;
             par_sort_by(&mut by_path, |&a, &b| {
                 let pa = rank[entries[a as usize].parent as usize];
                 let pb = rank[entries[b as usize].parent as usize];
                 pa.cmp(&pb).then_with(|| lower_of(a).cmp(lower_of(b))).then(a.cmp(&b))
             });
         }
-        let mut by_size = ids.clone();
+        let mut by_size = copy()?;
         par_sort_by(&mut by_size, |&a, &b| entries[a as usize].size.cmp(&entries[b as usize].size).then(a.cmp(&b)));
         let mut by_date = ids;
         par_sort_by(&mut by_date, |&a, &b| entries[a as usize].mtime.cmp(&entries[b as usize].mtime).then(a.cmp(&b)));
 
-        VolumeIndex {
+        Ok(VolumeIndex {
             letter: self.letter,
             volume_id: 0,
             source,
@@ -368,8 +371,29 @@ impl VolumeBuilder {
             by_size,
             by_date,
             dead_name_bytes: 0,
-        }
+        })
     }
+}
+
+fn out_of_memory(_: TryReserveError) -> io::Error {
+    io::Error::new(io::ErrorKind::OutOfMemory, "not enough memory to sort the index")
+}
+
+/// `n` copies of `value`, or an error instead of aborting when the memory is not available.
+pub fn try_filled<T: Clone>(n: usize, value: T) -> Result<Vec<T>, TryReserveError> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(n)?;
+    v.resize(n, value);
+    Ok(v)
+}
+
+/// The ids `make` lists, in a vector of exactly their number. They are listed twice, to count
+/// them first.
+fn try_ids<I: Iterator<Item = u32>>(make: impl Fn() -> I) -> io::Result<Vec<u32>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(make().count()).map_err(out_of_memory)?;
+    v.extend(make());
+    Ok(v)
 }
 
 /// Whether `name` can be one component of a path: not empty, `.` or `..`, and without a separator,
@@ -481,35 +505,36 @@ fn truncate_name(name: &str) -> &str {
 }
 
 /// Replaces directory sizes with the total size of the files below them.
-fn compute_folder_sizes(entries: &mut [Entry]) {
+fn compute_folder_sizes(entries: &mut [Entry]) -> io::Result<()> {
     let n = entries.len();
     // Each folder starts with the sizes of the files directly inside it.
-    let mut total = vec![0u64; n];
+    let mut total = try_filled(n, 0u64).map_err(out_of_memory)?;
     for e in entries.iter().filter(|e| !e.is_dir() && e.parent != NONE) {
         let p = e.parent as usize;
         total[p] = total[p].saturating_add(e.size);
     }
 
-    // Link every folder to its children, then list the folders in pre-order from the roots.
+    // Link every folder to its children, then list the folders level by level from the roots.
     // A folder's descendants always come after it, so walking the list backwards adds each
     // folder's finished total into its parent once: linear time, however deep the tree.
-    let mut head = vec![NONE; n];
-    let mut next = vec![NONE; n];
+    let mut head = try_filled(n, NONE).map_err(out_of_memory)?;
+    let mut next = try_filled(n, NONE).map_err(out_of_memory)?;
     for (d, e) in entries.iter().enumerate() {
         if e.is_dir() && e.parent != NONE {
             next[d] = head[e.parent as usize];
             head[e.parent as usize] = d as u32;
         }
     }
-    let mut order = Vec::with_capacity(n);
-    let mut stack: Vec<u32> = (0..n as u32)
-        .filter(|&i| entries[i as usize].is_dir() && entries[i as usize].parent == NONE)
-        .collect();
-    while let Some(d) = stack.pop() {
-        order.push(d);
+    let mut order: Vec<u32> = Vec::new();
+    // Every folder is listed at most once: it has one parent.
+    order.try_reserve_exact(entries.iter().filter(|e| e.is_dir()).count()).map_err(out_of_memory)?;
+    order.extend((0..n as u32).filter(|&i| entries[i as usize].is_dir() && entries[i as usize].parent == NONE));
+    let mut listed = 0;
+    while let Some(&d) = order.get(listed) {
+        listed += 1;
         let mut c = head[d as usize];
         while c != NONE {
-            stack.push(c);
+            order.push(c);
             c = next[c as usize];
         }
     }
@@ -524,6 +549,7 @@ fn compute_folder_sizes(entries: &mut [Entry]) {
             e.size = t;
         }
     }
+    Ok(())
 }
 
 /// Rank of every directory in full-path order (only directory slots are meaningful).
@@ -534,11 +560,9 @@ fn compute_folder_sizes(entries: &mut [Entry]) {
 /// full path text only where one sibling's name is a prefix of another's (`a` and `a b`), where
 /// the text order would interleave a folder's subfolders with its sibling's contents.
 /// Folders not reachable from the root (only possible in corrupt data) are numbered last.
-fn directory_ranks<'a>(entries: &[Entry], lower_of: &(impl Fn(u32) -> &'a str + Sync)) -> Vec<u32> {
+fn directory_ranks<'a>(entries: &[Entry], lower_of: &(impl Fn(u32) -> &'a str + Sync)) -> io::Result<Vec<u32>> {
     let n = entries.len();
-    let mut kids: Vec<u32> = (0..n as u32)
-        .filter(|&i| entries[i as usize].is_dir() && entries[i as usize].parent != NONE)
-        .collect();
+    let mut kids = try_ids(|| (0..n as u32).filter(|&i| entries[i as usize].is_dir() && entries[i as usize].parent != NONE))?;
     kids.sort_unstable_by(|&a, &b| {
         entries[a as usize]
             .parent
@@ -547,8 +571,8 @@ fn directory_ranks<'a>(entries: &[Entry], lower_of: &(impl Fn(u32) -> &'a str + 
             .then(a.cmp(&b))
     });
     // The children of folder `p` are `kids[first[p]..first[p] + count[p]]`.
-    let mut first = vec![0u32; n];
-    let mut count = vec![0u32; n];
+    let mut first = try_filled(n, 0u32).map_err(out_of_memory)?;
+    let mut count = try_filled(n, 0u32).map_err(out_of_memory)?;
     for (pos, &d) in kids.iter().enumerate() {
         let p = entries[d as usize].parent as usize;
         if count[p] == 0 {
@@ -557,10 +581,13 @@ fn directory_ranks<'a>(entries: &[Entry], lower_of: &(impl Fn(u32) -> &'a str + 
         count[p] += 1;
     }
 
-    let mut rank = vec![0u32; n];
-    let mut seen = vec![false; n];
+    let mut rank = try_filled(n, 0u32).map_err(out_of_memory)?;
+    let mut seen = try_filled(n, false).map_err(out_of_memory)?;
     let mut next_rank = 0u32;
-    let mut stack = vec![0u32];
+    // The root, and every other folder at most once: it has one parent.
+    let mut stack: Vec<u32> = Vec::new();
+    stack.try_reserve_exact(kids.len() + 1).map_err(out_of_memory)?;
+    stack.push(0);
     while let Some(d) = stack.pop() {
         let di = d as usize;
         if seen[di] {
@@ -580,7 +607,7 @@ fn directory_ranks<'a>(entries: &[Entry], lower_of: &(impl Fn(u32) -> &'a str + 
             next_rank += 1;
         }
     }
-    rank
+    Ok(rank)
 }
 
 pub fn thread_count() -> usize {
@@ -589,16 +616,18 @@ pub fn thread_count() -> usize {
 
 /// Parallel sort: sorts chunks on separate threads, then merges runs pairwise in parallel. What
 /// a thread that cannot be started should have done is done on this one: a panic here would end
-/// the indexing job with the drive shown as indexing for good.
+/// the indexing job with the drive shown as indexing for good. Without the memory to merge, the
+/// whole is sorted in place, on this thread.
 pub fn par_sort_by<F>(v: &mut Vec<u32>, cmp: F)
 where
     F: Fn(&u32, &u32) -> Ordering + Sync,
 {
     let threads = thread_count();
-    if v.len() < 100_000 || threads == 1 {
+    let merged = if v.len() < 100_000 || threads == 1 { None } else { try_filled(v.len(), 0u32).ok() };
+    let Some(mut dst) = merged else {
         v.sort_unstable_by(&cmp);
         return;
-    }
+    };
     let chunk = v.len().div_ceil(threads);
     let mut left = Vec::new();
     std::thread::scope(|s| {
@@ -616,7 +645,6 @@ where
     let len = v.len();
     let mut runs: Vec<(usize, usize)> = (0..len).step_by(chunk).map(|s| (s, (s + chunk).min(len))).collect();
     let mut src = std::mem::take(v);
-    let mut dst = vec![0u32; len];
     while runs.len() > 1 {
         let mut next = Vec::with_capacity(runs.len().div_ceil(2));
         let mut left = Vec::new();
@@ -1077,7 +1105,7 @@ fn check_orders(entries: &[Entry], lower: &str, by_name: &[u32], by_path: &[u32]
 
     // The same key `finish` sorts by. Ranking the folders sorts only the folders, a fraction of
     // the entries, so this stays cheap next to reading the cache.
-    let rank = directory_ranks(entries, &lower_of);
+    let rank = directory_ranks(entries, &lower_of)?;
     let by_parent_then_name = |a: u32, b: u32| {
         let (pa, pb) = (entries[a as usize].parent, entries[b as usize].parent);
         rank[pa as usize].cmp(&rank[pb as usize]).then_with(|| by_lower(a, b))
@@ -1238,7 +1266,7 @@ pub mod tests {
         let src = b.push("src", 0, ATTR_DIRECTORY, 0, 40);
         b.push("main.rs", src, 0, 300, 50);
         b.push("big.bin", 0, 0, 1000, 5);
-        b.finish(Source::Walk, Duration::ZERO)
+        b.finish(Source::Walk, Duration::ZERO).unwrap()
     }
 
     fn names(v: &VolumeIndex, order: &[u32]) -> Vec<String> {
@@ -1271,7 +1299,7 @@ pub mod tests {
         let dir = b.push("huge", 0, ATTR_DIRECTORY, 0, 0);
         b.push("a.bin", dir, 0, 1 << 63, 0);
         b.push("b.bin", dir, 0, 1 << 63, 0);
-        let v = b.finish(Source::Walk, Duration::ZERO);
+        let v = b.finish(Source::Walk, Duration::ZERO).unwrap();
         let huge = v.by_name.iter().copied().find(|&i| v.name(i) == "huge").unwrap();
         assert_eq!(v.entry(huge).size, u64::MAX);
     }
@@ -1289,6 +1317,76 @@ pub mod tests {
         assert!(b.names.len() <= b.arena_limit && b.lower.len() <= b.arena_limit);
     }
 
+    /// The system allocator, except that a test can have it refuse one of the large allocations
+    /// of its own thread, as when the memory runs out.
+    struct RefusingAlloc;
+
+    #[global_allocator]
+    static ALLOC: RefusingAlloc = RefusingAlloc;
+
+    /// What [`RefusingAlloc`] counts as large.
+    const LARGE: usize = 100_000;
+
+    thread_local! {
+        /// The large allocation that is refused, counted from 1; 0 refuses none.
+        static REFUSE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    // SAFETY: everything is passed on to the system allocator, or refused with a null pointer.
+    unsafe impl std::alloc::GlobalAlloc for RefusingAlloc {
+        unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+            if layout.size() >= LARGE {
+                let n = REFUSE.get();
+                REFUSE.set(n.saturating_sub(1));
+                if n == 1 {
+                    return std::ptr::null_mut();
+                }
+            }
+            // SAFETY: the caller keeps the contract of `alloc`.
+            unsafe { std::alloc::System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+            // SAFETY: `ptr` came from the system allocator, with this layout.
+            unsafe { std::alloc::System.dealloc(ptr, layout) }
+        }
+    }
+
+    /// Running out of memory while a finished scan was sorted ended the process. Each table's
+    /// allocation is refused in turn: `finish` fails, or sorts without it.
+    #[test]
+    fn running_out_of_memory_while_sorting_is_an_error() {
+        let (mut failed, mut sorted) = (0, 0);
+        for refuse in 1.. {
+            let mut b = VolumeBuilder::new('C');
+            for i in 0..130_000u32 {
+                // Enough folders that the tables of folders alone are large as well.
+                let (parent, attrs) = if i < 30_000 { (i / 2, ATTR_DIRECTORY) } else { (i % 30_000, 0) };
+                b.push(&format!("n{}", i % 977), parent, attrs, u64::from(i % 89), i64::from(i % 7));
+            }
+            REFUSE.set(refuse);
+            let result = b.finish(Source::Walk, Duration::ZERO);
+            let refused = REFUSE.replace(0) == 0;
+            match result {
+                Ok(v) => {
+                    assert_eq!(v.len(), 130_000);
+                    v.check().unwrap();
+                    if !refused {
+                        break;
+                    }
+                    sorted += 1;
+                }
+                Err(e) => {
+                    assert_eq!(e.kind(), io::ErrorKind::OutOfMemory);
+                    failed += 1;
+                }
+            }
+        }
+        // The merge buffers of the four sorts can be done without; one core does not use them.
+        let merges = if thread_count() > 1 { 4 } else { 0 };
+        assert_eq!((failed, sorted), (14, merges));
+    }
+
     /// FC-12: folder sizes and path ranks used to cost O(depth) per entry (quadratic on a deep
     /// chain). A 20,000-level chain must now build quickly and still get its sizes right.
     #[test]
@@ -1302,7 +1400,7 @@ pub mod tests {
         let deepest = parent;
         b.push("f.bin", deepest, 0, 7, 0);
         let start = std::time::Instant::now();
-        let v = b.finish(Source::Walk, Duration::ZERO);
+        let v = b.finish(Source::Walk, Duration::ZERO).unwrap();
         let took = start.elapsed();
         assert!(took < Duration::from_secs(20), "finish() took {took:?} for {DEPTH} levels");
         assert_eq!(v.entry(0).size, 7);
@@ -1322,7 +1420,7 @@ pub mod tests {
             b.push("f1", sub, 0, 1, 0);
             b.push("f2", d, 0, 1, 0);
         }
-        let v = b.finish(Source::Walk, Duration::ZERO);
+        let v = b.finish(Source::Walk, Duration::ZERO).unwrap();
         let parent_chain = |i: u32| -> Vec<String> {
             let mut chain = Vec::new();
             let mut cur = v.entry(i).parent;
@@ -1511,12 +1609,12 @@ pub mod tests {
             let mut b = VolumeBuilder::new('C');
             let dir = b.push("Public", 0, ATTR_DIRECTORY, 0, 0);
             b.push(bad, dir, 0, 1, 0);
-            load_error(&format!("name-{label}"), &cache_bytes(&b.finish(Source::Walk, Duration::ZERO)), 'C');
+            load_error(&format!("name-{label}"), &cache_bytes(&b.finish(Source::Walk, Duration::ZERO).unwrap()), 'C');
         }
         // The lowercased copy is checked too: `ab` whose lowercase name was rewritten to `a/`.
         let mut b = VolumeBuilder::new('C');
         b.push("ab", 0, 0, 1, 0);
-        let v = b.finish(Source::Walk, Duration::ZERO);
+        let v = b.finish(Source::Walk, Duration::ZERO).unwrap();
         // The lower arena holds the root's name (`c:`, or `/`), then `ab`.
         let ab_at = HEADER + (8 + v.names.len()) + 8 + v.lower.len() - 2;
         let mut bytes = cache_bytes(&v);
@@ -1529,7 +1627,7 @@ pub mod tests {
         b.push("...x", 0, 0, 1, 0);
         b.push("a\"b?", 0, 0, 1, 0);
         b.set(3, "notes.txt:payload", 0, 0, 1, 0);
-        let v = b.finish(Source::Walk, Duration::ZERO);
+        let v = b.finish(Source::Walk, Duration::ZERO).unwrap();
         let path = cache_dir("odd-names").join("C.idx");
         v.save(&path).unwrap();
         let loaded = VolumeIndex::load(&path, 'C').unwrap();
@@ -1649,7 +1747,7 @@ pub mod tests {
             parent = b.push("d", parent, ATTR_DIRECTORY, 0, 0);
         }
         let file = b.push("victim.txt", parent, 0, 7, 0);
-        let v = b.finish(Source::Walk, Duration::ZERO);
+        let v = b.finish(Source::Walk, Duration::ZERO).unwrap();
 
         let expected = native(&format!(r"C:{}\victim.txt", r"\d".repeat(513)));
         assert_eq!(v.full_path(file), expected);
@@ -1676,7 +1774,7 @@ pub mod tests {
                 b.set(id, "d", id - 1, ATTR_DIRECTORY, 0, 0);
             }
             b.set(2 + depth, "f", 1 + depth, 0, 1, 0);
-            b.finish(Source::Walk, Duration::ZERO).full_path(2 + depth)
+            b.finish(Source::Walk, Duration::ZERO).unwrap().full_path(2 + depth)
         };
         assert_eq!(path_of(3), native(&format!(r"C:\{}\f", r"\d".repeat(3))));
         assert_eq!(path_of(600), native(&format!(r"C:\{}\f", r"\d".repeat(600))));
@@ -1687,7 +1785,7 @@ pub mod tests {
         let mut b = VolumeBuilder::new('C');
         // Slots 1 and 2 stay unused, so the file's parent is not a real folder.
         b.set(3, "orphan.txt", 2, 0, 1, 0);
-        let v = b.finish(Source::Walk, Duration::ZERO);
+        let v = b.finish(Source::Walk, Duration::ZERO).unwrap();
         load_error("detached", &cache_bytes(&v), 'C');
     }
 

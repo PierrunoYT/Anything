@@ -71,8 +71,9 @@ pub enum Change {
 pub struct Applied {
     /// The index changed.
     pub changed: bool,
-    /// Some change could not be stored (the drive ran out of entry ids or name space), or one
-    /// held back in [`Deferred`] was never resolved: only a new scan brings the index up to date.
+    /// Some change could not be stored (the drive ran out of entry ids or name space), the memory
+    /// to sort the index again was not available, or a change held back in [`Deferred`] was never
+    /// resolved: only a new scan brings the index up to date.
     pub rescan: bool,
 }
 
@@ -214,8 +215,8 @@ impl VolumeIndex {
         }
         let mut applied = Applied { changed: p.changed, rescan: p.out_of_room };
         let mut waiting = std::mem::take(&mut p.deferred);
-        if p.changed {
-            p.finish();
+        if p.changed && !p.finish() {
+            applied.rescan = true;
         }
         // Resolved once the index no longer has the folder there: it was moved (a rename of a
         // folder the index did not have adds it with its contents) or removed with its contents.
@@ -570,8 +571,10 @@ impl Patcher<'_> {
         }
     }
 
-    /// Removes what was below removed folders and brings the sort orders up to date.
-    fn finish(mut self) {
+    /// Removes what was below removed folders and brings the sort orders up to date. Returns
+    /// false when the memory to sort by path was not available.
+    fn finish(mut self) -> bool {
+        let mut sorted = true;
         if self.removed_dir {
             self.detach_orphans();
         }
@@ -603,13 +606,17 @@ impl Patcher<'_> {
 
         if self.dir_moved || self.named.len() > PATH_MERGE_LIMIT {
             // Folders changed place, so whole subtrees move: sort again, as a scan does.
-            let rank = directory_ranks(entries, &lower_of);
-            let mut by_path = v.by_name.clone();
-            par_sort_by(&mut by_path, |&a, &b| {
-                let (pa, pb) = (entries[a as usize].parent, entries[b as usize].parent);
-                rank[pa as usize].cmp(&rank[pb as usize]).then_with(|| by_lower(a, b))
-            });
-            v.by_path = by_path;
+            v.by_path.clear();
+            v.by_path.extend_from_slice(&v.by_name);
+            match directory_ranks(entries, &lower_of) {
+                Ok(rank) => par_sort_by(&mut v.by_path, |&a, &b| {
+                    let (pa, pb) = (entries[a as usize].parent, entries[b as usize].parent);
+                    rank[pa as usize].cmp(&rank[pb as usize]).then_with(|| by_lower(a, b))
+                }),
+                // Every item is still listed, but in the order of the names: only a new scan
+                // sorts them again.
+                Err(_) => sorted = false,
+            }
         } else if !self.named.is_empty() || any_removed {
             // The folders kept their relative order, so comparing the chains of folder names
             // above two entries orders them as the folders' ranks would, without computing those.
@@ -655,6 +662,7 @@ impl Patcher<'_> {
         if (dead_slots > COMPACT_MIN_SLOTS && dead_slots > live_count / 2) || (v.dead_name_bytes > COMPACT_MIN_BYTES && v.dead_name_bytes > arena / 2) {
             compact(v);
         }
+        sorted
     }
 
     /// Removes the entries below removed folders (they stay linked to the unused slots).
@@ -751,7 +759,7 @@ fn compact(v: &mut VolumeIndex) {
     if b.check_capacity().is_err() {
         return;
     }
-    let mut fresh = b.finish(v.source, v.build_time);
+    let Ok(mut fresh) = b.finish(v.source, v.build_time) else { return };
     fresh.built_at = v.built_at;
     fresh.volume_id = v.volume_id;
     *v = fresh;
@@ -823,7 +831,7 @@ mod tests {
                 let id = b.push(name, ids[&self.key(&parent)], m.attrs, m.size, m.mtime);
                 ids.insert(key.clone(), id);
             }
-            b.finish(Source::Walk, Duration::ZERO)
+            b.finish(Source::Walk, Duration::ZERO).unwrap()
         }
     }
 
@@ -879,7 +887,7 @@ mod tests {
             assert_eq!(order.len(), live);
         }
         let mut sizes = v.entries.clone();
-        compute_folder_sizes(&mut sizes);
+        compute_folder_sizes(&mut sizes).unwrap();
         let in_use = |(i, e): &(usize, &Entry)| *i == 0 || e.parent != NONE;
         assert!(
             sizes.iter().enumerate().filter(in_use).all(|(i, e)| e.size == v.entries[i].size),

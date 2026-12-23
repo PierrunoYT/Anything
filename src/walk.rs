@@ -177,7 +177,7 @@ pub fn walk_volume(
     anyhow::ensure!(!shared.gone.load(Ordering::Relaxed), "the drive went away during the scan");
     std::fs::read_dir(root)?;
     builder.check_capacity()?;
-    Ok(builder.finish(Source::Walk, start.elapsed()))
+    Ok(builder.finish(Source::Walk, start.elapsed())?)
 }
 
 /// Whether `error` says that the drive is no longer there, rather than one item on it.

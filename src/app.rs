@@ -2378,7 +2378,7 @@ mod tests {
         for (size, name) in files.iter().enumerate() {
             b.push(name, 0, 0, size as u64, 0);
         }
-        app.index = Index::default().with_volume(Arc::new(b.finish(Source::Walk, Duration::ZERO)));
+        app.index = Index::default().with_volume(Arc::new(b.finish(Source::Walk, Duration::ZERO).unwrap()));
         search(app);
     }
 
