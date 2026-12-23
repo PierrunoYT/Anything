@@ -63,6 +63,9 @@ All notable changes to this project are documented here. The format follows
 - Fast NTFS indexing: putting the computer to sleep while a drive is being read no longer turns
   fast indexing off. The time asleep counted as silence from the helper.
 - The notification area icon shows its name when the pointer rests on it; no tooltip appeared.
+- When Anything runs as administrator, its notification area icon comes back after Explorer
+  restarts. Windows withheld Explorer's announcement, so the icon was gone and a hidden Anything
+  could only be reached with the hotkey or by starting it again.
 
 ### Security
 

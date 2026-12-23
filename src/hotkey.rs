@@ -615,11 +615,17 @@ mod platform {
         if hwnd.is_null() {
             return Err(io::Error::last_os_error());
         }
-        // Lets a second start reach an instance running as administrator. This one message only
-        // shows the window; Windows blocks the others from programs with fewer rights.
-        // SAFETY: `hwnd` is the window just created; the extra-information pointer may be null.
-        unsafe {
-            ChangeWindowMessageFilterEx(hwnd, WM_SHOW_MAIN, MSGFLT_ALLOW, std::ptr::null_mut());
+        // SAFETY: the name is NUL-terminated and outlives the call.
+        let taskbar_created = unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) };
+        TASKBAR_CREATED.set(taskbar_created);
+        // Lets a second start and Explorer reach an instance running as administrator. These
+        // messages only show the window and add the icon again after Explorer restarted; Windows
+        // blocks the others from programs with fewer rights.
+        for message in [WM_SHOW_MAIN, taskbar_created] {
+            // SAFETY: `hwnd` is the window just created; the extra-information pointer may be null.
+            unsafe {
+                ChangeWindowMessageFilterEx(hwnd, message, MSGFLT_ALLOW, std::ptr::null_mut());
+            }
         }
         Ok(hwnd)
     }
@@ -661,8 +667,6 @@ mod platform {
                         return;
                     }
                 };
-                // SAFETY: the name is NUL-terminated and outlives the call.
-                TASKBAR_CREATED.set(unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) });
                 // The app only notices that the thread has ended when it next runs its logic, which
                 // a hidden window does not do unless asked to.
                 let wake = ctx.clone();
