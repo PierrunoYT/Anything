@@ -24,7 +24,10 @@ Each drive is one immutable `VolumeIndex`, shared through `Arc` and swapped atom
 re-index completes or, on Windows, when followed changes were applied to a copy (see Live
 updates below). Entries are fixed-size structs (parent id, attributes, size, FILETIME, offsets
 into two string arenas: original names and lowercased names). Entry 0 is the drive root; full
-paths are rebuilt on demand by walking parent ids, so no path strings are stored.
+paths are rebuilt on demand by walking parent ids, so no path strings are stored. One function,
+`fold_case`, lowercases stored names, the names live updates look up, query text and the quick
+bar's ranking term, so they always agree; it writes every small sigma as `σ`, whatever its place
+in the word. Names are shown and paths opened in their original form.
 
 Four sort orders (`by_name`, `by_path`, `by_size`, `by_date`) are precomputed with a parallel
 merge sort when the index is built, one after another so a build never runs more sort threads
@@ -241,8 +244,9 @@ magic and version, drive letter (`/` on Linux and macOS), volume id (the volume 
 on Linux and macOS the root's device number), source, build time, both name arenas, the entry
 table and the four sort orders. A cache whose volume id differs from the drive's (another disk
 that now has the letter) is not loaded, and does not count as a newer snapshot when saving.
-Version 4 orders equal names in `by_name` by parent id; a version 3 cache is not loaded, so the
-drive is indexed again once.
+Version 4 orders equal names in `by_name` by parent id, and version 5 holds lowercased names as
+`fold_case` makes them; a cache of an earlier version is not loaded, so the drive is indexed
+again once.
 
 Each save writes and syncs its own staging file, `<letter>.<pid>-<n>.tmp`, created exclusively so
 concurrent saves never share one, and renames it into place, so readers always see a whole

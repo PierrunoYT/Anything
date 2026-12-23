@@ -2,6 +2,7 @@
 //! millions of entries can be scanned per keystroke.
 
 use crate::util::{SEP, volume_name};
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::fs;
 use std::io::{self, BufWriter, Read, Write};
@@ -403,20 +404,27 @@ fn by_name_order<'a>(entries: &[Entry], lower_of: &impl Fn(u32) -> &'a str, a: u
         .then(a.cmp(&b))
 }
 
+/// The form of names and query text that is compared without case: lowercase, with `σ` for every
+/// lowercase sigma. (`str::to_lowercase` turns a `Σ` at the end of a word into `ς`, so whether it
+/// matched depended on what follows it in the name.) Names are stored in this form, so a change
+/// to it needs a new [`CACHE_MAGIC`] version.
+pub fn fold_case(text: &str) -> Cow<'_, str> {
+    if !text.is_ascii() {
+        let lower = text.chars().flat_map(char::to_lowercase);
+        Cow::Owned(lower.map(|c| if c == 'ς' { 'σ' } else { c }).collect())
+    } else if text.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(text.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
 /// The lowercase form [`store_name`] stores for `name`, which live updates look names up by.
 /// Cut to `u16::MAX` bytes on a character boundary.
 #[cfg(windows)]
-fn lower_key(name: &str) -> std::borrow::Cow<'_, str> {
-    use std::borrow::Cow;
-    let name = truncate_name(name);
-    // ASCII names (nearly all) keep their length; others may grow when lowercased.
-    let lowered: Cow<str> = if !name.is_ascii() {
-        Cow::Owned(name.to_lowercase())
-    } else if name.bytes().any(|b| b.is_ascii_uppercase()) {
-        Cow::Owned(name.to_ascii_lowercase())
-    } else {
-        Cow::Borrowed(name)
-    };
+fn lower_key(name: &str) -> Cow<'_, str> {
+    // Names outside ASCII may grow when lowercased.
+    let lowered = fold_case(truncate_name(name));
     if lowered.len() <= u16::MAX as usize {
         return lowered;
     }
@@ -433,8 +441,8 @@ fn store_name(names: &mut String, lower: &mut String, limit: usize, name: &str) 
     let name = truncate_name(name);
     // ASCII names (nearly all) are lowercased in place, without allocating; others may change
     // length.
-    let lowered = (!name.is_ascii()).then(|| name.to_lowercase());
-    let lowered_len = lowered.as_ref().map_or(name.len(), String::len);
+    let lowered = (!name.is_ascii()).then(|| fold_case(name));
+    let lowered_len = lowered.as_ref().map_or(name.len(), |l| l.len());
     if names.len() + name.len() > limit || lower.len() + lowered_len > limit {
         return None;
     }
@@ -651,8 +659,9 @@ where
 
 // ─── Disk cache ─────────────────────────────────────────────────────────────
 
-/// Version 4 orders equal names by folder (see [`by_name_order`]).
-const CACHE_MAGIC: &[u8; 8] = b"FFSIDX\0\x04";
+/// Version 4 orders equal names by folder (see [`by_name_order`]), version 5 stores lowercase
+/// names as [`fold_case`] makes them.
+const CACHE_MAGIC: &[u8; 8] = b"FFSIDX\0\x05";
 /// Largest cache file that is read: about 40 million entries at roughly 100 bytes each.
 const MAX_CACHE_BYTES: u64 = 4 << 30;
 /// Most entries a cache may hold, the NTFS reader's record limit. The file size alone allowed

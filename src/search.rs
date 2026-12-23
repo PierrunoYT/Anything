@@ -16,7 +16,7 @@
 //! - `regex:^a.*z$`    regular expression on the name
 //! - `path:foo`        force a term to match the full path
 
-use crate::index::{Index, SortKey, VolumeIndex, thread_count};
+use crate::index::{Index, SortKey, VolumeIndex, fold_case, thread_count};
 use crate::util::{
     SEP, TICKS_PER_SEC, add_days, local_midnight, local_midnight_today, local_today, native_separators, now_filetime, parse_date,
 };
@@ -264,7 +264,7 @@ fn parse_term(term: Term, opts: SearchOptions, case: bool) -> Result<Vec<Test>, 
                     .split([';', ',', '|'])
                     .map(|e| e.trim().trim_start_matches('.'))
                     .filter(|e| !e.is_empty())
-                    .map(|e| if case { e.to_string() } else { e.to_lowercase() })
+                    .map(|e| if case { e.to_string() } else { fold_case(e).into_owned() })
                     .collect();
                 return Ok(vec![Test::Ext { exts, case }]);
             }
@@ -299,7 +299,7 @@ fn plain_test(term: Term, path: bool, case: bool) -> Result<Test, String> {
 /// Query text as the names it is compared with are stored.
 fn literal(text: &str, case: bool) -> String {
     let text = native_separators(text);
-    if case { text } else { text.to_lowercase() }
+    if case { text } else { fold_case(&text).into_owned() }
 }
 
 /// The regex for a wildcard term: `*` is any text, `?` one character, the rest is literal. It
@@ -1280,6 +1280,23 @@ mod tests {
         assert_eq!(found(&files, "*übung*", case), Vec::<&str>::new());
         assert_eq!(found(&files, "*ÜBUNG*", case), ["ÜBUNG.txt"]);
         assert_eq!(found(&files, "?.txt", case), ["ü.txt", "İ.txt"]);
+    }
+
+    /// Lowercase `Σ` is `ς` at the end of a word and `σ` elsewhere. Names and queries were
+    /// lowercased with that rule, so `ΟΔΟΣ` missed `ΟΔΟΣ.txt` (`οδοσ.txt`, as `.` is followed by
+    /// a letter), and `ΣΥΜΒΑΣ` missed `ΣΥΜΒΑΣΗ`.
+    #[test]
+    fn greek_sigmas_are_one_letter() {
+        let files = ["ΟΔΟΣ.txt", "οδος", "ΣΥΜΒΑΣΗ.pdf", "a.ΟΔΟΣ"];
+        let any = |text| found(&files, text, SearchOptions::default());
+        for text in ["ΟΔΟΣ", "οδος", "οδοσ", "\"οδος\"", "*οδος*"] {
+            assert_eq!(any(text), ["ΟΔΟΣ.txt", "οδος", "a.ΟΔΟΣ"], "{text}");
+        }
+        assert_eq!(any("ΣΥΜΒΑΣ"), ["ΣΥΜΒΑΣΗ.pdf"]);
+        assert_eq!(any("*ΟΔΟΣ"), ["οδος", "a.ΟΔΟΣ"]);
+        assert_eq!(any("ext:οδος"), ["a.ΟΔΟΣ"]);
+        let case = SearchOptions { match_case: true, ..Default::default() };
+        assert_eq!(found(&files, "οδος", case), ["οδος"]);
     }
 
     /// Quotes make only the text inside them literal. One quoted part used to make a whole term

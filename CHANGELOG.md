@@ -23,8 +23,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
-- The index cache format changed (equal names are now ordered by folder), so the first start
-  after updating indexes every drive again.
+- The index cache format changed (equal names are now ordered by folder, and lowercase names are
+  stored in a new form), so the first start after updating indexes every drive again.
 
 ### Fixed
 
@@ -108,6 +108,8 @@ All notable changes to this project are documented here. The format follows
 - Only the text inside quotes is literal: `"foo bar"|"baz qux"` finds either name and
   `*"my report"*.pdf` uses its wildcards, where one quoted part used to turn the whole term into
   text. After `path:`, quoted `|`, `*` and `?` are now literal text too.
+- Greek names ending in a sigma are found: `ΟΔΟΣ` and `οδος` find `ΟΔΟΣ.txt`, and `ΣΥΜΒΑΣ` finds
+  `ΣΥΜΒΑΣΗ.pdf`. The final form `ς` and `σ` now count as the same letter unless Match case is on.
 
 ### Security
 

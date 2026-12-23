@@ -7,7 +7,7 @@
 
 use crate::actions;
 use crate::hotkey::{self, BarRequest, BarSignals};
-use crate::index::{ATTR_HIDDEN, ATTR_SYSTEM, Index, VolumeIndex};
+use crate::index::{ATTR_HIDDEN, ATTR_SYSTEM, Index, VolumeIndex, fold_case};
 use crate::search::{Hit, SearchOptions, Searcher, Sort};
 use crate::util::{group_digits, win32_alias};
 use crossbeam_channel::Sender;
@@ -86,7 +86,7 @@ fn terms(query: &str) -> impl Iterator<Item = &str> {
 /// is. A quoted phrase is plain text whatever it holds; with an operator in front
 /// (`!"old copy"`, `folder:"my docs"`) it is not.
 fn plain_term(query: &str) -> String {
-    terms(query)
+    let term = terms(query)
         .find_map(|term| {
             if term.starts_with('"') {
                 Some(term.trim_matches('"'))
@@ -96,8 +96,9 @@ fn plain_term(query: &str) -> String {
                 Some(term)
             }
         })
-        .unwrap_or_default()
-        .to_lowercase()
+        .unwrap_or_default();
+    // As the names it is compared with are stored.
+    fold_case(term).into_owned()
 }
 
 fn is_launchable(lower_name: &str) -> bool {
@@ -592,6 +593,13 @@ mod tests {
             ranked(&names, "\"visual studio\"", 10),
             ["visual studio.exe", "visual studio", "my visual studio notes"]
         );
+    }
+
+    /// The term is compared with names lowercased by the index, where every small sigma is `σ`.
+    #[test]
+    fn terms_rank_as_names_are_stored() {
+        let names = [("η ΟΔΟΣ", 0), ("ΟΔΟΣ κέντρου", 0)];
+        assert_eq!(ranked(&names, "οδος", 10), ["ΟΔΟΣ κέντρου", "η ΟΔΟΣ"]);
     }
 
     #[test]
