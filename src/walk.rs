@@ -31,8 +31,13 @@ const PSEUDO_FOLDERS: &[&str] = if cfg!(windows) {
 /// State every worker shares.
 struct Shared<'a> {
     next_id: AtomicU32,
+    /// Set once the scan has failed, for one of the reasons below or because the collector could
+    /// not store an entry: the workers end.
+    failed: AtomicBool,
     /// Set when ids ran out: entry ids are `u32` and `NONE` is reserved (MIN-04).
     out_of_ids: AtomicBool,
+    /// Set when a worker could not get the memory for what it found.
+    out_of_memory: AtomicBool,
     /// Set when the drive itself went away (unplugged, dismounted): what was read is only a part.
     gone: AtomicBool,
     /// Folders found but not finished, wherever they wait.
@@ -49,7 +54,35 @@ struct Shared<'a> {
     visited: std::sync::Mutex<std::collections::HashSet<(u64, u64)>>,
 }
 
-impl Shared<'_> {
+impl<'a> Shared<'a> {
+    /// The state of a scan whose root is waiting to be read; ids start at `first_id`.
+    fn new(first_id: u32, skipped: &'a AtomicUsize, not_followed: &'a AtomicUsize, cancel: &'a AtomicBool) -> Self {
+        Shared {
+            next_id: AtomicU32::new(first_id),
+            failed: AtomicBool::new(false),
+            out_of_ids: AtomicBool::new(false),
+            out_of_memory: AtomicBool::new(false),
+            gone: AtomicBool::new(false),
+            pending: AtomicUsize::new(1),
+            skipped,
+            not_followed,
+            cancel,
+            #[cfg(unix)]
+            visited: Default::default(),
+        }
+    }
+
+    /// Whether the workers should end: the scan failed or was cancelled.
+    fn stopped(&self) -> bool {
+        self.failed.load(Ordering::Relaxed) || self.cancel.load(Ordering::Relaxed)
+    }
+
+    /// Ends the scan because of `why`, one of the flags above.
+    fn fail(&self, why: &AtomicBool) {
+        why.store(true, Ordering::Relaxed);
+        self.failed.store(true, Ordering::Relaxed);
+    }
+
     /// Counts an item that could not be read because of `error`.
     fn skip(&self, error: &std::io::Error) {
         self.skipped.fetch_add(1, Ordering::Relaxed);
@@ -59,11 +92,15 @@ impl Shared<'_> {
     }
 
     /// Whether the folder with this metadata (not followed) is walked for the first time; marks
-    /// it walked.
+    /// it walked. Without the memory for that the scan fails.
     #[cfg(unix)]
     fn first_visit(&self, meta: &std::fs::Metadata) -> bool {
         use std::os::unix::fs::MetadataExt;
         let mut visited = self.visited.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if visited.try_reserve(1).is_err() {
+            self.fail(&self.out_of_memory);
+            return false;
+        }
         visited.insert((meta.dev(), meta.ino()))
     }
 
@@ -98,17 +135,7 @@ pub fn walk_volume(
     let start = Instant::now();
     std::fs::read_dir(root)?; // fail early when the drive is not readable
 
-    let shared = Shared {
-        next_id: AtomicU32::new(1),
-        out_of_ids: AtomicBool::new(false),
-        gone: AtomicBool::new(false),
-        pending: AtomicUsize::new(1),
-        skipped,
-        not_followed,
-        cancel,
-        #[cfg(unix)]
-        visited: Default::default(),
-    };
+    let shared = Shared::new(1, skipped, not_followed, cancel);
     #[cfg(unix)]
     shared.first_visit(&std::fs::metadata(root)?);
     let (work_tx, work_rx) = unbounded::<(PathBuf, u32)>();
@@ -130,13 +157,13 @@ pub fn walk_volume(
             let shared = &shared;
             let worker = std::thread::Builder::new().name("folder-scan".into()).spawn_scoped(s, move || {
                 let mut local = Vec::new();
-                loop {
+                while !shared.stopped() {
                     let (dir, dir_id) = match local.pop() {
                         Some(job) => job,
                         None => match work_rx.recv_timeout(Duration::from_millis(5)) {
                             Ok(job) => job,
                             Err(RecvTimeoutError::Timeout) => {
-                                if shared.pending.load(Ordering::Acquire) == 0 || cancel.load(Ordering::Relaxed) {
+                                if shared.pending.load(Ordering::Acquire) == 0 {
                                     break;
                                 }
                                 continue;
@@ -144,9 +171,7 @@ pub fn walk_volume(
                             Err(RecvTimeoutError::Disconnected) => break,
                         },
                     };
-                    if !cancel.load(Ordering::Relaxed) {
-                        read_one_dir(&dir, dir_id, shared, &mut local, &work_tx, &out_tx);
-                    }
+                    read_one_dir(&dir, dir_id, shared, &mut local, &work_tx, &out_tx);
                     shared.pending.fetch_sub(1, Ordering::AcqRel);
                 }
             });
@@ -161,6 +186,11 @@ pub fn walk_volume(
             for raw in batch {
                 builder.set(raw.idx, &raw.name, raw.parent, raw.attrs, raw.size, raw.mtime);
             }
+            if builder.check_capacity().is_err() {
+                // The batches still sent are taken, so no worker waits for ever to send one.
+                shared.failed.store(true, Ordering::Relaxed);
+                continue;
+            }
             progress.store(builder.len(), Ordering::Relaxed);
         }
     });
@@ -172,11 +202,12 @@ pub fn walk_volume(
     if shared.out_of_ids.load(Ordering::Relaxed) {
         anyhow::bail!("the drive has more than {} entries", NONE - 1);
     }
+    anyhow::ensure!(!shared.out_of_memory.load(Ordering::Relaxed), "not enough memory for the index");
+    builder.check_capacity()?;
     // A drive that went away part-way left its remaining folders "unreadable": the part that was
     // read must not replace a complete index. The root is read again for the errors only it gives.
     anyhow::ensure!(!shared.gone.load(Ordering::Relaxed), "the drive went away during the scan");
     std::fs::read_dir(root)?;
-    builder.check_capacity()?;
     Ok(builder.finish(Source::Walk, start.elapsed())?)
 }
 
@@ -207,7 +238,7 @@ fn usable_name(name: &OsStr) -> Option<&str> {
 }
 
 /// Lists one folder, streaming its entries to the collector in batches of at most [`BATCH`] and
-/// queueing its subfolders. Stops part-way when the walk is cancelled.
+/// queueing its subfolders. Stops part-way when the walk failed or is cancelled.
 fn read_one_dir(
     dir: &Path,
     dir_id: u32,
@@ -226,7 +257,11 @@ fn read_one_dir(
     };
     let mut batch = Vec::new();
     for entry in rd {
-        if shared.cancel.load(Ordering::Relaxed) || shared.out_of_ids.load(Ordering::Relaxed) {
+        if shared.stopped() {
+            return;
+        }
+        if batch.try_reserve(1).is_err() || local.try_reserve(1).is_err() {
+            shared.fail(&shared.out_of_memory);
             return;
         }
         let entry = match entry {
@@ -261,7 +296,7 @@ fn read_one_dir(
             attrs |= ATTR_HIDDEN;
         }
         let Some(idx) = next_entry_id(&shared.next_id) else {
-            shared.out_of_ids.store(true, Ordering::Relaxed);
+            shared.fail(&shared.out_of_ids);
             break;
         };
         if lossy {
@@ -364,6 +399,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let hidden: Vec<&str> = v.by_name.iter().filter(|&&i| v.entry(i).attrs & ATTR_HIDDEN != 0).map(|&i| v.name(i)).collect();
         assert_eq!(hidden, [".config"]);
+    }
+
+    /// Running out of memory while the found files were collected ended the process. The scan
+    /// now fails, and its workers end although much of the tree is still to be read.
+    #[test]
+    fn running_out_of_memory_fails_the_scan() {
+        let root = std::env::temp_dir().join(format!("anything-walk-memory-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for d in 0..40 {
+            let dir = root.join(format!("d{d}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            for f in 0..100 {
+                std::fs::write(dir.join(format!("{f}{}", "x".repeat(100))), "").unwrap();
+            }
+        }
+        let zero = || AtomicUsize::new(0);
+        // This thread collects, so the tables' growth is what is refused.
+        let scan = || walk_volume('T', &root, &zero(), &zero(), &zero(), &AtomicBool::new(false));
+        let (mut failed, mut found) = (0, 0);
+        for refuse in 1..=4 {
+            let (result, refused) = crate::index::tests::refusing(refuse, scan);
+            assert!(refused);
+            match result {
+                Ok(v) => found = v.len(),
+                Err(e) => {
+                    assert!(e.to_string().contains("memory"), "{e}");
+                    failed += 1;
+                }
+            }
+        }
+        let whole = scan().unwrap().len();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!((failed, found, whole), (4, 0, 4040));
     }
 
     #[test]
@@ -471,17 +539,8 @@ mod tests {
 
     /// Like `read_alone`, handing out ids from `first_id`; also says whether ids ran out.
     fn read_alone_from(dir: &Path, first_id: u32, skipped: &AtomicUsize, cancel: &AtomicBool) -> (Vec<Vec<Raw>>, bool) {
-        let shared = Shared {
-            next_id: AtomicU32::new(first_id),
-            out_of_ids: AtomicBool::new(false),
-            gone: AtomicBool::new(false),
-            pending: AtomicUsize::new(1),
-            skipped,
-            not_followed: &AtomicUsize::new(0),
-            cancel,
-            #[cfg(unix)]
-            visited: Default::default(),
-        };
+        let not_followed = AtomicUsize::new(0);
+        let shared = Shared::new(first_id, skipped, &not_followed, cancel);
         let (work_tx, _work_rx) = unbounded();
         let (out_tx, out_rx) = unbounded();
         read_one_dir(dir, 0, &shared, &mut Vec::new(), &work_tx, &out_tx);
@@ -534,17 +593,8 @@ mod tests {
         std::fs::write(bad.join("inner.txt"), "").unwrap();
         let (skipped, not_followed) = (AtomicUsize::new(0), AtomicUsize::new(0));
         let (tx, rx) = unbounded();
-        let shared = Shared {
-            next_id: AtomicU32::new(1),
-            out_of_ids: AtomicBool::new(false),
-            gone: AtomicBool::new(false),
-            pending: AtomicUsize::new(1),
-            skipped: &skipped,
-            not_followed: &not_followed,
-            cancel: &AtomicBool::new(false),
-            #[cfg(unix)]
-            visited: Default::default(),
-        };
+        let cancel = AtomicBool::new(false);
+        let shared = Shared::new(1, &skipped, &not_followed, &cancel);
         let (out_tx, out_rx) = unbounded();
         read_one_dir(&dir, 0, &shared, &mut Vec::new(), &tx, &out_tx);
         drop(out_tx);
@@ -575,16 +625,8 @@ mod tests {
         std::fs::write(dir.join("?"), "").unwrap();
         let (skipped, not_followed) = (AtomicUsize::new(0), AtomicUsize::new(0));
         let (tx, _rx) = unbounded();
-        let shared = Shared {
-            next_id: AtomicU32::new(1),
-            out_of_ids: AtomicBool::new(false),
-            gone: AtomicBool::new(false),
-            pending: AtomicUsize::new(1),
-            skipped: &skipped,
-            not_followed: &not_followed,
-            cancel: &AtomicBool::new(false),
-            visited: Default::default(),
-        };
+        let cancel = AtomicBool::new(false);
+        let shared = Shared::new(1, &skipped, &not_followed, &cancel);
         let (out_tx, out_rx) = unbounded();
         read_one_dir(&dir, 0, &shared, &mut Vec::new(), &tx, &out_tx);
         drop(out_tx);

@@ -372,7 +372,7 @@ impl Patcher<'_> {
     /// Stores a new entry in folder `parent`.
     fn attach(&mut self, parent: u32, name: &str, m: Meta) -> Option<u32> {
         let id = self.v.entries.len();
-        let stored = if id < NONE as usize { store_name(&mut self.v.names, &mut self.v.lower, u32::MAX as usize, name) } else { None };
+        let stored = if id < NONE as usize { store_name(&mut self.v.names, &mut self.v.lower, u32::MAX as usize, name).ok() } else { None };
         let Some(n) = stored else {
             self.out_of_room = true;
             return None;
@@ -442,7 +442,7 @@ impl Patcher<'_> {
 
     fn set_name(&mut self, id: u32, name: &str) {
         let old = self.v.lower_name(id).to_owned();
-        let Some(n) = store_name(&mut self.v.names, &mut self.v.lower, u32::MAX as usize, name) else {
+        let Ok(n) = store_name(&mut self.v.names, &mut self.v.lower, u32::MAX as usize, name) else {
             self.out_of_room = true;
             return;
         };

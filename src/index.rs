@@ -239,8 +239,23 @@ pub struct VolumeBuilder {
     entries: Vec<Entry>,
     /// Largest size of each name arena: entries address names with `u32` offsets.
     arena_limit: usize,
-    /// Set once a name did not fit; see [`VolumeBuilder::check_capacity`].
-    full: bool,
+    /// Why the first entry that could not be stored was not. Nothing is kept from then on; see
+    /// [`VolumeBuilder::check_capacity`].
+    failed: Option<NoRoom>,
+}
+
+/// Why an entry could not be stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NoRoom {
+    /// The name arenas are full: entries address names with `u32` offsets.
+    Names,
+    Memory,
+}
+
+impl From<TryReserveError> for NoRoom {
+    fn from(_: TryReserveError) -> Self {
+        NoRoom::Memory
+    }
 }
 
 impl VolumeBuilder {
@@ -248,11 +263,11 @@ impl VolumeBuilder {
     pub fn new(letter: char) -> Self {
         let mut b = Self {
             letter,
-            names: String::with_capacity(1 << 20),
-            lower: String::with_capacity(1 << 20),
-            entries: Vec::with_capacity(1 << 16),
+            names: String::new(),
+            lower: String::new(),
+            entries: Vec::new(),
             arena_limit: u32::MAX as usize,
-            full: false,
+            failed: None,
         };
         b.push(&volume_name(letter), NONE, ATTR_DIRECTORY, 0, 0);
         b
@@ -272,22 +287,29 @@ impl VolumeBuilder {
         self.lower.try_reserve(name_bytes)
     }
 
-    /// Fails when some name did not fit the name arenas (more than 4 GiB of names), instead of
-    /// letting their `u32` offsets wrap onto other names (MIN-04).
+    /// Fails when some entry could not be stored: its name did not fit the name arenas (more than
+    /// 4 GiB of names), whose `u32` offsets would wrap onto other names (MIN-04), or the memory
+    /// for it was not available.
     pub fn check_capacity(&self) -> io::Result<()> {
-        if self.full {
-            return Err(io::Error::other("the drive has more than 4 GiB of file names"));
+        match self.failed {
+            None => Ok(()),
+            Some(NoRoom::Names) => Err(io::Error::other("the drive has more than 4 GiB of file names")),
+            Some(NoRoom::Memory) => Err(io::Error::new(io::ErrorKind::OutOfMemory, "not enough memory for the index")),
         }
-        Ok(())
     }
 
-    fn make_entry(&mut self, name: &str, parent: u32, attrs: u32, size: u64, mtime: i64) -> Entry {
-        let stored = if self.full { None } else { store_name(&mut self.names, &mut self.lower, self.arena_limit, name) };
-        let Some(n) = stored else {
-            self.full = true;
-            return Entry { parent, attrs, size, mtime, ..Entry::default() };
-        };
-        Entry {
+    /// Remembers why an entry could not be stored, and frees the tables: they are of no use any
+    /// more, and whoever reports the failure needs memory too.
+    fn fail(&mut self, why: NoRoom) {
+        self.failed = Some(why);
+        self.names = String::new();
+        self.lower = String::new();
+        self.entries = Vec::new();
+    }
+
+    fn make_entry(&mut self, name: &str, parent: u32, attrs: u32, size: u64, mtime: i64) -> Result<Entry, NoRoom> {
+        let n = store_name(&mut self.names, &mut self.lower, self.arena_limit, name)?;
+        Ok(Entry {
             name_off: n.name_off,
             lower_off: n.lower_off,
             parent,
@@ -296,13 +318,15 @@ impl VolumeBuilder {
             attrs,
             size,
             mtime,
-        }
+        })
     }
 
+    /// Stores an entry and returns its id, which means nothing once [`VolumeBuilder::check_capacity`]
+    /// fails.
     pub fn push(&mut self, name: &str, parent: u32, attrs: u32, size: u64, mtime: i64) -> u32 {
-        let e = self.make_entry(name, parent, attrs, size, mtime);
-        self.entries.push(e);
-        (self.entries.len() - 1) as u32
+        let id = self.entries.len() as u32;
+        self.store(id, name, parent, attrs, size, mtime);
+        id
     }
 
     /// Stores an entry at a pre-assigned id, growing the table as needed. A name that is not one
@@ -310,18 +334,32 @@ impl VolumeBuilder {
     /// saved cache stays loadable.
     pub fn set(&mut self, idx: u32, name: &str, parent: u32, attrs: u32, size: u64, mtime: i64) {
         let name = if valid_name(name) { name } else { "?" };
-        let e = self.make_entry(name, parent, attrs, size, mtime);
-        let idx = idx as usize;
-        if idx >= self.entries.len() {
-            self.entries.resize(idx + 1, Entry { parent: NONE, ..Entry::default() });
+        self.store(idx, name, parent, attrs, size, mtime);
+    }
+
+    fn store(&mut self, idx: u32, name: &str, parent: u32, attrs: u32, size: u64, mtime: i64) {
+        if self.failed.is_some() {
+            return;
         }
-        self.entries[idx] = e;
+        let idx = idx as usize;
+        let missing = (idx + 1).saturating_sub(self.entries.len());
+        let room = self.entries.try_reserve(missing).map_err(NoRoom::from);
+        match room.and_then(|()| self.make_entry(name, parent, attrs, size, mtime)) {
+            Ok(e) => {
+                if missing > 0 {
+                    self.entries.resize(idx + 1, Entry { parent: NONE, ..Entry::default() });
+                }
+                self.entries[idx] = e;
+            }
+            Err(why) => self.fail(why),
+        }
     }
 
     /// Sums up the folder sizes and sorts the entries. Fails when the memory for that is not
     /// available, instead of aborting the process: the tables take hundreds of megabytes on a
     /// drive with millions of files.
     pub fn finish(mut self, source: Source, build_time: Duration) -> io::Result<VolumeIndex> {
+        self.check_capacity()?;
         compute_folder_sizes(&mut self.entries)?;
 
         let entries = &self.entries;
@@ -467,17 +505,19 @@ fn lower_key(name: &str) -> Cow<'_, str> {
     Cow::Owned(lowered[..end].to_owned())
 }
 
-/// Appends `name` (truncated) and its lowercase form to the arenas, or returns `None`, leaving
-/// them as they were, when either would grow past `limit` bytes.
-fn store_name(names: &mut String, lower: &mut String, limit: usize, name: &str) -> Option<StoredName> {
+/// Appends `name` (truncated) and its lowercase form to the arenas, or fails, leaving them as they
+/// were, when either would grow past `limit` bytes or the memory is not available.
+fn store_name(names: &mut String, lower: &mut String, limit: usize, name: &str) -> Result<StoredName, NoRoom> {
     let name = truncate_name(name);
     // ASCII names (nearly all) are lowercased in place, without allocating; others may change
     // length.
     let lowered = (!name.is_ascii()).then(|| fold_case(name));
     let lowered_len = lowered.as_ref().map_or(name.len(), |l| l.len());
     if names.len() + name.len() > limit || lower.len() + lowered_len > limit {
-        return None;
+        return Err(NoRoom::Names);
     }
+    names.try_reserve(name.len())?;
+    lower.try_reserve(lowered_len)?;
     let name_off = names.len() as u32;
     names.push_str(name);
     let lower_off = lower.len() as u32;
@@ -490,7 +530,7 @@ fn store_name(names: &mut String, lower: &mut String, limit: usize, name: &str) 
     while !lower.is_char_boundary(lower_end) {
         lower_end -= 1;
     }
-    Some(StoredName { name_off, name_len: name.len() as u16, lower_off, lower_len: (lower_end - lower_off as usize) as u16 })
+    Ok(StoredName { name_off, name_len: name.len() as u16, lower_off, lower_len: (lower_end - lower_off as usize) as u16 })
 }
 
 fn truncate_name(name: &str) -> &str {
@@ -1315,6 +1355,7 @@ pub mod tests {
         b.push("fghij", 0, 0, 1, 0);
         assert!(b.check_capacity().is_err());
         assert!(b.names.len() <= b.arena_limit && b.lower.len() <= b.arena_limit);
+        assert!(b.finish(Source::Walk, Duration::ZERO).is_err());
     }
 
     /// The system allocator, except that a test can have it refuse one of the large allocations
@@ -1352,6 +1393,38 @@ pub mod tests {
         }
     }
 
+    /// Runs `f` with the `refuse`-th large allocation of this thread refused. Returns what `f`
+    /// did, and whether it came to that allocation.
+    pub fn refusing<T>(refuse: usize, f: impl FnOnce() -> T) -> (T, bool) {
+        REFUSE.set(refuse);
+        let result = f();
+        (result, REFUSE.replace(0) == 0)
+    }
+
+    /// Running out of memory while a scan's tables grew ended the process. The growth of each is
+    /// refused in turn: entries stop being stored, and the builder says why.
+    #[test]
+    fn running_out_of_memory_while_collecting_is_an_error() {
+        let mut failed = 0;
+        for refuse in 1.. {
+            let mut b = VolumeBuilder::new('C');
+            let ((), refused) = refusing(refuse, || {
+                for i in 0..50_000 {
+                    b.set(i + 1, &format!("name {i}"), 0, 0, 1, 0);
+                }
+            });
+            if !refused {
+                assert!(b.check_capacity().is_ok());
+                assert_eq!(b.finish(Source::Walk, Duration::ZERO).unwrap().len(), 50_000);
+                break;
+            }
+            assert_eq!(b.check_capacity().unwrap_err().kind(), io::ErrorKind::OutOfMemory);
+            assert_eq!(b.finish(Source::Walk, Duration::ZERO).err().unwrap().kind(), io::ErrorKind::OutOfMemory);
+            failed += 1;
+        }
+        assert!(failed > 6, "only {failed} allocations were refused");
+    }
+
     /// Running out of memory while a finished scan was sorted ended the process. Each table's
     /// allocation is refused in turn: `finish` fails, or sorts without it.
     #[test]
@@ -1364,9 +1437,7 @@ pub mod tests {
                 let (parent, attrs) = if i < 30_000 { (i / 2, ATTR_DIRECTORY) } else { (i % 30_000, 0) };
                 b.push(&format!("n{}", i % 977), parent, attrs, u64::from(i % 89), i64::from(i % 7));
             }
-            REFUSE.set(refuse);
-            let result = b.finish(Source::Walk, Duration::ZERO);
-            let refused = REFUSE.replace(0) == 0;
+            let (result, refused) = refusing(refuse, || b.finish(Source::Walk, Duration::ZERO));
             match result {
                 Ok(v) => {
                     assert_eq!(v.len(), 130_000);

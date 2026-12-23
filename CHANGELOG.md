@@ -58,6 +58,8 @@ All notable changes to this project are documented here. The format follows
 - Running out of memory while a finished scan is sorted no longer ends Anything or its NTFS
   helper. The sorting makes do with less memory where it can; otherwise the drive's scan fails
   with a message and its previous index stays.
+- Running out of memory while a folder scan collects the files it finds no longer ends Anything.
+  The scan stops with a message, and the drive's previous index stays.
 - Fast NTFS indexing: a drive whose index is over 4 GiB no longer turns fast indexing off for
   every drive; only that drive is indexed with the folder scan.
 - Fast NTFS indexing: on a slow computer with a very large drive, putting the index together
