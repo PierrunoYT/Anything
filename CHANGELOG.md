@@ -105,6 +105,9 @@ All notable changes to this project are documented here. The format follows
   such as `é`, where only ASCII letters matched before. `[ ]` and `{ }` are ordinary characters
   in a wildcard term, so `foo[1]*` finds `foo[1].txt`, `*[1080p]*` no longer finds every name
   with one of those characters, and `*{abc*` is not an error.
+- Only the text inside quotes is literal: `"foo bar"|"baz qux"` finds either name and
+  `*"my report"*.pdf` uses its wildcards, where one quoted part used to turn the whole term into
+  text. After `path:`, quoted `|`, `*` and `?` are now literal text too.
 
 ### Security
 

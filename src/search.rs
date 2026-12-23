@@ -2,7 +2,8 @@
 //!
 //! Syntax (terms are ANDed, case-insensitive unless "Match case" is on):
 //! - `foo bar`         names containing both `foo` and `bar`
-//! - `"foo bar"`       literal text with a space
+//! - `"foo bar"`       literal text with a space; `!`, `|`, `*`, `?` and prefixes work outside
+//!   the quotes (`"a b"|c`, `*"a b"*.pdf`)
 //! - `!foo`            names not containing `foo`
 //! - `foo|bar`         names containing `foo` or `bar`
 //! - `*.rs`, `a?c`     wildcards match the whole name (`*` any text, `?` one character)
@@ -79,7 +80,8 @@ impl Cmp {
 }
 
 enum Test {
-    Text { finder: memmem::Finder<'static>, path: bool },
+    /// Boxed: a finder is several times larger than every other test.
+    Text { finder: Box<memmem::Finder<'static>>, path: bool },
     /// Like `Text`, matched against the lowercased names or paths unless Match case is on.
     Wildcard { re: Regex, path: bool },
     Regex { re: Regex, path: bool },
@@ -122,49 +124,34 @@ impl Query {
             return Ok(Query { clauses, case });
         }
 
-        for (token, quote_at) in tokenize(text) {
-            // Only the part before the first quote can hold `!` and prefixes; quoted text is
-            // literal. So `!"a b"` and `folder:"my docs"` work, and `"!a"` is just text.
-            let mut head = quote_at.unwrap_or(token.len());
-            let (negate, mut body) = match token.strip_prefix('!') {
-                Some(rest) if head > 0 => {
-                    head -= 1;
-                    (true, rest.to_string())
-                }
-                _ => (false, token),
-            };
-            if body.is_empty() {
+        for token in tokenize(text) {
+            // Quoted text is literal: `!"a b"` and `folder:"my docs"` work, and `"!a"` is just text.
+            let mut term = token.term();
+            let negate = term.find_operator(&['!']) == Some(0);
+            if negate {
+                term = term.slice(1..term.text.len());
+            }
+            if term.text.is_empty() {
                 continue;
             }
             // `folder:src` = folders whose name contains `src` (the type test is ANDed).
             let mut kind = None;
-            if let Some(colon) = body[..head].find(':') {
-                let type_test = match body[..colon].to_ascii_lowercase().as_str() {
+            if let Some((prefix, value)) = term.split_prefix() {
+                let type_test = match prefix.as_str() {
                     "file" | "files" => Some(Test::File),
                     "folder" | "folders" | "dir" => Some(Test::Folder),
                     _ => None,
                 };
                 if let Some(t) = type_test {
-                    let value = body[colon + 1..].to_string();
-                    if value.is_empty() {
+                    if value.text.is_empty() {
                         clauses.push(Clause { alts: vec![t], kind: None, negate });
                         continue;
                     }
                     kind = Some(t);
-                    body = value;
-                    head -= colon + 1;
+                    term = value;
                 }
             }
-            let quoted = quote_at.is_some();
-            let function_prefix = body[..head]
-                .split_once(':')
-                .is_some_and(|(p, _)| FUNCTION_PREFIXES.contains(&p.to_ascii_lowercase().as_str()));
-            let alts = if quoted && !function_prefix {
-                // As for unquoted text, a `/` stands for `\` (on Windows) and makes the term a path term.
-                vec![text_test(&native_separators(&body), opts.match_path, case)]
-            } else {
-                parse_term(&body, opts, case)?
-            };
+            let alts = parse_term(term, opts, case)?;
             if !alts.is_empty() {
                 clauses.push(Clause { alts, kind, negate });
             } else if let Some(t) = kind {
@@ -190,43 +177,90 @@ fn short_error(msg: &str) -> String {
     msg.lines().rfind(|l| !l.trim().is_empty()).unwrap_or(msg).trim().to_string()
 }
 
-/// Prefixes [`parse_term`] handles; they keep their meaning in front of a quoted value.
-const FUNCTION_PREFIXES: [&str; 7] = ["ext", "size", "dm", "datemodified", "modified", "regex", "path"];
+/// A token without its quotes, and for each byte of its text whether it was inside them.
+#[derive(Default)]
+struct Token {
+    text: String,
+    quoted: Vec<bool>,
+}
 
-/// Splits on whitespace, keeping `"quoted parts"` together. Returns each token without its quotes
-/// and, if it had any, the byte offset in the token where the first quoted part starts.
-fn tokenize(text: &str) -> Vec<(String, Option<usize>)> {
+impl Token {
+    fn term(&self) -> Term<'_> {
+        Term { text: &self.text, quoted: &self.quoted }
+    }
+}
+
+/// A part of a [`Token`].
+#[derive(Clone, Copy)]
+struct Term<'a> {
+    text: &'a str,
+    quoted: &'a [bool],
+}
+
+impl<'a> Term<'a> {
+    fn slice(self, range: std::ops::Range<usize>) -> Term<'a> {
+        Term { text: &self.text[range.clone()], quoted: &self.quoted[range] }
+    }
+
+    /// Where the first of the characters `ops` outside quotes is.
+    fn find_operator(self, ops: &[char]) -> Option<usize> {
+        self.text.match_indices(ops).map(|(at, _)| at).find(|&at| !self.quoted[at])
+    }
+
+    /// Splits `prefix:value`, with the prefix in lowercase. A prefix has no quoted part.
+    fn split_prefix(self) -> Option<(String, Term<'a>)> {
+        let colon = self.text.find(':')?;
+        let quoted = self.quoted[..=colon].contains(&true);
+        (!quoted).then(|| (self.text[..colon].to_ascii_lowercase(), self.slice(colon + 1..self.text.len())))
+    }
+
+    /// The parts between the `|` outside quotes, without empty ones.
+    fn alternatives(self) -> impl Iterator<Item = Term<'a>> {
+        let mut rest = Some(self);
+        std::iter::from_fn(move || {
+            let term = rest?;
+            let end = term.find_operator(&['|']);
+            rest = end.map(|end| term.slice(end + 1..term.text.len()));
+            Some(term.slice(0..end.unwrap_or(term.text.len())))
+        })
+        .filter(|term| !term.text.is_empty())
+    }
+}
+
+/// Splits on whitespace, keeping `"quoted parts"` together.
+fn tokenize(text: &str) -> Vec<Token> {
     let mut tokens = Vec::new();
-    let mut cur = String::new();
-    let mut quote_at = None;
+    let mut cur = Token::default();
     let mut in_quotes = false;
     for c in text.chars() {
         match c {
-            '"' => {
-                in_quotes = !in_quotes;
-                quote_at.get_or_insert(cur.len());
-            }
+            '"' => in_quotes = !in_quotes,
             c if c.is_whitespace() && !in_quotes => {
-                if !cur.is_empty() {
-                    tokens.push((std::mem::take(&mut cur), quote_at));
+                if !cur.text.is_empty() {
+                    tokens.push(std::mem::take(&mut cur));
                 }
-                quote_at = None;
             }
-            c => cur.push(c),
+            c => {
+                cur.text.push(c);
+                cur.quoted.resize(cur.text.len(), in_quotes);
+            }
         }
     }
-    if !cur.is_empty() {
-        tokens.push((cur, quote_at));
+    if !cur.text.is_empty() {
+        tokens.push(cur);
     }
     tokens
 }
 
-fn parse_term(term: &str, opts: SearchOptions, case: bool) -> Result<Vec<Test>, String> {
-    if let Some((prefix, value)) = term.split_once(':') {
-        let p = prefix.to_ascii_lowercase();
-        match p.as_str() {
+fn parse_term(term: Term, opts: SearchOptions, case: bool) -> Result<Vec<Test>, String> {
+    let mut path = opts.match_path;
+    let mut names = term;
+    if let Some((prefix, value)) = term.split_prefix() {
+        match prefix.as_str() {
+            // Quotes only keep the spaces in the values of `ext:`, `size:`, `dm:` and `regex:`.
             "ext" => {
                 let exts = value
+                    .text
                     .split([';', ',', '|'])
                     .map(|e| e.trim().trim_start_matches('.'))
                     .filter(|e| !e.is_empty())
@@ -234,45 +268,44 @@ fn parse_term(term: &str, opts: SearchOptions, case: bool) -> Result<Vec<Test>, 
                     .collect();
                 return Ok(vec![Test::Ext { exts, case }]);
             }
-            "size" => return Ok(vec![Test::Size(parse_size_cmp(value)?)]),
-            "dm" | "datemodified" | "modified" => return Ok(vec![Test::Modified(parse_date_cmp(value)?)]),
+            "size" => return Ok(vec![Test::Size(parse_size_cmp(value.text)?)]),
+            "dm" | "datemodified" | "modified" => return Ok(vec![Test::Modified(parse_date_cmp(value.text)?)]),
             "regex" => {
-                let re = RegexBuilder::new(value)
+                let re = RegexBuilder::new(value.text)
                     .case_insensitive(!case)
                     .build()
                     .map_err(|e| short_error(&e.to_string()))?;
                 return Ok(vec![Test::Regex { re, path: opts.match_path }]);
             }
-            "path" => {
-                return value
-                    .split('|')
-                    .filter(|a| !a.is_empty())
-                    .map(|a| plain_test(a, true, case))
-                    .collect();
-            }
+            "path" => (path, names) = (true, value),
             // Drive letters like `C:` or `c:\users` are ordinary path text.
             _ => {}
         }
     }
-    term.split('|')
-        .filter(|a| !a.is_empty())
-        .map(|a| plain_test(a, opts.match_path, case))
-        .collect()
+    names.alternatives().map(|a| plain_test(a, path, case)).collect()
 }
 
-fn plain_test(text: &str, path: bool, case: bool) -> Result<Test, String> {
-    let normalized = native_separators(text);
-    let path = path || normalized.contains(SEP);
-    if normalized.contains(['*', '?']) {
-        return Ok(Test::Wildcard { re: wildcard_regex(&normalized, case)?, path });
+/// Text or wildcards to find in names, or in full paths when `path` or when there is a separator
+/// in it. On Windows a `/` stands for `\`, quoted or not.
+fn plain_test(term: Term, path: bool, case: bool) -> Result<Test, String> {
+    let path = path || native_separators(term.text).contains(SEP);
+    if term.find_operator(&['*', '?']).is_some() {
+        return Ok(Test::Wildcard { re: wildcard_regex(term, case)?, path });
     }
-    Ok(text_test(&normalized, path, case))
+    let needle = literal(term.text, case);
+    Ok(Test::Text { finder: Box::new(memmem::Finder::new(needle.as_bytes()).into_owned()), path })
+}
+
+/// Query text as the names it is compared with are stored.
+fn literal(text: &str, case: bool) -> String {
+    let text = native_separators(text);
+    if case { text } else { text.to_lowercase() }
 }
 
 /// The regex for a wildcard term: `*` is any text, `?` one character, the rest is literal. It
 /// must match the whole name, but a `*` at either end becomes a missing anchor instead of `.*`,
 /// so `*.rs` and `*abc*` run as the regex engine's fast suffix and substring searches.
-fn wildcard_regex(pattern: &str, case: bool) -> Result<Regex, String> {
+fn wildcard_regex(pattern: Term, case: bool) -> Result<Regex, String> {
     // `İ` is the one character whose lowercase form is two characters.
     let any_char = if case { "." } else { r"(?:i\x{307}|.)" };
     let mut re = String::from("(?s)");
@@ -288,29 +321,22 @@ fn wildcard_regex(pattern: &str, case: bool) -> Result<Regex, String> {
         (at_start, *star) = (false, false);
     };
     let mut rest = pattern;
-    while !rest.is_empty() {
-        let end = rest.find(['*', '?']).unwrap_or(rest.len());
+    while !rest.text.is_empty() {
+        let end = rest.find_operator(&['*', '?']).unwrap_or(rest.text.len());
         if end > 0 {
-            let text = &rest[..end];
-            push(&regex::escape(&if case { text.to_string() } else { text.to_lowercase() }), &mut star);
+            push(&regex::escape(&literal(&rest.text[..end], case)), &mut star);
         }
-        match rest.as_bytes().get(end) {
+        match rest.text.as_bytes().get(end) {
             Some(b'*') => star = true,
             Some(_) => push(any_char, &mut star),
             None => break,
         }
-        rest = &rest[end + 1..];
+        rest = rest.slice(end + 1..rest.text.len());
     }
     if !star {
         push("$", &mut star);
     }
     Regex::new(&re).map_err(|e| short_error(&e.to_string()))
-}
-
-fn text_test(text: &str, path: bool, case: bool) -> Test {
-    let needle = if case { text.to_string() } else { text.to_lowercase() };
-    let path = path || needle.contains(SEP);
-    Test::Text { finder: memmem::Finder::new(needle.as_bytes()).into_owned(), path }
 }
 
 fn parse_size_cmp(value: &str) -> Result<Cmp, String> {
@@ -1254,6 +1280,28 @@ mod tests {
         assert_eq!(found(&files, "*übung*", case), Vec::<&str>::new());
         assert_eq!(found(&files, "*ÜBUNG*", case), ["ÜBUNG.txt"]);
         assert_eq!(found(&files, "?.txt", case), ["ü.txt", "İ.txt"]);
+    }
+
+    /// Quotes make only the text inside them literal. One quoted part used to make a whole term
+    /// literal (`"foo bar"|x` looked for that text), except after `path:`, where the quotes did
+    /// nothing at all.
+    #[test]
+    fn only_text_inside_quotes_is_literal() {
+        let files = ["foo bar.txt", "baz qux.md", "my report v2.pdf", "my report.txt", "what!.txt", "ab.txt"];
+        let any = |text| found(&files, text, SearchOptions::default());
+        assert_eq!(any("\"foo bar\"|\"baz qux\""), ["foo bar.txt", "baz qux.md"]);
+        assert_eq!(any("!\"foo bar\"|\"baz qux\"|.pdf"), ["my report.txt", "what!.txt", "ab.txt"]);
+        assert_eq!(any("*\"my report\"*.pdf"), ["my report v2.pdf"]);
+        assert_eq!(any("\"my report\"?txt"), ["my report.txt"]);
+        assert_eq!(any("path:*\"foo bar\"*"), ["foo bar.txt"]);
+        assert_eq!(any("fo\"o b\"ar"), ["foo bar.txt"]);
+        for quoted in ["path:\"what?\"", "path:\"a|b\"", "path:\"*\"", "*\"?\"*", "\"path\":ab", "\"foo|baz\""] {
+            assert_eq!(any(quoted), Vec::<&str>::new(), "{quoted}");
+        }
+        assert_eq!(any("ext:\"md;pdf\""), ["baz qux.md", "my report v2.pdf"]);
+        assert_eq!(any("regex:\"^(foo|baz) \""), ["foo bar.txt", "baz qux.md"]);
+        // `|` is not allowed in Windows file names, but in others it is.
+        assert_eq!(found(&["a|b", "a", "b"], "\"a|b\"", SearchOptions::default()), ["a|b"]);
     }
 
     /// `[ ]` and `{ }` had a meaning in wildcard terms that nothing documented.
