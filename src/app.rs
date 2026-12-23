@@ -150,6 +150,22 @@ fn take_tab(ctx: &egui::Context) -> Option<TabMove> {
     Some(tab_move)
 }
 
+/// The focused text field, if it is one that gets the keys itself: any but the search box and the
+/// read-only preview text.
+fn typing_in(ctx: &egui::Context) -> Option<egui::Id> {
+    let id = ctx.memory(|m| m.focused())?;
+    let own_keys = ctx.text_edit_focused() && id != egui::Id::unique(SEARCH_BOX_ID) && id != egui::Id::unique(PREVIEW_TEXT_ID);
+    own_keys.then_some(id)
+}
+
+/// Takes an Esc meant for the window itself. One that closes an open menu, or that leaves the
+/// text field `was_typing_in` had at the end of the last pass, is only for those: egui has already
+/// taken the focus from the field when the pass begins, and still needs the key for the menu.
+fn take_escape(ctx: &egui::Context, was_typing_in: Option<egui::Id>) -> bool {
+    let left_field = was_typing_in.is_some_and(|id| ctx.memory(|m| m.had_focus_last_frame(id) && !m.has_focus(id)));
+    !left_field && !egui::Popup::is_any_open(ctx) && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+}
+
 /// Selects all of `text` in the text field `id`, so typing replaces it.
 fn select_all_text(ctx: &egui::Context, id: egui::Id, text: &str) {
     let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
@@ -320,6 +336,8 @@ pub struct AnythingApp {
     settings_shown: bool,
     show_help: bool,
     focus_search: bool,
+    /// The text field that had the focus and gets the keys itself, at the end of the last pass.
+    was_typing_in: Option<egui::Id>,
     status: Option<(String, Instant)>,
     /// Wakes the window when the status text expires.
     egui_ctx: egui::Context,
@@ -430,6 +448,7 @@ impl AnythingApp {
             settings_shown: false,
             show_help: false,
             focus_search: true,
+            was_typing_in: None,
             status: None,
             egui_ctx: cc.egui_ctx.clone(),
             editor_session: 0,
@@ -1075,8 +1094,10 @@ impl AnythingApp {
     /// Takes this frame's key presses. A row action (Enter and the like) is returned, to run
     /// with [`AnythingApp::run_key_action`] once the search box has taken this frame's typing.
     fn handle_keys(&mut self, ctx: &egui::Context) -> Option<RowAction> {
-        // Settings and Help keep egui's Tab order between their own fields.
-        if !self.show_settings && !self.show_help {
+        // Settings, Help and an open menu take Enter and the arrows for their own buttons, not for
+        // the results, and keep egui's Tab order.
+        let dialog_open = self.show_settings || self.show_help || egui::Popup::is_any_open(ctx);
+        if !dialog_open {
             match take_tab(ctx) {
                 Some(TabMove::ToResults) => {
                     if self.selected_row.is_none() {
@@ -1087,16 +1108,12 @@ impl AnythingApp {
                 None => {}
             }
         }
-        let editing_text = ctx.text_edit_focused()
-            && ctx
-                .memory(|m| m.focused())
-                .is_some_and(|id| id != egui::Id::unique(SEARCH_BOX_ID) && id != egui::Id::unique(PREVIEW_TEXT_ID));
-        // Settings and Help take Enter and the arrows for their own buttons, not for the results.
-        let dialog_open = self.show_settings || self.show_help;
+        let editing_text = typing_in(ctx).is_some();
+        let esc = take_escape(ctx, self.was_typing_in);
         let mut nav: isize = 0;
         let mut jump: Option<bool> = None; // Some(true) = end, Some(false) = start
         let mut action = None;
-        let (mut f1, mut f2, mut f5, mut find, mut save, mut esc) = (false, false, false, false, false, false);
+        let (mut f1, mut f2, mut f5, mut find, mut save) = (false, false, false, false, false);
         let page = self.visible_rows.max(1) as isize;
 
         ctx.input_mut(|i| {
@@ -1105,11 +1122,7 @@ impl AnythingApp {
             f5 = i.consume_key(Modifiers::NONE, Key::F5);
             find = i.consume_key(Modifiers::COMMAND, Key::F);
             save = i.consume_key(Modifiers::COMMAND, Key::S);
-            if editing_text {
-                return;
-            }
-            esc = i.consume_key(Modifiers::NONE, Key::Escape);
-            if dialog_open {
+            if editing_text || dialog_open {
                 return;
             }
             if i.consume_key(Modifiers::NONE, Key::ArrowDown) {
@@ -2194,6 +2207,7 @@ impl eframe::App for AnythingApp {
         self.unsaved_modal(&ctx);
         self.editor_confirm_modal(&ctx);
         self.close_notice_modal(&ctx);
+        self.was_typing_in = typing_in(&ctx);
         // Windows can ask before the next pass, right after the first character typed.
         self.update_session_end();
     }
@@ -2373,9 +2387,13 @@ mod tests {
     }
 
     fn tab() -> egui::RawInput {
+        press(Key::Tab)
+    }
+
+    fn press(key: Key) -> egui::RawInput {
         egui::RawInput {
             events: vec![egui::Event::Key {
-                key: Key::Tab,
+                key,
                 physical_key: None,
                 pressed: true,
                 repeat: false,
@@ -2434,6 +2452,45 @@ mod tests {
         let range = egui::TextEdit::load_state(&ctx, egui::Id::unique(SEARCH_BOX_ID)).and_then(|s| s.cursor.char_range());
         let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(6));
         assert_eq!(range.map(|r| r.as_sorted_char_range()), Some(all.as_sorted_char_range()));
+    }
+
+    /// egui takes the focus from the field before the app sees the key, so an Esc in the inline
+    /// editor or in Settings also cleared the search or closed Settings.
+    #[test]
+    fn esc_in_a_text_field_only_leaves_the_field() {
+        let ctx = egui::Context::default();
+        let mut text = String::new();
+        let mut was_typing_in = None;
+        // One pass of the field, as `ui` does it: whether Esc was taken for the window.
+        let mut pass = |input| {
+            let mut taken = false;
+            let mut output = ctx.run_ui(input, |ui| {
+                taken = take_escape(ui.ctx(), was_typing_in);
+                ui.add(egui::TextEdit::singleline(&mut text).id(egui::Id::unique("field")));
+                was_typing_in = typing_in(ui.ctx());
+            });
+            output.textures_delta.clear();
+            taken
+        };
+        assert!(pass(press(Key::Escape)), "no field has the focus");
+        ctx.memory_mut(|m| m.request_focus(egui::Id::unique("field")));
+        pass(Default::default());
+        assert!(!pass(press(Key::Escape)));
+        assert_eq!(focused(&ctx), None);
+        assert!(pass(press(Key::Escape)), "the field was left by the first Esc");
+    }
+
+    #[test]
+    fn esc_with_a_menu_open_is_left_to_the_menu() {
+        let ctx = egui::Context::default();
+        egui::Popup::open_id(&ctx, egui::Id::unique("menu"));
+        let mut taken = true;
+        let mut output = ctx.run_ui(press(Key::Escape), |ui| {
+            taken = take_escape(ui.ctx(), None);
+            assert!(ui.input(|i| i.key_pressed(Key::Escape)), "the menu needs the key to close");
+        });
+        output.textures_delta.clear();
+        assert!(!taken);
     }
 
     #[test]

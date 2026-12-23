@@ -135,6 +135,9 @@ All notable changes to this project are documented here. The format follows
   the new one was indexed, or for good if that failed, and including the drive again in Settings
   indexed it as the old disk. The old disk's files now go at once, and the new disk is indexed as
   a new drive.
+- `Esc` in the inline editor also cleared the search, and in a field of Settings also closed
+  Settings; now it only leaves the field. With a menu open, `Esc` cleared the search as well, and
+  `Enter` and the arrow keys acted on the results instead of the menu.
 
 ### Security
 
