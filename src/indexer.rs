@@ -362,7 +362,7 @@ impl Job {
         // Changes are watched from the start, so those made while the index is loaded or built
         // are applied to it afterwards rather than missed.
         #[cfg(windows)]
-        let watcher = self.start_watcher();
+        let mut watcher = self.start_watcher();
         #[cfg(windows)]
         let mut pending = Pending::default();
 
@@ -390,6 +390,16 @@ impl Job {
             #[cfg(not(windows))]
             {
                 index = self.scan(have_index).or(index);
+            }
+        }
+        // A re-index that failed leaves the window with the index it had, which this job does not
+        // hold and so cannot patch: the scan is tried again rather than ending the job, after
+        // which nothing followed the drive any more.
+        #[cfg(windows)]
+        if index.is_none() && have_index {
+            match self.retry_scan(&mut watcher, &mut pending, scanned.took)? {
+                Retried::Indexed(v, s) => (index, scanned) = (Some(v), s),
+                Retried::Replaced(drive) => return self.hand_over(drive),
             }
         }
         #[cfg(windows)]
@@ -525,8 +535,54 @@ struct Scanned {
     lost: bool,
 }
 
+/// How [`Job::retry_scan`] ended.
+#[cfg(windows)]
+enum Retried {
+    Indexed(Arc<VolumeIndex>, Scanned),
+    /// Another volume has the letter now.
+    Replaced(Drive),
+}
+
 #[cfg(windows)]
 impl Job {
+    /// Scans the drive again after a scan that `took` this long failed, as often as after lost
+    /// changes (see [`Recovery`]), until a scan succeeds. `None` once the job is cancelled.
+    fn retry_scan(&self, watcher: &mut Option<Watcher>, pending: &mut Pending, took: Duration) -> Option<Retried> {
+        let mut recovery = Recovery::new(Instant::now(), took);
+        recovery.lost();
+        while !self.cancel.load(Ordering::Relaxed) {
+            // The next scan finds what changes until then, so it is not kept.
+            match watcher.as_ref().filter(|w| w.failure().is_none()) {
+                Some(w) => drop(w.recv(FOLLOW_TICK)),
+                None => {
+                    *watcher = None;
+                    std::thread::sleep(FOLLOW_TICK);
+                }
+            }
+            if !recovery.due(Instant::now()) {
+                continue;
+            }
+            match resume(self.drive.volume_id, drive_info(self.drive.letter)) {
+                Resume::Replaced(drive) => return Some(Retried::Replaced(drive)),
+                Resume::Wait => {
+                    recovery.scanned(false, false, took, Instant::now());
+                    continue;
+                }
+                Resume::Same => {}
+            }
+            if watcher.is_none() {
+                *watcher = self.start_watcher();
+            }
+            pending.clear();
+            let (v, s) = self.scan_following(true, watcher.as_ref(), pending);
+            if let Some(v) = v {
+                return Some(Retried::Indexed(v, s));
+            }
+            recovery.scanned(false, s.lost, s.took, Instant::now());
+        }
+        None
+    }
+
     /// Starts following the drive's changes, noting why in the status when it cannot.
     fn start_watcher(&self) -> Option<Watcher> {
         match Watcher::start(&self.root()) {

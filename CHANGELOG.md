@@ -42,6 +42,9 @@ All notable changes to this project are documented here. The format follows
   items are on Windows.
 - A drive stayed on "indexing" for good when the system refused to start another thread while its
   index was sorted. The sorting now goes on with the threads there are.
+- When a manual re-index failed on Windows, the drive's changes were no longer followed until it
+  was re-indexed by hand. The scan is now tried again, first after five minutes, and the drive
+  followed again once it succeeds.
 
 ### Security
 
