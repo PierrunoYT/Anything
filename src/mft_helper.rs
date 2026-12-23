@@ -437,7 +437,9 @@ fn valid_pipe_name(name: &str) -> bool {
 
 /// Opens the window's pipe. With `SECURITY_IDENTIFICATION`, the pipe's server (or a program that
 /// took the name first) can learn who connected but cannot act with the helper's elevated token.
-/// While another program holds the pipe, waits for the window to turn it away.
+/// While another program holds the pipe, waits for the window to turn it away. The pipe must
+/// belong to the process its name gives: only that Anything is answered with a drive's file names,
+/// not another program that serves a pipe with this name.
 #[cfg_attr(not(windows), allow(clippy::never_loop))]
 fn open_client(name: &str) -> io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
@@ -454,6 +456,14 @@ fn open_client(name: &str) -> io::Result<std::fs::File> {
             Err(e) if e.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_PIPE_BUSY as i32) && start.elapsed() < CONNECT_TIMEOUT => {
                 std::thread::sleep(Duration::from_millis(50));
             }
+            #[cfg(windows)]
+            Ok(pipe) => {
+                let window = name.strip_prefix(PIPE_PREFIX).and_then(|rest| rest.split('-').next()?.parse().ok());
+                if window.is_none() || win::server_process_id(&pipe) != window {
+                    return Err(io::Error::other("the pipe does not belong to the Anything window it names"));
+                }
+                return Ok(pipe);
+            }
             result => return result,
         }
     }
@@ -469,8 +479,8 @@ mod win {
     };
     use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX};
     use windows_sys::Win32::System::Pipes::{
-        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId, PIPE_NOWAIT, PIPE_READMODE_BYTE,
-        PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT, SetNamedPipeHandleState,
+        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId, GetNamedPipeServerProcessId, PIPE_NOWAIT,
+        PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT, SetNamedPipeHandleState,
     };
     use windows_sys::Win32::System::Threading::{GetProcessId, WaitForSingleObject};
 
@@ -545,6 +555,13 @@ mod win {
         let mut pid = 0u32;
         // SAFETY: a live, connected pipe handle and a writable u32.
         (unsafe { GetNamedPipeClientProcessId(pipe.as_raw_handle(), &mut pid) } != 0).then_some(pid)
+    }
+
+    /// The process that created the pipe the client end `pipe` is connected to.
+    pub fn server_process_id(pipe: &std::fs::File) -> Option<u32> {
+        let mut pid = 0u32;
+        // SAFETY: a live pipe handle and a writable u32.
+        (unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut pid) } != 0).then_some(pid)
     }
 
     fn disconnect(pipe: &OwnedHandle) -> io::Result<()> {
@@ -960,6 +977,20 @@ mod tests {
         let client = std::thread::spawn(move || open_client(&name));
         win::wait_connected(&server, std::process::id(), || false, Duration::from_secs(10)).unwrap();
         client.join().unwrap().unwrap();
+    }
+
+    /// The elevated helper only answers the window that its pipe is named after. Any program
+    /// could serve a pipe with a fitting name, and the helper sent it every file name on a drive.
+    #[test]
+    fn the_helper_only_serves_the_window_the_pipe_names() {
+        let name = format!("{PIPE_PREFIX}{}-c3", std::process::id().wrapping_add(1));
+        let _server = win::create_server(&name).unwrap();
+        assert!(valid_pipe_name(&name));
+        assert!(open_client(&name).is_err());
+
+        let name = pipe_name("c4");
+        let _server = win::create_server(&name).unwrap();
+        assert!(open_client(&name).is_ok());
     }
 
     /// A second server under the same name is refused, so no other program can stand in for

@@ -210,7 +210,9 @@ Folder sizes are the sum of all files below them, propagated up the parent chain
     (`FILE_FLAG_FIRST_PIPE_INSTANCE`) and local only, then starts `Anything.exe --mft-helper
     <pipe>` with the `runas` verb.
   - **Connect.** The helper accepts only Anything's pipe names. It opens the pipe with
-    `SECURITY_IDENTIFICATION`, so whoever serves the pipe cannot impersonate its elevated token.
+    `SECURITY_IDENTIFICATION`, so whoever serves the pipe cannot impersonate its elevated token,
+    and exits unless the pipe's server (`GetNamedPipeServerProcessId`) is the process whose id is
+    in the pipe's name.
     The window checks the client's process id (`GetNamedPipeClientProcessId`) against the
     helper it started; any other client is disconnected and the window keeps waiting. Both sides
     wait up to the same 60 seconds: the helper retries a busy pipe as long as the window waits.

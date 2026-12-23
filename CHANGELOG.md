@@ -68,6 +68,9 @@ All notable changes to this project are documented here. The format follows
 - A folder scan on Windows entered folders with names such as `..\x`, `C:\` or `\\host\share`,
   which a prepared NTFS drive can hold: it could run for ever, list another drive or connect to
   a server. Such folders are now listed as `?`, counted as skipped and not entered.
+- Fast NTFS indexing: the elevated helper now checks that the pipe it connects to belongs to the
+  Anything window that started it, and exits otherwise. It trusted any program that served a
+  pipe with a fitting name, and would have sent it the names of all files on a drive.
 
 ## [0.1.0] - 2026-12-20
 
