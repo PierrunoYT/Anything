@@ -86,7 +86,8 @@ Folder sizes are the sum of all files below them, propagated up the parent chain
   the collector receives, so a slow collector holds the workers back without any risk of
   deadlock. When the shared queue holds 4,096 folders, a worker keeps the folders it finds on its
   own stack and walks them depth-first. Cancellation is checked between entries, not only
-  between folders.
+  between folders. A scan during which the drive went away fails rather than returning the part
+  it read.
 - **Linux** — `fixed_drives` returns one volume, the file system root, with the id `/` in place
   of a drive letter. It is always walked from `/`; `/proc`, `/sys`, `/dev` and `/run` are listed
   but not entered, and symbolic links are not followed (their metadata is not followed either).

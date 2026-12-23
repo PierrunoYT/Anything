@@ -36,6 +36,8 @@ All notable changes to this project are documented here. The format follows
 - In a case-sensitive folder (WSL and some developer tools make them), a change to `makefile`
   overwrote, renamed or removed the `Makefile` next to it in the index. Such items are now told
   apart.
+- Unplugging or locking a drive during a folder scan replaced its complete index, and the cached
+  one, by the part read so far. Such a scan now fails and the previous index stays.
 
 ### Security
 

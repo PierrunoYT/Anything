@@ -33,6 +33,8 @@ struct Shared<'a> {
     next_id: AtomicU32,
     /// Set when ids ran out: entry ids are `u32` and `NONE` is reserved (MIN-04).
     out_of_ids: AtomicBool,
+    /// Set when the drive itself went away (unplugged, dismounted): what was read is only a part.
+    gone: AtomicBool,
     /// Folders found but not finished, wherever they wait.
     pending: AtomicUsize,
     skipped: &'a AtomicUsize,
@@ -48,6 +50,14 @@ struct Shared<'a> {
 }
 
 impl Shared<'_> {
+    /// Counts an item that could not be read because of `error`.
+    fn skip(&self, error: &std::io::Error) {
+        self.skipped.fetch_add(1, Ordering::Relaxed);
+        if drive_gone(error) {
+            self.gone.store(true, Ordering::Relaxed);
+        }
+    }
+
     /// Whether the folder with this metadata (not followed) is walked for the first time; marks
     /// it walked.
     #[cfg(unix)]
@@ -91,6 +101,7 @@ pub fn walk_volume(
     let shared = Shared {
         next_id: AtomicU32::new(1),
         out_of_ids: AtomicBool::new(false),
+        gone: AtomicBool::new(false),
         pending: AtomicUsize::new(1),
         skipped,
         not_followed,
@@ -161,8 +172,30 @@ pub fn walk_volume(
     if shared.out_of_ids.load(Ordering::Relaxed) {
         anyhow::bail!("the drive has more than {} entries", NONE - 1);
     }
+    // A drive that went away part-way left its remaining folders "unreadable": the part that was
+    // read must not replace a complete index. The root is read again for the errors only it gives.
+    anyhow::ensure!(!shared.gone.load(Ordering::Relaxed), "the drive went away during the scan");
+    std::fs::read_dir(root)?;
     builder.check_capacity()?;
     Ok(builder.finish(Source::Walk, start.elapsed()))
+}
+
+/// Whether `error` says that the drive is no longer there, rather than one item on it.
+#[cfg(windows)]
+fn drive_gone(error: &std::io::Error) -> bool {
+    use windows_sys::Win32::Foundation::{
+        ERROR_DEV_NOT_EXIST, ERROR_DEVICE_NOT_CONNECTED, ERROR_DEVICE_REMOVED, ERROR_FILE_INVALID, ERROR_NO_SUCH_DEVICE, ERROR_NOT_READY,
+    };
+    // `ERROR_FILE_INVALID`: the volume was dismounted under an open file.
+    let codes =
+        [ERROR_DEV_NOT_EXIST, ERROR_DEVICE_NOT_CONNECTED, ERROR_DEVICE_REMOVED, ERROR_FILE_INVALID, ERROR_NO_SUCH_DEVICE, ERROR_NOT_READY];
+    error.raw_os_error().is_some_and(|code| codes.contains(&(code as u32)))
+}
+
+/// Elsewhere the scan covers everything mounted below `/`, which itself does not go away.
+#[cfg(not(windows))]
+fn drive_gone(_: &std::io::Error) -> bool {
+    false
 }
 
 /// `name` as the index can store it, or `None` when it cannot be stored exactly or is not one path
@@ -183,19 +216,25 @@ fn read_one_dir(
     work_tx: &Sender<(PathBuf, u32)>,
     out_tx: &Sender<Vec<Raw>>,
 ) {
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        // The folder itself is indexed; its contents are not.
-        shared.skipped.fetch_add(1, Ordering::Relaxed);
-        return;
+    let rd = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) => {
+            // The folder itself is indexed; its contents are not.
+            shared.skip(&e);
+            return;
+        }
     };
     let mut batch = Vec::new();
     for entry in rd {
         if shared.cancel.load(Ordering::Relaxed) || shared.out_of_ids.load(Ordering::Relaxed) {
             return;
         }
-        let Ok(entry) = entry else {
-            shared.skipped.fetch_add(1, Ordering::Relaxed);
-            continue;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                shared.skip(&e);
+                continue;
+            }
         };
         // A name that is not valid Unicode (an NTFS name with an unpaired surrogate) cannot be
         // stored exactly: it is indexed as `?`, as the NTFS index does, counted as skipped, and a
@@ -417,6 +456,7 @@ mod tests {
         let shared = Shared {
             next_id: AtomicU32::new(first_id),
             out_of_ids: AtomicBool::new(false),
+            gone: AtomicBool::new(false),
             pending: AtomicUsize::new(1),
             skipped,
             not_followed: &AtomicUsize::new(0),
@@ -479,6 +519,7 @@ mod tests {
         let shared = Shared {
             next_id: AtomicU32::new(1),
             out_of_ids: AtomicBool::new(false),
+            gone: AtomicBool::new(false),
             pending: AtomicUsize::new(1),
             skipped: &skipped,
             not_followed: &not_followed,
@@ -519,6 +560,7 @@ mod tests {
         let shared = Shared {
             next_id: AtomicU32::new(1),
             out_of_ids: AtomicBool::new(false),
+            gone: AtomicBool::new(false),
             pending: AtomicUsize::new(1),
             skipped: &skipped,
             not_followed: &not_followed,
