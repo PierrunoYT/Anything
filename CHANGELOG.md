@@ -40,6 +40,8 @@ All notable changes to this project are documented here. The format follows
   one, by the part read so far. Such a scan now fails and the previous index stays.
 - Files and folders whose names start with a dot are shown dimmed on Linux and macOS, as hidden
   items are on Windows.
+- A drive stayed on "indexing" for good when the system refused to start another thread while its
+  index was sorted. The sorting now goes on with the threads there are.
 
 ### Security
 

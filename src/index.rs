@@ -569,7 +569,9 @@ pub fn thread_count() -> usize {
     std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 32)
 }
 
-/// Parallel sort: sorts chunks on separate threads, then merges runs pairwise in parallel.
+/// Parallel sort: sorts chunks on separate threads, then merges runs pairwise in parallel. What
+/// a thread that cannot be started should have done is done on this one: a panic here would end
+/// the indexing job with the drive shown as indexing for good.
 pub fn par_sort_by<F>(v: &mut Vec<u32>, cmp: F)
 where
     F: Fn(&u32, &u32) -> Ordering + Sync,
@@ -580,12 +582,18 @@ where
         return;
     }
     let chunk = v.len().div_ceil(threads);
+    let mut left = Vec::new();
     std::thread::scope(|s| {
-        for part in v.chunks_mut(chunk) {
+        for (i, part) in v.chunks_mut(chunk).enumerate() {
             let cmp = &cmp;
-            s.spawn(move || part.sort_unstable_by(cmp));
+            if std::thread::Builder::new().spawn_scoped(s, move || part.sort_unstable_by(cmp)).is_err() {
+                left.push(i);
+            }
         }
     });
+    for i in left {
+        v.chunks_mut(chunk).nth(i).expect("a chunk just counted").sort_unstable_by(&cmp);
+    }
 
     let len = v.len();
     let mut runs: Vec<(usize, usize)> = (0..len).step_by(chunk).map(|s| (s, (s + chunk).min(len))).collect();
@@ -593,6 +601,7 @@ where
     let mut dst = vec![0u32; len];
     while runs.len() > 1 {
         let mut next = Vec::with_capacity(runs.len().div_ceil(2));
+        let mut left = Vec::new();
         std::thread::scope(|s| {
             let mut rest: &mut [u32] = &mut dst;
             for pair in runs.chunks(2) {
@@ -604,12 +613,18 @@ where
                 let cmp = &cmp;
                 if let [a, b] = pair {
                     let (a, b) = (*a, *b);
-                    s.spawn(move || merge_into(&src[a.0..a.1], &src[b.0..b.1], out, cmp));
+                    let merge = move || merge_into(&src[a.0..a.1], &src[b.0..b.1], out, cmp);
+                    if std::thread::Builder::new().spawn_scoped(s, merge).is_err() {
+                        left.push((a, b));
+                    }
                 } else {
                     out.copy_from_slice(&src[start..end]);
                 }
             }
         });
+        for (a, b) in left {
+            merge_into(&src[a.0..a.1], &src[b.0..b.1], &mut dst[a.0..b.1], &cmp);
+        }
         std::mem::swap(&mut src, &mut dst);
         runs = next;
     }
