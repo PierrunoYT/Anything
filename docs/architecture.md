@@ -242,11 +242,13 @@ Folder sizes are the sum of all files below them, propagated up the parent chain
     (superseded); the helper checks for it with `PeekNamedPipe` between progress messages,
     answers with an error, and skips a `C` that arrives after its reply.
   - **Check.** The window parses what it receives with `VolumeIndex::from_bytes`, which applies
-    every check a cache file gets. NTFS drives are therefore read one after another. A request
-    that hears nothing from the helper for two minutes (progress arrives every 150 ms) is
-    aborted with `CancelIoEx` and the helper is no longer used. The same happens when the
-    progress stays the same for two minutes during the read (a stuck drive), but not after it:
-    the progress reaches the total only when nothing is left to read, and building the index may
+    every check a cache file gets. Without the memory for an index, it skips the message, so the
+    helper stays in use, and that drive gets the folder scan. One request is served at a time, so
+    NTFS drives are read one after another. A request that hears nothing from the helper for two
+    minutes (progress arrives every 150 ms) is aborted with `CancelIoEx` and the helper is no
+    longer used. The same happens when the progress stays the same for two minutes during the read
+    (a stuck drive), but not after it: the progress reaches the total only when nothing is left to
+    read, and building the index may
     take as long as it needs. Time the computer sleeps does not count towards either timeout.
     A cancelled job also stops between the stages of the build.
 
@@ -286,7 +288,8 @@ before the index is used:
 - no bytes are left over.
 
 The file's bytes are freed before the tree and order checks, which build tables of their own.
-A cache that fails any check is ignored and rebuilt; a malformed cache never causes a panic.
+A cache that fails any check, or that there is not enough memory for, is ignored and rebuilt; a
+malformed cache never causes a panic.
 
 ## Searching
 

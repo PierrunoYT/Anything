@@ -294,7 +294,7 @@ impl VolumeBuilder {
         match self.failed {
             None => Ok(()),
             Some(NoRoom::Names) => Err(io::Error::other("the drive has more than 4 GiB of file names")),
-            Some(NoRoom::Memory) => Err(io::Error::new(io::ErrorKind::OutOfMemory, "not enough memory for the index")),
+            Some(NoRoom::Memory) => Err(no_memory()),
         }
     }
 
@@ -413,14 +413,25 @@ impl VolumeBuilder {
     }
 }
 
+fn no_memory() -> io::Error {
+    io::Error::new(io::ErrorKind::OutOfMemory, "not enough memory for the index")
+}
+
 fn out_of_memory(_: TryReserveError) -> io::Error {
-    io::Error::new(io::ErrorKind::OutOfMemory, "not enough memory to sort the index")
+    no_memory()
+}
+
+/// An empty vector with room for exactly `n` items, or an error instead of aborting when the
+/// memory is not available.
+fn try_room<T>(n: usize) -> Result<Vec<T>, TryReserveError> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(n)?;
+    Ok(v)
 }
 
 /// `n` copies of `value`, or an error instead of aborting when the memory is not available.
 pub fn try_filled<T: Clone>(n: usize, value: T) -> Result<Vec<T>, TryReserveError> {
-    let mut v = Vec::new();
-    v.try_reserve_exact(n)?;
+    let mut v = try_room(n)?;
     v.resize(n, value);
     Ok(v)
 }
@@ -428,8 +439,7 @@ pub fn try_filled<T: Clone>(n: usize, value: T) -> Result<Vec<T>, TryReserveErro
 /// The ids `make` lists, in a vector of exactly their number. They are listed twice, to count
 /// them first.
 fn try_ids<I: Iterator<Item = u32>>(make: impl Fn() -> I) -> io::Result<Vec<u32>> {
-    let mut v = Vec::new();
-    v.try_reserve_exact(make().count()).map_err(out_of_memory)?;
+    let mut v = try_room(make().count()).map_err(out_of_memory)?;
     v.extend(make());
     Ok(v)
 }
@@ -565,9 +575,8 @@ fn compute_folder_sizes(entries: &mut [Entry]) -> io::Result<()> {
             head[e.parent as usize] = d as u32;
         }
     }
-    let mut order: Vec<u32> = Vec::new();
     // Every folder is listed at most once: it has one parent.
-    order.try_reserve_exact(entries.iter().filter(|e| e.is_dir()).count()).map_err(out_of_memory)?;
+    let mut order: Vec<u32> = try_room(entries.iter().filter(|e| e.is_dir()).count()).map_err(out_of_memory)?;
     order.extend((0..n as u32).filter(|&i| entries[i as usize].is_dir() && entries[i as usize].parent == NONE));
     let mut listed = 0;
     while let Some(&d) = order.get(listed) {
@@ -625,8 +634,7 @@ fn directory_ranks<'a>(entries: &[Entry], lower_of: &(impl Fn(u32) -> &'a str + 
     let mut seen = try_filled(n, false).map_err(out_of_memory)?;
     let mut next_rank = 0u32;
     // The root, and every other folder at most once: it has one parent.
-    let mut stack: Vec<u32> = Vec::new();
-    stack.try_reserve_exact(kids.len() + 1).map_err(out_of_memory)?;
+    let mut stack: Vec<u32> = try_room(kids.len() + 1).map_err(out_of_memory)?;
     stack.push(0);
     while let Some(d) = stack.pop() {
         let di = d as usize;
@@ -993,7 +1001,8 @@ impl VolumeIndex {
     }
 
     /// Reads the cache of drive `letter`. Anything malformed is an `InvalidData` error rather
-    /// than a panic, so a corrupt or foreign cache is ignored and rebuilt.
+    /// than a panic, so a corrupt or foreign cache is ignored and rebuilt. Without the memory for
+    /// it, that is an error as well.
     pub fn load(path: &Path, letter: char) -> io::Result<VolumeIndex> {
         let data = read_with_budget(path, MAX_CACHE_BYTES)?;
         let index = Self::parse(&data, letter)?;
@@ -1045,7 +1054,7 @@ impl VolumeIndex {
         if count == 0 || count.checked_mul(ENTRY_BYTES).is_none_or(|n| n > data.len()) {
             return Err(invalid("bad entry count"));
         }
-        let mut entries = Vec::with_capacity(count);
+        let mut entries = try_room(count).map_err(out_of_memory)?;
         for i in 0..count {
             let e = Entry {
                 name_off: r.u32()?,
@@ -1076,14 +1085,15 @@ impl VolumeIndex {
 
         // Each order lists every entry that has a parent (so not the root) exactly once.
         let listed = entries.iter().skip(1).filter(|e| e.parent != NONE).count();
-        let mut seen = vec![0u8; count];
+        let mut seen = try_filled(count, 0u8).map_err(out_of_memory)?;
         let mut orders = Vec::with_capacity(4);
         for pass in 1..=4u8 {
             if r.len()? != listed {
                 return Err(invalid("bad order length"));
             }
             let raw = r.bytes(listed * 4)?;
-            let order: Vec<u32> = raw.as_chunks::<4>().0.iter().map(|&c| u32::from_le_bytes(c)).collect();
+            let mut order: Vec<u32> = try_room(listed).map_err(out_of_memory)?;
+            order.extend(raw.as_chunks::<4>().0.iter().map(|&c| u32::from_le_bytes(c)));
             for &id in &order {
                 let i = id as usize;
                 if i == 0 || i >= count || entries[i].parent == NONE || seen[i] == pass {
@@ -1215,7 +1225,7 @@ fn read_with_budget(path: &Path, budget: u64) -> io::Result<Vec<u8>> {
     if len > budget {
         return Err(invalid("cache file too large"));
     }
-    let mut data = Vec::with_capacity(usize::try_from(len).map_err(|_| invalid("cache file too large"))?);
+    let mut data = try_room(usize::try_from(len).map_err(|_| invalid("cache file too large"))?).map_err(out_of_memory)?;
     // `take` keeps the budget even if the file grows while it is read.
     file.take(budget + 1).read_to_end(&mut data)?;
     if data.len() as u64 > budget {
@@ -1232,7 +1242,7 @@ fn check_tree(entries: &[Entry]) -> io::Result<()> {
     const ON_CHAIN: u8 = 1;
     const ROOTED: u8 = 2;
     const UNUSED: u8 = 3;
-    let mut state = vec![UNCHECKED; entries.len()];
+    let mut state = try_filled(entries.len(), UNCHECKED).map_err(out_of_memory)?;
     let mut chain = Vec::new();
     for start in 0..entries.len() as u32 {
         let mut cur = start;
@@ -1243,6 +1253,7 @@ fn check_tree(entries: &[Entry]) -> io::Result<()> {
                 break;
             }
             state[cur as usize] = ON_CHAIN;
+            chain.try_reserve(1).map_err(out_of_memory)?;
             chain.push(cur);
             cur = parent;
         }
@@ -1288,7 +1299,11 @@ impl<'a> Reader<'a> {
     }
     fn string(&mut self) -> io::Result<String> {
         let n = self.len()?;
-        String::from_utf8(self.bytes(n)?.to_vec()).map_err(|_| invalid("bad name table"))
+        let text = std::str::from_utf8(self.bytes(n)?).map_err(|_| invalid("bad name table"))?;
+        let mut s = String::new();
+        s.try_reserve_exact(n).map_err(out_of_memory)?;
+        s.push_str(text);
+        Ok(s)
     }
 }
 
@@ -1425,18 +1440,45 @@ pub mod tests {
         assert!(failed > 6, "only {failed} allocations were refused");
     }
 
+    /// 130,000 entries, with enough folders that the tables of folders alone are large as well.
+    fn big_builder() -> VolumeBuilder {
+        let mut b = VolumeBuilder::new('C');
+        for i in 0..130_000u32 {
+            let (parent, attrs) = if i < 30_000 { (i / 2, ATTR_DIRECTORY) } else { (i % 30_000, 0) };
+            b.push(&format!("n{}", i % 977), parent, attrs, u64::from(i % 89), i64::from(i % 7));
+        }
+        b
+    }
+
+    /// Running out of memory while a cache (or the NTFS helper's index) was loaded ended the
+    /// process. Each table's allocation is refused in turn: loading fails.
+    #[test]
+    fn running_out_of_memory_while_loading_is_an_error() {
+        let dir = cache_dir("memory");
+        let path = dir.join("C.idx");
+        big_builder().finish(Source::Walk, Duration::ZERO).unwrap().save(&path).unwrap();
+        let mut failed = 0;
+        loop {
+            let (result, refused) = refusing(failed + 1, || VolumeIndex::load(&path, 'C'));
+            if !refused {
+                assert_eq!(result.unwrap().len(), 130_000);
+                break;
+            }
+            assert_eq!(result.err().unwrap().kind(), io::ErrorKind::OutOfMemory);
+            failed += 1;
+        }
+        let _ = fs::remove_dir_all(&dir);
+        // The file, two arenas, the entries, the marks, four orders and the tables of the checks.
+        assert!(failed > 10, "only {failed} allocations were refused");
+    }
+
     /// Running out of memory while a finished scan was sorted ended the process. Each table's
     /// allocation is refused in turn: `finish` fails, or sorts without it.
     #[test]
     fn running_out_of_memory_while_sorting_is_an_error() {
         let (mut failed, mut sorted) = (0, 0);
         for refuse in 1.. {
-            let mut b = VolumeBuilder::new('C');
-            for i in 0..130_000u32 {
-                // Enough folders that the tables of folders alone are large as well.
-                let (parent, attrs) = if i < 30_000 { (i / 2, ATTR_DIRECTORY) } else { (i % 30_000, 0) };
-                b.push(&format!("n{}", i % 977), parent, attrs, u64::from(i % 89), i64::from(i % 7));
-            }
+            let b = big_builder();
             let (result, refused) = refusing(refuse, || b.finish(Source::Walk, Duration::ZERO));
             match result {
                 Ok(v) => {

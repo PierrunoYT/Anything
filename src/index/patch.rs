@@ -19,7 +19,7 @@
 
 use super::{
     ATTR_DIRECTORY, ATTR_REPARSE_POINT, Entry, NONE, NoRoom, VolumeBuilder, VolumeIndex, ancestors, by_name_order, directory_ranks,
-    lower_key, par_sort_by, store_name, try_filled, valid_name,
+    lower_key, par_sort_by, store_name, try_filled, try_room, valid_name,
 };
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, TryReserveError};
@@ -286,13 +286,6 @@ impl VolumeIndex {
         deferred.paths = waiting;
         Ok(applied)
     }
-}
-
-/// An empty vector with room for exactly `n` items.
-fn try_room<T>(n: usize) -> Result<Vec<T>, OutOfMemory> {
-    let mut v = Vec::new();
-    v.try_reserve_exact(n)?;
-    Ok(v)
 }
 
 struct Patcher<'a> {

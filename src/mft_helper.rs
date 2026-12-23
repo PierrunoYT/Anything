@@ -252,6 +252,12 @@ fn request(
                 let len = read_u64(conn)?;
                 anyhow::ensure!(len <= MAX_INDEX_BYTES, "the NTFS helper sent an index over 4 GiB");
                 let mut data = Vec::new();
+                if usize::try_from(len).is_ok_and(|n| data.try_reserve_exact(n).is_err()) {
+                    // Skipped, so the pipe stays in step and the helper usable.
+                    let skipped = io::copy(&mut conn.take(len), &mut io::sink())?;
+                    anyhow::ensure!(skipped == len, "the NTFS helper's index was cut short");
+                    return Ok(Reply::Failed("not enough memory for the index".into()));
+                }
                 conn.take(len).read_to_end(&mut data)?;
                 anyhow::ensure!(data.len() as u64 == len, "the NTFS helper's index was cut short");
                 return Ok(Reply::Index(data));
@@ -708,6 +714,23 @@ mod tests {
         let mut conn = Messages(io::Cursor::new(sent));
         let mut ask = |letter| request(&mut conn, letter, &AtomicUsize::new(0), &AtomicUsize::new(0), &GO, IDLE_TIMEOUT).unwrap();
         assert!(matches!(ask('D'), Reply::Failed(m) if m.contains("over 4 GiB")));
+        assert!(matches!(ask('C'), Reply::Index(data) if data.len() as u64 == len));
+    }
+
+    /// Without the memory for an index the helper sent, only that drive fails: the next answer
+    /// follows right behind it.
+    #[test]
+    fn an_index_without_memory_for_it_fails_only_its_drive() {
+        let len = sample().serialized_len();
+        let mut sent = vec![b'D'];
+        sent.extend_from_slice(&200_000u64.to_le_bytes());
+        sent.resize(sent.len() + 200_000, 0);
+        send_index(&mut sent, &sample(), len).unwrap();
+        let mut conn = Messages(io::Cursor::new(sent));
+        let mut ask = |letter| request(&mut conn, letter, &AtomicUsize::new(0), &AtomicUsize::new(0), &GO, IDLE_TIMEOUT).unwrap();
+        let (reply, refused) = crate::index::tests::refusing(1, || ask('D'));
+        assert!(refused);
+        assert!(matches!(reply, Reply::Failed(m) if m.contains("memory")));
         assert!(matches!(ask('C'), Reply::Index(data) if data.len() as u64 == len));
     }
 

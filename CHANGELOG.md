@@ -62,6 +62,8 @@ All notable changes to this project are documented here. The format follows
   The scan stops with a message, and the drive's previous index stays.
 - Running out of memory while a drive's changes are applied to its index no longer ends Anything.
   The changes wait and are applied once enough memory is free.
+- Running out of memory while a saved index is loaded, or one from the NTFS helper is received, no
+  longer ends Anything. The drive is scanned instead, and fast indexing stays on.
 - Fast NTFS indexing: a drive whose index is over 4 GiB no longer turns fast indexing off for
   every drive; only that drive is indexed with the folder scan.
 - Fast NTFS indexing: on a slow computer with a very large drive, putting the index together
