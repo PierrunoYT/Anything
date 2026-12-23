@@ -4,7 +4,7 @@
 // Volumes are read on Windows only; elsewhere the parser is built and tested but never run.
 #![cfg_attr(not(windows), allow(dead_code))]
 
-use crate::index::{ATTR_DIRECTORY, NONE, Source, VolumeBuilder, VolumeIndex, valid_name};
+use crate::index::{ATTR_DIRECTORY, ATTR_REPARSE_POINT, NONE, Source, VolumeBuilder, VolumeIndex, valid_name};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
@@ -23,11 +23,22 @@ const ATTR_STANDARD_INFORMATION: u32 = 0x10;
 const ATTR_ATTRIBUTE_LIST: u32 = 0x20;
 const ATTR_FILE_NAME: u32 = 0x30;
 const ATTR_DATA: u32 = 0x80;
+const ATTR_REPARSE_DATA: u32 = 0xC0;
 const ATTR_END: u32 = 0xFFFF_FFFF;
 const NAMESPACE_DOS: u8 = 2;
 const RECORD_IN_USE: u16 = 0x1;
 const RECORD_IS_DIRECTORY: u16 = 0x2;
 const REF_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
+/// File attributes Windows hides from ordinary programs on cloud placeholders (OneDrive,
+/// Dropbox and the like): `SPARSE_FILE`, `REPARSE_POINT` and `OFFLINE`.
+const HIDDEN_CLOUD_ATTRS: u32 = 0x200 | ATTR_REPARSE_POINT | 0x1000;
+
+/// Whether `tag` is one of `IO_REPARSE_TAG_CLOUD` and `IO_REPARSE_TAG_CLOUD_1` to `_F`. Folders
+/// with such a tag are ordinary folders to every program but the sync client. Links (junctions,
+/// symbolic links) and every other tag keep their attributes.
+fn is_cloud_tag(tag: u32) -> bool {
+    tag & 0xFFFF_0FFF == 0x9000_001A
+}
 
 /// A further hard link of a file record: another non-DOS `$FILE_NAME` with its own parent and
 /// name. The folder scan lists every link, so the NTFS index does too (MIN-04).
@@ -55,9 +66,23 @@ struct Rec {
     bad_name: bool,
     in_use: bool,
     is_dir: bool,
+    /// A cloud placeholder ([`is_cloud_tag`]), whose reparse point Windows hides.
+    cloud: bool,
     attrs: u32,
     size: u64,
     mtime: i64,
+}
+
+/// Everything read from $MFT, until [`build`] turns it into an index.
+#[derive(Default)]
+struct Table {
+    recs: Vec<Rec>,
+    /// The arena `Rec::name_off` and `Link::name_off` point into.
+    names: String,
+    links: Vec<Link>,
+    /// Folders whose reparse data did not fit their record: the record number and the first
+    /// cluster of the data, which starts with the tag. Read once every record is.
+    stored_tags: Vec<(usize, u64)>,
 }
 
 /// The record a file reference points to, if that record still holds the same file: its
@@ -121,12 +146,11 @@ pub fn read_volume(
     }
     let record_count = record_count as usize;
     total.store(record_count, Ordering::Relaxed);
-    let (mut recs, mut names) = record_state(record_count)?;
-    let mut links = Vec::new();
+    let mut table = record_state(record_count)?;
     let mut read = |offset: u64, buf: &mut [u8]| read_exact_at(&volume, buf, offset);
-    read_records(&runs, cluster, record_size, &mut recs, &mut names, &mut links, progress, cancel, &mut read)?;
+    read_records(&runs, cluster, record_size, &mut table, progress, total, cancel, &mut read)?;
 
-    build(letter, &recs, &names, &links, start)
+    build(letter, &table, start)
 }
 
 #[cfg(not(windows))]
@@ -149,29 +173,30 @@ fn try_filled<T: Clone>(n: usize, value: T) -> anyhow::Result<Vec<T>> {
 /// The per-record state and the name arena for `record_count` records. Allocated fallibly: a
 /// table too big for the memory available fails, and the folder scan runs instead. The arena
 /// and the hard-link list also grow fallibly past this estimate ([`parse_record`]).
-fn record_state(record_count: usize) -> anyhow::Result<(Vec<Rec>, String)> {
+fn record_state(record_count: usize) -> anyhow::Result<Table> {
     let recs = try_filled(record_count, Rec::default())?;
     let mut names = String::new();
     names.try_reserve(record_count.saturating_mul(16)).map_err(|_| out_of_memory())?;
-    Ok((recs, names))
+    Ok(Table { recs, names, ..Table::default() })
 }
 
-/// Parses records `0..recs.len()` of $MFT, stored in `runs` and read through `read` (volume
+/// Parses records `0..table.recs.len()` of $MFT, stored in `runs` and read through `read` (volume
 /// byte offset, buffer). Records are numbered by their byte position in $MFT: when clusters are
 /// smaller than records, a record can straddle two runs, and is put together from both.
+/// Reparse tags stored outside their record are read last and count towards `total`, so
+/// `progress` reaches it only when nothing is left to read.
 #[allow(clippy::too_many_arguments)]
 fn read_records(
     runs: &[(Option<u64>, u64)],
     cluster: u64,
     record_size: usize,
-    recs: &mut [Rec],
-    names: &mut String,
-    links: &mut Vec<Link>,
+    table: &mut Table,
     progress: &AtomicUsize,
+    total: &AtomicUsize,
     cancel: &AtomicBool,
     read: &mut dyn FnMut(u64, &mut [u8]) -> std::io::Result<()>,
 ) -> anyhow::Result<()> {
-    let record_count = recs.len();
+    let record_count = table.recs.len();
     // Bytes of $MFT that hold the records; `runs_cover_records` checked that they fit.
     let end = record_count as u64 * record_size as u64;
     let mut buf = vec![0u8; READ_CHUNK];
@@ -201,7 +226,7 @@ fn read_records(
             done += want as u64;
             let whole = filled - filled % record_size;
             for record in buf[..whole].chunks_exact_mut(record_size) {
-                if parse_record(record, frn, recs, names, links)? == Parsed::Deferred {
+                if parse_record(record, frn, table)? == Parsed::Deferred {
                     deferred.try_reserve(1).map_err(|_| out_of_memory())?;
                     let mut copy = Vec::new();
                     copy.try_reserve_exact(record_size).map_err(|_| out_of_memory())?;
@@ -219,7 +244,23 @@ fn read_records(
         anyhow::bail!("$MFT data runs covered {frn} of {record_count} records");
     }
     for (frn, record) in &deferred {
-        parse_fixed_record(record, *frn, recs, names, links, false)?;
+        parse_fixed_record(record, *frn, table, false)?;
+    }
+    let stored_tags = std::mem::take(&mut table.stored_tags);
+    total.store(record_count + stored_tags.len(), Ordering::Relaxed);
+    // A volume is read in whole sectors, so the whole first cluster of the data.
+    let data = &mut buf[..cluster as usize];
+    for (i, &(frn, lcn)) in stored_tags.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            anyhow::bail!("cancelled");
+        }
+        // A tag that cannot be read leaves the folder looking like a link, as its attributes say.
+        if lcn.checked_mul(cluster).is_some_and(|offset| read(offset, data).is_ok())
+            && let Some(&tag) = data.first_chunk::<4>()
+        {
+            table.recs[frn].cloud = is_cloud_tag(u32::from_le_bytes(tag));
+        }
+        progress.store(record_count + i + 1, Ordering::Relaxed);
     }
     Ok(())
 }
@@ -352,27 +393,21 @@ enum Parsed {
     Deferred,
 }
 
-/// Parses one record into `recs`. Fails only when the name arena or the hard-link list cannot
+/// Parses one record into `table`. Fails only when the name arena or one of the lists cannot
 /// grow, so a volume too big for the memory available falls back to the folder scan instead of
 /// aborting the process.
-fn parse_record(record: &mut [u8], frn: usize, recs: &mut [Rec], names: &mut String, links: &mut Vec<Link>) -> anyhow::Result<Parsed> {
+fn parse_record(record: &mut [u8], frn: usize, table: &mut Table) -> anyhow::Result<Parsed> {
     // The flags (0x16) and base reference (0x20) below must lie inside the record.
     if record.len() < RECORD_HEADER_LEN || !apply_fixup(record) {
         return Ok(Parsed::Done);
     }
-    parse_fixed_record(record, frn, recs, names, links, true)
+    parse_fixed_record(record, frn, table, true)
 }
 
 /// [`parse_record`] for a record whose fixups are applied. With `defer`, an extension record
 /// whose base record is not read yet is left for later instead of parsed.
-fn parse_fixed_record(
-    record: &[u8],
-    frn: usize,
-    recs: &mut [Rec],
-    names: &mut String,
-    links: &mut Vec<Link>,
-    defer: bool,
-) -> anyhow::Result<Parsed> {
+fn parse_fixed_record(record: &[u8], frn: usize, table: &mut Table, defer: bool) -> anyhow::Result<Parsed> {
+    let Table { recs, names, links, stored_tags } = table;
     let flags = u16_at(record, 0x16);
     if flags & RECORD_IN_USE == 0 {
         return Ok(Parsed::Done);
@@ -468,6 +503,21 @@ fn parse_fixed_record(
                     }
                 } else if attr.len() >= 0x14 {
                     rec.size = u32_at(attr, 0x10) as u64;
+                }
+            }
+            // The tag comes first in the data. `$FILE_NAME` has a copy, but one that goes stale:
+            // it is not updated when a sync client turns an existing folder into a placeholder.
+            ATTR_REPARSE_DATA if !non_resident => {
+                if let Some(v) = resident_value(attr).filter(|v| v.len() >= 4) {
+                    rec.cloud = is_cloud_tag(u32_at(v, 0));
+                }
+            }
+            // Only folders are worth a read of their own: links and folders differ in whether
+            // anything is indexed below them, while files are the same either way.
+            ATTR_REPARSE_DATA if rec.is_dir && attr.len() >= 0x22 && u64_at(attr, 0x10) == 0 => {
+                if let Some(lcn) = decode_runs(attr, u64::MAX).and_then(|runs| runs[0].0) {
+                    stored_tags.try_reserve(1).map_err(|_| out_of_memory())?;
+                    stored_tags.push((target, lcn));
                 }
             }
             _ => {}
@@ -713,12 +763,13 @@ fn runs_cover_records(runs: &[(Option<u64>, u64)], cluster: u64, record_size: u6
 }
 
 /// Keeps records reachable from the root through valid parents and turns them into an index.
-fn build(letter: char, recs: &[Rec], names: &str, links: &[Link], start: Instant) -> anyhow::Result<VolumeIndex> {
+fn build(letter: char, table: &Table, start: Instant) -> anyhow::Result<VolumeIndex> {
     const UNKNOWN: u8 = 0;
     const VALID: u8 = 1;
     const INVALID: u8 = 2;
     const VISITING: u8 = 3;
 
+    let Table { recs, names, links, .. } = table;
     let n = recs.len();
     // Every record is reached through the root. If it was not read (a torn read of the live
     // volume), no parent reference matches its sequence number and the index would be empty
@@ -763,7 +814,12 @@ fn build(letter: char, recs: &[Rec], names: &str, links: &[Link], start: Instant
     // intact (and the saved cache loadable) by substituting them (FC-17).
     let name_at = |off: u32, len: u16| names.get(off as usize..off as usize + len as usize).filter(|n| valid_name(n)).unwrap_or("?");
     // Bit 0x10000000 in $STANDARD_INFORMATION marks directories but is not a Win32 attribute.
-    let attrs_of = |r: &Rec| (r.attrs & 0x0FFF_FFFF) | if r.is_dir { ATTR_DIRECTORY } else { 0 };
+    // Cloud placeholders get the attributes Windows shows to programs, and so to live updates:
+    // those tell a link from a folder by the reparse point bit, and drop a folder with
+    // everything below it when it turns out to be the other kind.
+    let attrs_of = |r: &Rec| {
+        (r.attrs & 0x0FFF_FFFF & if r.cloud { !HIDDEN_CLOUD_ATTRS } else { !0 }) | if r.is_dir { ATTR_DIRECTORY } else { 0 }
+    };
 
     let mut builder = VolumeBuilder::new(letter);
     builder.reserve(next as usize + links.len());
@@ -795,6 +851,11 @@ mod tests {
     use crate::util::native;
 
     const RECORD: usize = 1024;
+
+    /// A table for `n` records, none read yet.
+    fn table(n: usize) -> Table {
+        Table { recs: vec![Rec::default(); n], ..Table::default() }
+    }
 
     /// Builds a fixed-up-on-disk style FILE record with the given attributes (sequence number 1).
     fn record(flags: u16, base: u64, attrs: &[Vec<u8>]) -> Vec<u8> {
@@ -1073,11 +1134,10 @@ mod tests {
             buf.copy_from_slice(&disk[o..o + buf.len()]);
             Ok(())
         };
-        let mut recs = vec![Rec::default(); 3];
+        let mut table = table(3);
         let progress = AtomicUsize::new(0);
-        read_records(&runs, CLUSTER, RECORD, &mut recs, &mut String::new(), &mut Vec::new(), &progress, &AtomicBool::new(false), &mut read)
-            .unwrap();
-        assert!(recs.iter().all(|r| r.in_use), "every record is parsed");
+        read_records(&runs, CLUSTER, RECORD, &mut table, &progress, &AtomicUsize::new(3), &AtomicBool::new(false), &mut read).unwrap();
+        assert!(table.recs.iter().all(|r| r.in_use), "every record is parsed");
         assert_eq!(progress.load(Ordering::Relaxed), 3);
     }
 
@@ -1102,15 +1162,85 @@ mod tests {
             buf.copy_from_slice(&mft[o..o + buf.len()]);
             Ok(())
         };
-        let (mut recs, mut names, mut links) = (vec![Rec::default(); 20], String::new(), Vec::new());
-        let progress = AtomicUsize::new(0);
-        read_records(&[(Some(0), 5)], CLUSTER, RECORD, &mut recs, &mut names, &mut links, &progress, &AtomicBool::new(false), &mut read)
-            .unwrap();
+        let mut table = table(20);
+        read_records(
+            &[(Some(0), 5)],
+            CLUSTER,
+            RECORD,
+            &mut table,
+            &AtomicUsize::new(0),
+            &AtomicUsize::new(20),
+            &AtomicBool::new(false),
+            &mut read,
+        )
+        .unwrap();
 
-        let v = build('C', &recs, &names, &links, Instant::now()).unwrap();
+        let v = build('C', &table, Instant::now()).unwrap();
         let mut files: Vec<(String, u64)> = v.by_name.iter().map(|&i| (v.full_path(i), v.entry(i).size)).collect();
         files.sort();
         assert_eq!(files, [(native(r"C:\early.txt"), 7), (native(r"C:\new.txt"), 0)]);
+    }
+
+    /// The reparse data of `tag`, stored in the record.
+    fn reparse(tag: u32) -> Vec<u8> {
+        let mut v = vec![0u8; 0x18];
+        v[0..4].copy_from_slice(&tag.to_le_bytes());
+        resident(ATTR_REPARSE_DATA, &v)
+    }
+
+    /// Windows hides the reparse point of cloud folders (OneDrive) from programs, but the record
+    /// has it. The index took such a folder for a link, and the first live update of it, which
+    /// sees an ordinary folder, dropped it with everything below. Real links stay links. The tag
+    /// may be in the record, in an extension record, or outside both when it does not fit.
+    #[test]
+    fn cloud_folders_are_not_links() {
+        const CLUSTER: u64 = 4096;
+        let dir = RECORD_IN_USE | RECORD_IS_DIRECTORY;
+        let stored = |lcn: u8| {
+            let mut a = non_resident_data(300, &[0x11, 0x01, lcn]);
+            a[0..4].copy_from_slice(&ATTR_REPARSE_DATA.to_le_bytes());
+            a
+        };
+        // Records 0-23 in clusters 0-5, reparse data in clusters 8 and 9.
+        let mut disk = vec![0u8; 10 * CLUSTER as usize];
+        let mut put = |frn: usize, r: Vec<u8>| disk[frn * RECORD..(frn + 1) * RECORD].copy_from_slice(&r);
+        put(5, record(dir, 0, &[file_name(5, ".", 3)]));
+        let folder = |name: &str, tag: Vec<u8>| record(dir, 0, &[standard_info(1, 0x401), file_name(5, name, 3), tag]);
+        put(16, folder("OneDrive", reparse(0x9000_701A)));
+        put(17, folder("junction", reparse(0xA000_0003)));
+        put(18, folder("symlink", reparse(0xA000_000C)));
+        put(19, record(dir, 0, &[standard_info(1, 0x401), file_name(5, "extended", 3)]));
+        put(20, record(RECORD_IN_USE, 19 | (1 << 48), &[reparse(0x9000_601A)]));
+        put(21, folder("stored", stored(8)));
+        put(22, folder("stored link", stored(9)));
+        put(23, record(RECORD_IN_USE, 0, &[standard_info(1, 0x40_1620), file_name(16, "online.docx", 3), reparse(0x9000_401A)]));
+        disk[8 * CLUSTER as usize..][..4].copy_from_slice(&0x9000_601Au32.to_le_bytes());
+        disk[9 * CLUSTER as usize..][..4].copy_from_slice(&0xA000_0003u32.to_le_bytes());
+        let mut read = |offset: u64, buf: &mut [u8]| {
+            let o = offset as usize;
+            buf.copy_from_slice(&disk[o..o + buf.len()]);
+            Ok(())
+        };
+        let mut table = table(24);
+        let (progress, total) = (AtomicUsize::new(0), AtomicUsize::new(24));
+        read_records(&[(Some(0), 6)], CLUSTER, RECORD, &mut table, &progress, &total, &AtomicBool::new(false), &mut read).unwrap();
+        assert_eq!(progress.load(Ordering::Relaxed), total.load(Ordering::Relaxed));
+
+        let v = build('C', &table, Instant::now()).unwrap();
+        let mut attrs: Vec<(&str, u32)> = v.by_name.iter().map(|&i| (v.name(i), v.entry(i).attrs)).collect();
+        attrs.sort();
+        assert_eq!(
+            attrs,
+            [
+                ("OneDrive", 0x11),
+                ("extended", 0x11),
+                ("junction", 0x411),
+                ("online.docx", 0x40_0020),
+                ("stored", 0x11),
+                ("stored link", 0x411),
+                ("symlink", 0x411),
+            ]
+        );
     }
 
     /// FC-10: a record shorter than the fixed header is ignored rather than read out of bounds.
@@ -1122,9 +1252,9 @@ mod tests {
         short[6..8].copy_from_slice(&2u16.to_le_bytes());
         short[0x16..0x18].copy_from_slice(&RECORD_IN_USE.to_le_bytes()); // so the base reference at 0x20 is read
         short[0x1E..0x20].copy_from_slice(&[0, 0]); // matches the zero sequence number at 8
-        let mut recs = vec![Rec::default(); 4];
-        parse_record(&mut short, 1, &mut recs, &mut String::new(), &mut Vec::new()).unwrap();
-        assert!(!recs[1].in_use);
+        let mut table = table(4);
+        parse_record(&mut short, 1, &mut table).unwrap();
+        assert!(!table.recs[1].in_use);
     }
 
     /// Record state that cannot be allocated is an error, so the folder scan runs. It was
@@ -1135,9 +1265,9 @@ mod tests {
     #[test]
     fn record_state_that_does_not_fit_is_an_error() {
         assert!(record_state(1 << 40).is_err());
-        let (recs, names) = record_state(100).unwrap();
-        assert_eq!(recs.len(), 100);
-        assert!(names.capacity() >= 1600);
+        let table = record_state(100).unwrap();
+        assert_eq!(table.recs.len(), 100);
+        assert!(table.names.capacity() >= 1600);
     }
 
     #[test]
@@ -1152,9 +1282,7 @@ mod tests {
     /// links under folders that are not indexed ($Extend) are dropped.
     #[test]
     fn hard_links_are_listed_under_every_name() {
-        let mut recs = vec![Rec::default(); 20];
-        let mut names = String::new();
-        let mut links = Vec::new();
+        let mut table = table(20);
         let dir = RECORD_IN_USE | RECORD_IS_DIRECTORY;
         let mut raw = [
             (5, record(dir, 0, &[standard_info(1, 0), file_name(5, ".", 3)])),
@@ -1175,11 +1303,11 @@ mod tests {
             ),
         ];
         for (frn, rec) in raw.iter_mut() {
-            parse_record(rec, *frn, &mut recs, &mut names, &mut links).unwrap();
+            parse_record(rec, *frn, &mut table).unwrap();
         }
-        assert_eq!(links.len(), 2);
+        assert_eq!(table.links.len(), 2);
 
-        let v = build('C', &recs, &names, &links, Instant::now()).unwrap();
+        let v = build('C', &table, Instant::now()).unwrap();
         let mut paths: Vec<String> = v.by_name.iter().map(|&i| v.full_path(i)).collect();
         paths.sort();
         assert_eq!(paths, [r"C:\Users", r"C:\Users\a.txt", r"C:\b link.txt"].map(native));
@@ -1189,9 +1317,7 @@ mod tests {
     /// though they sit in ordinary folders.
     #[test]
     fn hard_links_survive_an_unreachable_first_name() {
-        let mut recs = vec![Rec::default(); 20];
-        let mut names = String::new();
-        let mut links = Vec::new();
+        let mut table = table(20);
         let dir = RECORD_IN_USE | RECORD_IS_DIRECTORY;
         let mut raw = [
             (5, record(dir, 0, &[file_name(5, ".", 3)])),
@@ -1199,10 +1325,10 @@ mod tests {
             (17, record(RECORD_IN_USE, 0, &[file_name(11, "in extend", 1), file_name(16, "visible.txt", 1)])),
         ];
         for (frn, rec) in raw.iter_mut() {
-            parse_record(rec, *frn, &mut recs, &mut names, &mut links).unwrap();
+            parse_record(rec, *frn, &mut table).unwrap();
         }
 
-        let v = build('C', &recs, &names, &links, Instant::now()).unwrap();
+        let v = build('C', &table, Instant::now()).unwrap();
         let mut paths: Vec<String> = v.by_name.iter().map(|&i| v.full_path(i)).collect();
         paths.sort();
         assert_eq!(paths, [r"C:\Users", r"C:\Users\visible.txt"].map(native));
@@ -1213,9 +1339,7 @@ mod tests {
     /// indexed as `?` and its contents are left out.
     #[test]
     fn invalid_utf16_names_are_indexed_as_question_marks() {
-        let mut recs = vec![Rec::default(); 20];
-        let mut names = String::new();
-        let mut links = Vec::new();
+        let mut table = table(20);
         let dir = RECORD_IN_USE | RECORD_IS_DIRECTORY;
         let unpaired = |parent| {
             let mut a = file_name(parent, "xx", 1);
@@ -1229,10 +1353,10 @@ mod tests {
             (18, record(RECORD_IN_USE, 0, &[unpaired(5), file_name(16, "link inside.txt", 1)])),
         ];
         for (frn, rec) in raw.iter_mut() {
-            parse_record(rec, *frn, &mut recs, &mut names, &mut links).unwrap();
+            parse_record(rec, *frn, &mut table).unwrap();
         }
 
-        let v = build('C', &recs, &names, &links, Instant::now()).unwrap();
+        let v = build('C', &table, Instant::now()).unwrap();
         let mut paths: Vec<String> = v.by_name.iter().map(|&i| v.full_path(i)).collect();
         paths.sort();
         assert_eq!(paths, [r"C:\?", r"C:\?"].map(native));
@@ -1244,9 +1368,7 @@ mod tests {
     /// listed under the new folder, with wrong full paths.
     #[test]
     fn stale_parent_references_are_dropped() {
-        let mut recs = vec![Rec::default(); 20];
-        let mut names = String::new();
-        let mut links = Vec::new();
+        let mut table = table(20);
         let dir = RECORD_IN_USE | RECORD_IS_DIRECTORY;
         let mut raw = [
             (5, record(dir, 0, &[file_name(5, ".", 3)])),
@@ -1256,10 +1378,10 @@ mod tests {
             (18, record(RECORD_IN_USE, 0, &[file_name_ref(16 | (2 << 48), "new child.txt", 1), file_name(16, "old link.txt", 1)])),
         ];
         for (frn, rec) in raw.iter_mut() {
-            parse_record(rec, *frn, &mut recs, &mut names, &mut links).unwrap();
+            parse_record(rec, *frn, &mut table).unwrap();
         }
 
-        let v = build('C', &recs, &names, &links, Instant::now()).unwrap();
+        let v = build('C', &table, Instant::now()).unwrap();
         let mut paths: Vec<String> = v.by_name.iter().map(|&i| v.full_path(i)).collect();
         paths.sort();
         assert_eq!(paths, [r"C:\New", r"C:\New\new child.txt"].map(native));
@@ -1276,23 +1398,19 @@ mod tests {
         let file_root = record(RECORD_IN_USE, 0, &[file_name(5, ".", 3)]);
         let unused_root = record(0, 0, &[file_name(5, ".", 3)]);
         for root in [Some(torn_root), Some(file_root), Some(unused_root), None] {
-            let mut recs = vec![Rec::default(); 20];
-            let mut names = String::new();
-            let mut links = Vec::new();
+            let mut table = table(20);
             let mut raw = vec![(16, record(dir, 0, &[file_name(5, "Users", 3)]))];
             raw.extend(root.map(|r| (5, r)));
             for (frn, rec) in raw.iter_mut() {
-                parse_record(rec, *frn, &mut recs, &mut names, &mut links).unwrap();
+                parse_record(rec, *frn, &mut table).unwrap();
             }
-            assert!(build('C', &recs, &names, &links, Instant::now()).is_err());
+            assert!(build('C', &table, Instant::now()).is_err());
         }
     }
 
     #[test]
     fn parses_records_into_a_tree() {
-        let n = 20;
-        let mut recs = vec![Rec::default(); n];
-        let mut names = String::new();
+        let mut table = table(20);
         let dir = RECORD_IN_USE | RECORD_IS_DIRECTORY;
 
         let mut raw = [
@@ -1305,13 +1423,12 @@ mod tests {
             // Child of a metadata file ($Extend = 11) must be dropped.
             (19, record(RECORD_IN_USE, 0, &[standard_info(4, 0), file_name(11, "$ObjId", 3)])),
         ];
-        let mut links = Vec::new();
         for (frn, rec) in raw.iter_mut() {
-            parse_record(rec, *frn, &mut recs, &mut names, &mut links).unwrap();
+            parse_record(rec, *frn, &mut table).unwrap();
         }
-        assert!(links.is_empty(), "a DOS alias is not another link");
+        assert!(table.links.is_empty(), "a DOS alias is not another link");
 
-        let v = build('C', &recs, &names, &links, Instant::now()).unwrap();
+        let v = build('C', &table, Instant::now()).unwrap();
         assert_eq!(v.len(), 2);
         let report = v.by_name.iter().copied().find(|&i| v.name(i) == "Report final.docx").unwrap();
         assert_eq!(v.full_path(report), native(r"C:\Users\Report final.docx"));

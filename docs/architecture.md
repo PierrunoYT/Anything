@@ -48,6 +48,11 @@ Folder sizes are the sum of all files below them, propagated up the parent chain
   and the unnamed `$DATA` attribute (size). Extension records are merged into their base record
   when the base reference's sequence number matches the base record's; an extension stored before
   its base is kept until the base is read.
+  Windows hides the reparse point of cloud placeholders (tags `IO_REPARSE_TAG_CLOUD*`) from
+  ordinary programs, along with the offline and sparse attributes. The records have them, so the
+  reader checks the tag in `$REPARSE_POINT` and clears the same bits; live updates would otherwise
+  see an indexed "link" turn into a folder and drop it. For folders whose reparse data is stored
+  outside the record, the data's first cluster is read after the table.
   Only records reachable from the root (record 5) through valid parents are kept, which drops the
   NTFS metadata files and anything under `$Extend`. A parent reference is valid only when its
   sequence number matches the parent record's (the volume is read live, so a record can be reused

@@ -45,6 +45,9 @@ All notable changes to this project are documented here. The format follows
 - When a manual re-index failed on Windows, the drive's changes were no longer followed until it
   was re-indexed by hand. The scan is now tried again, first after five minutes, and the drive
   followed again once it succeeds.
+- Fast NTFS indexing: OneDrive, Dropbox and other cloud folders no longer disappear from the
+  results, with everything in them, once something changes in them. The master file table marks
+  them like links, a mark Windows hides from programs, so live updates took them for replaced.
 
 ### Security
 
