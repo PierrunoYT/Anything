@@ -217,14 +217,18 @@ Folder sizes are the sum of all files below them, propagated up the parent chain
   - **Serve.** It answers one request at a time ("index drive X") with progress messages and
     the index in the cache format, or with an error, also when the index is over the 4 GiB the
     window accepts (that drive then gets the folder scan and the helper stays in use). It writes
-    no files, reads no settings, starts nothing, and exits when the pipe closes. A progress message that cannot be sent cancels the read in
-    progress. So does a `C` from the window, which it sends after the next progress message once
-    the drive's job is cancelled (superseded); the helper checks for it with `PeekNamedPipe`
-    between progress messages, answers with an error, and skips a `C` that arrives after its reply.
+    no files, reads no settings, starts nothing, and exits when the pipe closes. A progress
+    message that cannot be sent cancels the read in progress. So does a `C` from the window,
+    which it sends after the next progress message once the drive's job is cancelled
+    (superseded); the helper checks for it with `PeekNamedPipe` between progress messages,
+    answers with an error, and skips a `C` that arrives after its reply.
   - **Check.** The window parses what it receives with `VolumeIndex::from_bytes`, which applies
     every check a cache file gets. NTFS drives are therefore read one after another. A request
     that hears nothing from the helper for two minutes (progress arrives every 150 ms) is
-    aborted with `CancelIoEx` and the helper is no longer used.
+    aborted with `CancelIoEx` and the helper is no longer used. The same happens when the
+    progress stays the same for two minutes during the read (a stuck drive), but not after it:
+    the progress reaches the total only when nothing is left to read, and building the index may
+    take as long as it needs. A cancelled job also stops between the stages of the build.
 
 ## Cache format
 

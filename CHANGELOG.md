@@ -57,6 +57,9 @@ All notable changes to this project are documented here. The format follows
   the drive is also freed before the index is sorted, which lowers the peak memory use.
 - Fast NTFS indexing: a drive whose index is over 4 GiB no longer turns fast indexing off for
   every drive; only that drive is indexed with the folder scan.
+- Fast NTFS indexing: on a slow computer with a very large drive, putting the index together
+  for more than two minutes no longer counts as a stuck drive, which turned fast indexing off
+  just before the index was done. Cancelling a drive now also works in that phase.
 
 ### Security
 

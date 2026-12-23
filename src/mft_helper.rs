@@ -187,7 +187,9 @@ enum Reply {
 ///
 /// Progress messages keep coming while the helper's reader is blocked on a drive that stopped
 /// responding (a read that cannot see `cancel`), so they do not show that it is getting
-/// anywhere: a request whose progress stays the same for `stall` is given up on.
+/// anywhere: a request whose progress stays the same for `stall` is given up on. Once everything
+/// is read (progress reaches the total), the helper builds the index. That takes as long as it
+/// takes on a slow computer, but no longer waits for a drive, so it is not given up on.
 fn request(
     conn: &mut (impl Read + Write),
     letter: char,
@@ -206,7 +208,8 @@ fn request(
         match kind[0] {
             b'P' => {
                 let (done, of) = (read_u64(conn)?, read_u64(conn)?);
-                if last != Some((done, of)) {
+                let building = of > 0 && done >= of;
+                if last != Some((done, of)) || building {
                     (last, moved) = (Some((done, of)), Instant::now());
                 } else if moved.elapsed() > stall {
                     anyhow::bail!("the NTFS helper made no progress reading the drive");
@@ -244,7 +247,7 @@ fn request(
 // ─── The window's side ──────────────────────────────────────────────────────
 
 /// Longest silence from the helper during a request, and longest time its progress may stay
-/// the same. While it reads it sends progress every [`PROGRESS_EVERY`] and its record count
+/// the same while it reads. It sends progress every [`PROGRESS_EVERY`] and its record count
 /// grows, so this passes only when it hangs (a stuck disk, or a stuck helper).
 const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -872,6 +875,25 @@ mod tests {
         drop(window);
         // With the pipe closed, the helper cancels its read and ends.
         assert!(helper.join().unwrap().is_err());
+    }
+
+    /// Once every record is read, the progress stands still while the helper builds and sorts
+    /// the index. On a slow computer that took longer than a stuck read may, so a healthy
+    /// helper was given up on just before it answered.
+    #[test]
+    fn building_the_index_is_not_a_stall() {
+        let (mut window, helper) = connect("c9", |_, progress, total| {
+            total.store(100, Ordering::Relaxed);
+            progress.store(100, Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(1500));
+            Ok(sample())
+        });
+        window.idle_timeout = Duration::from_millis(500);
+        let v = window.read_volume('C', &AtomicUsize::new(0), &AtomicUsize::new(0), &GO).unwrap();
+        assert_eq!(v.len(), sample().len());
+        assert!(window.is_alive());
+        drop(window);
+        helper.join().unwrap().unwrap();
     }
 
     /// Any program of the user can open the pipe by name. The window only accepts the helper it
