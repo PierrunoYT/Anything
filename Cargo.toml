@@ -83,8 +83,10 @@ assets = [
     { source = "LICENSE", dest = "/usr/share/licenses/anything/LICENSE", mode = "644" },
 ]
 
+# xkbcommon is loaded at run time, so it is not found by itself. Required by library name:
+# Fedora's package is `libxkbcommon`, openSUSE's `libxkbcommon0`.
 [package.metadata.generate-rpm.requires]
-libxkbcommon = "*"
+"libxkbcommon.so.0()(64bit)" = "*"
 
 [build-dependencies]
 winresource = "0.1"

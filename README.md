@@ -87,7 +87,7 @@ Each release has an installer per platform, named `anything-vX.Y.Z-<platform>`, 
 | Windows 10/11 (x64) | `anything-vX.Y.Z-windows-x64-setup.exe` | Run it. It installs for your user without a UAC prompt (or for all users, if you choose), adds a Start menu entry and an uninstaller in **Settings → Apps**. |
 | macOS 11+ (Apple silicon and Intel) | `anything-vX.Y.Z-macos-universal.dmg` | Open it and drag **Anything** to **Applications**. |
 | Debian, Ubuntu (x64) | `anything-vX.Y.Z-linux-x64.deb` | `sudo apt install ./anything-vX.Y.Z-linux-x64.deb` |
-| Fedora, openSUSE (x64) | `anything-vX.Y.Z-linux-x64.rpm` | `sudo dnf install ./anything-vX.Y.Z-linux-x64.rpm` |
+| Fedora, openSUSE (x64) | `anything-vX.Y.Z-linux-x64.rpm` | `sudo dnf install ./anything-vX.Y.Z-linux-x64.rpm`, on openSUSE `sudo zypper install --allow-unsigned-rpm ./anything-vX.Y.Z-linux-x64.rpm` |
 
 The Linux packages need glibc 2.35 or newer: Ubuntu 22.04, Debian 12, Fedora 36, openSUSE Leap 15.6
 or later versions of them. On Linux the command is `anything`, and the app appears in the desktop's
