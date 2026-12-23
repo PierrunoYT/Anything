@@ -154,7 +154,9 @@ Folder sizes are the sum of all files below them, propagated up the parent chain
     it is.
   - **Lookups.** Paths are resolved component by component from the root by binary search in
     `by_name`, which orders equal names by parent id, so a lookup costs `O(log n)` however many
-    items share a name (`index.js`, `.git`). Entries a batch adds, renames or moves are found
+    items share a name (`index.js`, `.git`). An item is found by its exact name first; when only
+    the case differs, the folder is listed to see whether it holds both (a case-sensitive one can).
+    Entries a batch adds, renames or moves are found
     through a small map; the name and parent they are still listed under are remembered until
     the batch merges them back in.
   - **Sort orders.** Entries keep their ids; new ones are appended, removed ones become unused

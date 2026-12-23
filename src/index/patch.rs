@@ -138,20 +138,23 @@ fn kind(attrs: u32) -> (bool, bool) {
 /// name and parent yet, and the name and folder that changed entries are still listed under there.
 #[derive(Default)]
 struct Lookup {
-    fresh: HashMap<(u32, String), u32>,
+    fresh: HashMap<(u32, String), Vec<u32>>,
     listed_as: HashMap<u32, (String, u32)>,
 }
 
 impl Lookup {
-    /// The child of folder `parent` called `name` (compared as the index compares names).
+    /// The child of folder `parent` called `name`: exactly, or else as the index compares names.
+    /// A case-sensitive folder can hold `Makefile` and `makefile`; see [`Patcher::find_item`].
     fn child(&self, v: &VolumeIndex, parent: u32, name: &str) -> Option<u32> {
         let key = lower_key(name);
         let key = key.as_ref();
         let is_it = |id: u32| v.entries[id as usize].parent == parent && v.lower_name(id) == key;
-        if let Some(&id) = self.fresh.get(&(parent, key.to_owned()))
-            && is_it(id)
-        {
-            return Some(id);
+        let mut similar = None;
+        for &id in self.fresh.get(&(parent, key.to_owned())).into_iter().flatten().filter(|&&id| is_it(id)) {
+            if v.name(id) == name {
+                return Some(id);
+            }
+            similar.get_or_insert(id);
         }
         // Where the name order lists an entry: equal names are ordered by folder.
         let listed = |id: u32| match self.listed_as.get(&id) {
@@ -159,7 +162,18 @@ impl Lookup {
             None => (v.lower_name(id), v.entries[id as usize].parent),
         };
         let start = v.by_name.partition_point(|&id| listed(id) < (key, parent));
-        v.by_name[start..].iter().copied().take_while(|&id| listed(id) == (key, parent)).find(|&id| is_it(id))
+        for id in v.by_name[start..].iter().copied().take_while(|&id| listed(id) == (key, parent)).filter(|&id| is_it(id)) {
+            if v.name(id) == name {
+                return Some(id);
+            }
+            similar.get_or_insert(id);
+        }
+        similar
+    }
+
+    /// Remembers that `id` now is the child of `parent` with this lowercase name.
+    fn add(&mut self, parent: u32, lower: String, id: u32) {
+        self.fresh.entry((parent, lower)).or_default().push(id);
     }
 
     fn find(&self, v: &VolumeIndex, path: &str) -> Option<u32> {
@@ -248,8 +262,20 @@ struct Patcher<'a> {
 }
 
 impl Patcher<'_> {
-    fn find(&self, path: &str) -> Option<u32> {
-        self.lookup.find(self.v, path)
+    /// The entry of the item at `path`. An entry whose name differs in case is that item too,
+    /// unless the folder is case-sensitive and the disk has (or had) both: the entry is another
+    /// item then, and the index does not have this one. Only such a difference costs a listing.
+    fn find_item(&self, path: &str) -> Option<u32> {
+        let id = self.lookup.find(self.v, path)?;
+        let Some((parent, name)) = split_last(path) else { return Some(id) };
+        let indexed = self.v.name(id);
+        if indexed == name {
+            return Some(id);
+        }
+        let names = self.disk.list(&parent);
+        let has = |name: &str| names.iter().any(|(n, _)| n == name);
+        let another = has(indexed) && (has(name) || self.disk.stat(path) == Stat::Missing);
+        (!another).then_some(id)
     }
 
     fn entry(&self, id: u32) -> Entry {
@@ -258,7 +284,7 @@ impl Patcher<'_> {
 
     /// Makes the index agree with the disk at `path`. `added`: something new was reported there.
     fn refresh(&mut self, path: &str, added: bool) {
-        let found = self.find(path);
+        let found = self.find_item(path);
         if found == Some(0) {
             return;
         }
@@ -299,13 +325,13 @@ impl Patcher<'_> {
 
     /// The folder at `path`, added (with its contents) when the index does not have it yet.
     fn folder(&mut self, path: &str) -> Option<u32> {
-        if let Some(id) = self.find(path) {
+        if let Some(id) = self.find_item(path) {
             return Some(id);
         }
         if matches!(self.disk.stat(path), Stat::Found(m) if m.is_dir()) {
             self.refresh(path, false);
         }
-        self.find(path)
+        self.find_item(path)
     }
 
     /// Adds the item at `path`, which the index does not have, with everything below it.
@@ -314,9 +340,9 @@ impl Patcher<'_> {
         if !valid_name(name) {
             return;
         }
-        let known = self.find(&parent_path);
+        let known = self.find_item(&parent_path);
         let Some(parent) = known.or_else(|| self.folder(&parent_path)) else { return };
-        if known.is_none() && self.find(path).is_some() {
+        if known.is_none() && self.find_item(path).is_some() {
             // Adding its folder listed it.
             return;
         }
@@ -362,7 +388,7 @@ impl Patcher<'_> {
             mtime: m.mtime,
         });
         let id = id as u32;
-        self.lookup.fresh.insert((parent, self.v.lower_name(id).to_owned()), id);
+        self.lookup.add(parent, self.v.lower_name(id).to_owned(), id);
         self.named.push(id);
         self.sized.push(id);
         self.dated.push(id);
@@ -429,7 +455,7 @@ impl Patcher<'_> {
             self.dir_moved |= is_dir;
             self.named.push(id);
         }
-        self.lookup.fresh.insert((parent, new), id);
+        self.lookup.add(parent, new, id);
         self.changed = true;
     }
 
@@ -440,7 +466,7 @@ impl Patcher<'_> {
             // Something stands at the old path again (the item moved on before this was applied,
             // A → B → C, and a new A was made): what the index has below it belongs to the moved
             // folder, not to the new one, so the new one is read from the disk.
-            if let Some(id) = self.find(from).filter(|&id| id != 0)
+            if let Some(id) = self.find_item(from).filter(|&id| id != 0)
                 && walked_dir(self.entry(id).attrs)
                 && let Stat::Found(m) = self.disk.stat(from)
                 && walked_dir(m.attrs)
@@ -459,7 +485,7 @@ impl Patcher<'_> {
             // the moved one, and may have dropped an item that moved along. The moved folder is
             // read again.
             if matches!(self.disk.stat(from), Stat::Found(_))
-                && let Some(id) = self.find(to)
+                && let Some(id) = self.find_item(to)
                 && walked_dir(self.entry(id).attrs)
                 && let Stat::Found(m) = self.disk.stat(to)
             {
@@ -482,7 +508,7 @@ impl Patcher<'_> {
     }
 
     fn try_move(&mut self, from: &str, to: &str) -> bool {
-        let Some(id) = self.find(from).filter(|&id| id != 0) else { return false };
+        let Some(id) = self.find_item(from).filter(|&id| id != 0) else { return false };
         let Stat::Found(m) = self.disk.stat(to) else { return false };
         let Some((parent_path, name)) = split_last(to) else { return false };
         if !valid_name(name) || kind(self.entry(id).attrs) != kind(m.attrs) {
@@ -492,12 +518,12 @@ impl Patcher<'_> {
         // contents, which already hold the moved item (replaced below).
         let Some(parent) = self.folder(&parent_path) else { return false };
         // A folder cannot move into itself; nor can anything go below a link.
-        if !walked_dir(self.entry(parent).attrs) || ancestors(&self.v.entries, parent).any(|a| a == id) || self.find(from) != Some(id) {
+        if !walked_dir(self.entry(parent).attrs) || ancestors(&self.v.entries, parent).any(|a| a == id) || self.find_item(from) != Some(id) {
             return false;
         }
         // Moving onto an existing item (saving through a temporary file) replaces it, as it
         // replaces the copy listed with a destination folder added just now.
-        if let Some(old) = self.find(to)
+        if let Some(old) = self.find_item(to)
             && old != id
         {
             self.remove(old);
@@ -508,7 +534,7 @@ impl Patcher<'_> {
             self.shrink(e.parent, e.size);
             self.v.entries[id as usize].parent = parent;
             self.grow(parent, e.size);
-            self.lookup.fresh.insert((parent, self.v.lower_name(id).to_owned()), id);
+            self.lookup.add(parent, self.v.lower_name(id).to_owned(), id);
             self.named.push(id);
             self.dir_moved |= e.is_dir();
             self.changed = true;
@@ -732,11 +758,13 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::time::Duration;
 
-    /// An in-memory drive. Paths compare without case, like on Windows.
+    /// An in-memory drive. Paths compare without case, like on Windows, unless it is
+    /// `case_sensitive` (as single folders can be there).
     #[derive(Default)]
     struct FakeDisk {
         items: BTreeMap<String, (String, Meta)>,
         denied: BTreeSet<String>,
+        case_sensitive: bool,
     }
 
     fn file(size: u64, mtime: i64) -> Meta {
@@ -748,19 +776,23 @@ mod tests {
     }
 
     impl FakeDisk {
+        fn key(&self, path: &str) -> String {
+            if self.case_sensitive { path.to_owned() } else { path.to_lowercase() }
+        }
+
         fn put(&mut self, path: &str, m: Meta) {
-            self.items.insert(path.to_lowercase(), (path.to_owned(), m));
+            self.items.insert(self.key(path), (path.to_owned(), m));
         }
 
         fn delete(&mut self, path: &str) {
-            let key = path.to_lowercase();
+            let key = self.key(path);
             let below = format!("{key}\\");
             self.items.retain(|k, _| *k != key && !k.starts_with(&below));
         }
 
         /// Moves `from` (with everything below it) to `to`.
         fn rename(&mut self, from: &str, to: &str) {
-            let key = from.to_lowercase();
+            let key = self.key(from);
             let below = format!("{key}\\");
             let moved: Vec<(String, Meta)> = self
                 .items
@@ -782,7 +814,7 @@ mod tests {
             // Parents sort before their children.
             for (key, (path, m)) in &self.items {
                 let (parent, name) = split_last(path).unwrap();
-                let id = b.push(name, ids[&parent.to_lowercase()], m.attrs, m.size, m.mtime);
+                let id = b.push(name, ids[&self.key(&parent)], m.attrs, m.size, m.mtime);
                 ids.insert(key.clone(), id);
             }
             b.finish(Source::Walk, Duration::ZERO)
@@ -797,16 +829,16 @@ mod tests {
             if path.is_empty() {
                 return Stat::Found(dir());
             }
-            self.items.get(&path.to_lowercase()).map_or(Stat::Missing, |(_, m)| Stat::Found(*m))
+            self.items.get(&self.key(path)).map_or(Stat::Missing, |(_, m)| Stat::Found(*m))
         }
 
         fn list(&self, path: &str) -> Vec<(String, Meta)> {
-            let key = path.to_lowercase();
+            let key = self.key(path);
             self.items
                 .iter()
                 .filter_map(|(k, (p, m))| {
                     let (parent, name) = split_last(p)?;
-                    (parent.to_lowercase() == key && *k != key).then(|| (name.to_owned(), *m))
+                    (self.key(&parent) == key && *k != key).then(|| (name.to_owned(), *m))
                 })
                 .collect()
         }
@@ -991,6 +1023,37 @@ mod tests {
         disk.rename("big.bin", "BIG.bin");
         apply(&mut v, &disk, &[renamed("big.bin", "BIG.bin")]);
         assert!(contents(&v).iter().any(|c| c.0 == r"T:\BIG.bin"));
+    }
+
+    /// `makefile` next to `Makefile`, as in folders WSL made case-sensitive: a change to one used
+    /// to overwrite, rename or remove the entry of the other.
+    #[test]
+    fn items_that_differ_only_in_case_are_told_apart() {
+        let mut disk = FakeDisk { case_sensitive: true, ..FakeDisk::default() };
+        disk.put("Makefile", file(1, 1));
+        disk.put("makefile", file(2, 2));
+        let mut v = disk.scan();
+        disk.put("makefile", file(44, 3));
+        apply(&mut v, &disk, &[path("makefile")]);
+        disk.delete("makefile");
+        apply(&mut v, &disk, &[path("makefile")]);
+
+        // Two new ones in one batch, one of them changed again.
+        disk.put("makefile", file(5, 5));
+        disk.put("MAKEFILE", file(6, 6));
+        apply(&mut v, &disk, &[Change::Added("makefile".into()), Change::Added("MAKEFILE".into()), path("makefile")]);
+        disk.rename("makefile", "other");
+        apply(&mut v, &disk, &[renamed("makefile", "other")]);
+        disk.rename("other", "makefile");
+        apply(&mut v, &disk, &[renamed("other", "makefile")]);
+
+        disk.put("Src", dir());
+        disk.put(r"Src\a", file(1, 1));
+        disk.put("src", dir());
+        disk.put(r"src\b", file(1, 1));
+        apply(&mut v, &disk, &[Change::Added("Src".into()), Change::Added("src".into()), path(r"src\b")]);
+        disk.delete("src");
+        apply(&mut v, &disk, &[path(r"src\b"), path("src")]);
     }
 
     /// Editors save by writing a temporary file and renaming it over the original.

@@ -33,6 +33,9 @@ All notable changes to this project are documented here. The format follows
 - A folder deleted and replaced by another one within a second or so (as build tools do with their
   output folder) showed up empty, or with the old folder's files, until the next re-index. The new
   folder's contents are now read.
+- In a case-sensitive folder (WSL and some developer tools make them), a change to `makefile`
+  overwrote, renamed or removed the `Makefile` next to it in the index. Such items are now told
+  apart.
 
 ## [0.1.0] - 2026-12-20
 
