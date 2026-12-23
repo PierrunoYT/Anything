@@ -89,6 +89,8 @@ All notable changes to this project are documented here. The format follows
   killed check as failed.
 - Development: a comment in the CI workflow said the dependency policy covers Windows only; it
   covers Windows, Linux and macOS.
+- Development: running the release workflow by hand on a tag published a release. A manual run now
+  only builds the installers, as documented.
 
 ### Security
 

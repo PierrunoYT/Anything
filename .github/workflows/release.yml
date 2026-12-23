@@ -145,7 +145,8 @@ jobs:
   publish:
     name: Publish release
     needs: [windows, macos, linux]
-    if: github.ref_type == 'tag'
+    # Not on a manual run, which can be started on a tag too.
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:
       contents: write
