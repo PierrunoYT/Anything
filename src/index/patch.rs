@@ -19,27 +19,11 @@
 
 use super::{
     ATTR_DIRECTORY, ATTR_REPARSE_POINT, Entry, NONE, NoRoom, VolumeBuilder, VolumeIndex, ancestors, by_name_order, directory_ranks,
-    lower_key, par_sort_by, store_name, try_filled, try_room, valid_name,
+    lower_key, par_sort_by, store_name, valid_name,
 };
+use crate::memory::{OutOfMemory, try_filled, try_push, try_room};
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap, TryReserveError};
-
-/// The memory for a table was not available.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct OutOfMemory;
-
-impl From<TryReserveError> for OutOfMemory {
-    fn from(_: TryReserveError) -> Self {
-        OutOfMemory
-    }
-}
-
-/// `v.push(item)`, or an error instead of aborting when the memory is not available.
-pub fn try_push<T>(v: &mut Vec<T>, item: T) -> Result<(), OutOfMemory> {
-    v.try_reserve(1)?;
-    v.push(item);
-    Ok(())
-}
+use std::collections::{BTreeMap, HashMap};
 
 /// What the file system reports about one item.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

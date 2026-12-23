@@ -6,6 +6,7 @@ mod app;
 mod hotkey;
 mod index;
 mod indexer;
+mod memory;
 mod mft;
 mod mft_helper;
 mod preview;

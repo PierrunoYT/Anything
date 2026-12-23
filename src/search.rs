@@ -17,6 +17,7 @@
 //! - `path:foo`        force a term to match the full path
 
 use crate::index::{Index, SortKey, VolumeIndex, compose, fold_case, thread_count};
+use crate::memory::{OutOfMemory, try_filled, try_push, try_room};
 use crate::util::{
     SEP, TICKS_PER_SEC, add_days, local_midnight, local_midnight_today, local_today, native_separators, now_filetime, parse_date,
 };
@@ -25,7 +26,7 @@ use memchr::memmem;
 use regex::{Regex, RegexBuilder};
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, TryReserveError};
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
@@ -587,34 +588,55 @@ const CANCEL_CHECK: usize = 1 << 15;
 /// Below this many entries to test, a query runs on the calling thread alone.
 const PARALLEL_MIN: usize = 50_000;
 
-/// Keeps the entries of `order`, all from volume `vol`, that match. Returns `None` when cancelled.
-fn filter_part(index: &Index, vol: usize, order: &[u32], q: &Query, cancelled: &(dyn Fn() -> bool + Sync)) -> Option<Vec<Hit>> {
+/// Why a search has no results to show.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stop {
+    Cancelled,
+    OutOfMemory,
+}
+
+impl From<OutOfMemory> for Stop {
+    fn from(_: OutOfMemory) -> Self {
+        Stop::OutOfMemory
+    }
+}
+
+impl From<TryReserveError> for Stop {
+    fn from(_: TryReserveError) -> Self {
+        Stop::OutOfMemory
+    }
+}
+
+/// Keeps the entries of `order`, all from volume `vol`, that match.
+fn filter_part(index: &Index, vol: usize, order: &[u32], q: &Query, cancelled: &(dyn Fn() -> bool + Sync)) -> Result<Vec<Hit>, Stop> {
     let v = &index.volumes[vol];
     // A scratch's folder chain belongs to one volume, so each part starts a fresh one.
     let mut scratch = Scratch::default();
     let mut out = Vec::new();
     for (n, &idx) in order.iter().enumerate() {
         if n % CANCEL_CHECK == 0 && cancelled() {
-            return None;
+            return Err(Stop::Cancelled);
         }
         if q.matches(v, idx, &mut scratch) {
-            out.push(Hit { vol: vol as u8, idx });
+            try_push(&mut out, Hit { vol: vol as u8, idx })?;
         }
     }
-    Some(out)
+    Ok(out)
 }
 
-/// Filters every volume into one run of hits per volume, in `key` order. Returns `None` when
-/// cancelled. The volumes are cut into parts that one set of at most [`thread_count`] threads
-/// works through, so a query starts no more threads than the machine runs at once, however
-/// many drives are indexed.
-fn filter_volumes(index: &Index, q: &Query, key: SortKey, cancelled: &(dyn Fn() -> bool + Sync)) -> Option<Vec<Vec<Hit>>> {
+/// Filters every volume into one run of hits per volume, in `key` order. The volumes are cut into
+/// parts that one set of at most [`thread_count`] threads works through, so a query starts no
+/// more threads than the machine runs at once, however many drives are indexed.
+fn filter_volumes(index: &Index, q: &Query, key: SortKey, cancelled: &(dyn Fn() -> bool + Sync)) -> Result<Vec<Vec<Hit>>, Stop> {
     let volumes = &index.volumes;
-    fn hits(vol: usize, order: impl Iterator<Item = u32>) -> Vec<Hit> {
-        order.map(|idx| Hit { vol: vol as u8, idx }).collect()
+    /// The `count` entries `order` lists.
+    fn hits(vol: usize, count: usize, order: impl Iterator<Item = u32>) -> Result<Vec<Hit>, Stop> {
+        let mut out = try_room(count)?;
+        out.extend(order.map(|idx| Hit { vol: vol as u8, idx }));
+        Ok(out)
     }
     if q.is_empty() {
-        return Some(volumes.iter().enumerate().map(|(vol, v)| hits(vol, v.order(key).iter().copied())).collect());
+        return volumes.iter().enumerate().map(|(vol, v)| hits(vol, v.len(), v.order(key).iter().copied())).collect();
     }
     // Paths are cheap to build in path order, where each one extends or shortens the last
     // (see `DirChain`). So a path query is filtered in path order, and its hits are then taken
@@ -631,38 +653,38 @@ fn filter_volumes(index: &Index, q: &Query, key: SortKey, cancelled: &(dyn Fn() 
         .collect();
     let workers = threads.min(parts.len());
 
-    let found: Vec<Option<Vec<Hit>>> = if workers <= 1 {
+    let found: Vec<Result<Vec<Hit>, Stop>> = if workers <= 1 {
         parts.iter().map(|&(vol, part)| filter_part(index, vol, part, q, cancelled)).collect()
     } else {
         // Each worker takes the next part until none are left.
         let next = AtomicUsize::new(0);
-        let done: Vec<Vec<(usize, Option<Vec<Hit>>)>> = std::thread::scope(|s| {
-            let handles: Vec<_> = (0..workers)
-                .map(|_| {
-                    s.spawn(|| {
-                        let mut mine = Vec::new();
-                        loop {
-                            let i = next.fetch_add(1, AtomicOrdering::Relaxed);
-                            let Some(&(vol, part)) = parts.get(i) else { break };
-                            mine.push((i, filter_part(index, vol, part, q, cancelled)));
-                        }
-                        mine
-                    })
-                })
-                .collect();
+        let work = || {
+            let mut mine = Vec::new();
+            loop {
+                let i = next.fetch_add(1, AtomicOrdering::Relaxed);
+                let Some(&(vol, part)) = parts.get(i) else { break };
+                mine.push((i, filter_part(index, vol, part, q, cancelled)));
+            }
+            mine
+        };
+        let done: Vec<Vec<_>> = std::thread::scope(|s| {
+            // The threads that can be started do all the work; without any, this one does.
+            let handles: Vec<_> = (0..workers).map_while(|_| std::thread::Builder::new().spawn_scoped(s, work).ok()).collect();
+            if handles.is_empty() {
+                return vec![work()];
+            }
             // A worker's panic is a bug: pass it on, so the request is answered with an error
             // (see `Searcher::start`) rather than taken for a cancelled one.
             handles.into_iter().map(|h| h.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
         });
-        let mut found = vec![None; parts.len()];
+        let mut found = vec![Err(Stop::Cancelled); parts.len()];
         for (i, part) in done.into_iter().flatten() {
             found[i] = part;
         }
         found
     };
 
-    // A missing part was cancelled.
-    let found: Vec<Vec<Hit>> = found.into_iter().collect::<Option<_>>()?;
+    let found: Vec<Vec<Hit>> = found.into_iter().collect::<Result<_, _>>()?;
     let mut sizes = vec![0; volumes.len()];
     for (&(vol, _), part) in parts.iter().zip(&found) {
         sizes[vol] += part.len();
@@ -673,7 +695,7 @@ fn filter_volumes(index: &Index, q: &Query, key: SortKey, cancelled: &(dyn Fn() 
     let mut runs: Vec<Vec<Hit>> = Vec::with_capacity(volumes.len());
     for (vol, size) in sizes.into_iter().enumerate() {
         let mut run = found.next_if(|&(v, _)| v == vol).map(|(_, part)| part).unwrap_or_default();
-        run.reserve_exact(size - run.len());
+        run.try_reserve_exact(size - run.len())?;
         while let Some((_, part)) = found.next_if(|&(v, _)| v == vol) {
             run.extend(part);
         }
@@ -685,35 +707,40 @@ fn filter_volumes(index: &Index, q: &Query, key: SortKey, cancelled: &(dyn Fn() 
             if run.is_empty() {
                 continue;
             }
-            let mut keep = vec![false; v.slots()];
+            let mut keep = try_filled(v.slots(), false)?;
             for hit in run.iter() {
                 keep[hit.idx as usize] = true;
             }
-            *run = hits(vol, v.order(key).iter().copied().filter(|&idx| keep[idx as usize]));
+            *run = hits(vol, run.len(), v.order(key).iter().copied().filter(|&idx| keep[idx as usize]))?;
         }
     }
-    Some(runs)
+    Ok(runs)
 }
 
 /// Runs a query over every volume and merges the per-volume sorted results.
-pub fn search(index: &Index, q: &Query, sort: Sort, cancelled: &(dyn Fn() -> bool + Sync)) -> Option<Vec<Hit>> {
+pub fn search(index: &Index, q: &Query, sort: Sort, cancelled: &(dyn Fn() -> bool + Sync)) -> Result<Vec<Hit>, Stop> {
     let runs = filter_volumes(index, q, sort.key, cancelled)?;
-    let mut hits = merge(index, runs, sort.key);
+    let mut hits = merge(index, runs, sort.key)?;
     if sort.descending {
         hits.reverse();
     }
-    Some(hits)
+    Ok(hits)
 }
 
 /// Merges the volumes' runs, each in `key` order, into one list in that order.
-fn merge(index: &Index, mut runs: Vec<Vec<Hit>>, key: SortKey) -> Vec<Hit> {
+fn merge(index: &Index, mut runs: Vec<Vec<Hit>>, key: SortKey) -> Result<Vec<Hit>, Stop> {
     runs.retain(|run| !run.is_empty());
     if runs.len() <= 1 {
-        return runs.pop().unwrap_or_default();
+        return Ok(runs.pop().unwrap_or_default());
     }
+    let total: usize = runs.iter().map(Vec::len).sum();
     if key == SortKey::Path {
         // Volumes are already in drive-letter order, which is path order.
-        return runs.concat();
+        let mut out = try_room(total)?;
+        for run in runs {
+            out.extend(run);
+        }
+        return Ok(out);
     }
 
     let cmp = |a: Hit, b: Hit| -> Ordering {
@@ -726,7 +753,6 @@ fn merge(index: &Index, mut runs: Vec<Vec<Hit>>, key: SortKey) -> Vec<Hit> {
         };
         ord.then(a.vol.cmp(&b.vol))
     };
-    let total: usize = runs.iter().map(Vec::len).sum();
     let threads = if total < PARALLEL_MIN { 1 } else { thread_count() };
     merge_runs(runs, threads, &cmp)
 }
@@ -734,26 +760,28 @@ fn merge(index: &Index, mut runs: Vec<Vec<Hit>>, key: SortKey) -> Vec<Hit> {
 /// Merges sorted runs by merging each half and then the two results, so every hit is compared
 /// about log2(runs) times. While `threads` allows, the first half is merged on a thread of its
 /// own, started once for that whole half: at most `threads` threads run, the caller's included.
-fn merge_runs(mut runs: Vec<Vec<Hit>>, threads: usize, cmp: &(impl Fn(Hit, Hit) -> Ordering + Sync)) -> Vec<Hit> {
+fn merge_runs(mut runs: Vec<Vec<Hit>>, threads: usize, cmp: &(impl Fn(Hit, Hit) -> Ordering + Sync)) -> Result<Vec<Hit>, Stop> {
     if runs.len() <= 1 {
-        return runs.pop().unwrap_or_default();
+        return Ok(runs.pop().unwrap_or_default());
     }
     let second = runs.split_off(runs.len() / 2);
-    let (a, b) = if threads > 1 {
+    let (first, second) = if threads > 1 {
         std::thread::scope(|s| {
-            let first = s.spawn(|| merge_runs(runs, threads / 2, cmp));
+            let first = std::thread::Builder::new().spawn_scoped(s, || merge_runs(std::mem::take(&mut runs), threads / 2, cmp));
             let second = merge_runs(second, threads - threads / 2, cmp);
             // A panic is a bug: pass it on (see `Searcher::start`).
-            (first.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)), second)
+            (first.ok().map(|first| first.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))), second)
         })
     } else {
-        (merge_runs(runs, 1, cmp), merge_runs(second, 1, cmp))
+        (None, merge_runs(second, 1, cmp))
     };
-    merge_two(a, b, cmp)
+    // Without a thread of its own, the first half is merged on this one.
+    let first = first.unwrap_or_else(|| merge_runs(runs, 1, cmp));
+    merge_two(first?, second?, cmp)
 }
 
-fn merge_two(a: Vec<Hit>, b: Vec<Hit>, cmp: &impl Fn(Hit, Hit) -> Ordering) -> Vec<Hit> {
-    let mut out = Vec::with_capacity(a.len() + b.len());
+fn merge_two(a: Vec<Hit>, b: Vec<Hit>, cmp: &impl Fn(Hit, Hit) -> Ordering) -> Result<Vec<Hit>, Stop> {
+    let mut out = try_room(a.len() + b.len())?;
     let (mut i, mut j) = (0, 0);
     while i < a.len() && j < b.len() {
         if cmp(a[i], b[j]) != Ordering::Greater {
@@ -766,7 +794,7 @@ fn merge_two(a: Vec<Hit>, b: Vec<Hit>, cmp: &impl Fn(Hit, Hit) -> Ordering) -> V
     }
     out.extend_from_slice(&a[i..]);
     out.extend_from_slice(&b[j..]);
-    out
+    Ok(out)
 }
 
 /// An entry remembered by what stays the same when the index updates, which moves rows and ids.
@@ -891,6 +919,16 @@ impl EverythingCache {
         Some(hits)
     }
 
+    /// [`search`], and once more without the cached lists when the memory runs out.
+    fn search(&mut self, index: &Index, q: &Query, sort: Sort, cancelled: &(dyn Fn() -> bool + Sync)) -> Result<Vec<Hit>, Stop> {
+        let result = search(index, q, sort, cancelled);
+        if self.lists.is_empty() || !matches!(result, Err(Stop::OutOfMemory)) {
+            return result;
+        }
+        self.lists.clear();
+        search(index, q, sort, cancelled)
+    }
+
     fn insert(&mut self, sort: Sort, hits: Arc<Vec<Hit>>) {
         if self.lists.len() >= Self::KEEP {
             self.lists.remove(0);
@@ -960,24 +998,26 @@ impl Searcher {
                             Ok(q) if q.is_empty() => match everything.get(req.sort) {
                                 Some(hits) => (hits, None),
                                 None => {
-                                    let h = Arc::new(search(&req.index, &q, req.sort, &cancelled)?);
+                                    let h = Arc::new(everything.search(&req.index, &q, req.sort, &cancelled)?);
                                     everything.insert(req.sort, Arc::clone(&h));
                                     (h, None)
                                 }
                             },
-                            Ok(q) => (Arc::new(search(&req.index, &q, req.sort, &cancelled)?), None),
+                            Ok(q) => (Arc::new(everything.search(&req.index, &q, req.sort, &cancelled)?), None),
                             Err(e) => (Arc::new(Vec::new()), Some(e)),
                         };
                         if cancelled() {
-                            return None;
+                            return Err(Stop::Cancelled);
                         }
                         let top = ranker.as_ref().map_or_else(Vec::new, |rank| rank(&req.index, &hits, &req.text));
-                        Some((hits, top, error))
+                        Ok((hits, top, error))
                     }));
+                    let failed = |why: &str| (Arc::new(Vec::new()), Vec::new(), Some(why.to_string()));
                     let (hits, top, error) = match answer {
-                        Ok(Some(answer)) => answer,
-                        Ok(None) => continue,
-                        Err(_) => (Arc::new(Vec::new()), Vec::new(), Some("This search failed (an internal error).".into())),
+                        Ok(Ok(answer)) => answer,
+                        Ok(Err(Stop::Cancelled)) => continue,
+                        Ok(Err(Stop::OutOfMemory)) => failed("Not enough memory for the results of this search."),
+                        Err(_) => failed("This search failed (an internal error)."),
                     };
                     let mut response = Response {
                         generation,
@@ -1074,6 +1114,46 @@ mod tests {
         assert_eq!(res.generation, generation);
         assert_eq!(res.hits.len(), 1);
         assert_eq!(res.top, *res.hits);
+    }
+
+    /// Running out of memory for a list of results ended the process. Each large allocation is
+    /// refused in turn: the search says so, and works again without the lists kept for later.
+    #[test]
+    fn running_out_of_memory_while_searching_is_an_error() {
+        use crate::index::tests::refusing;
+        let volume = |letter| {
+            let mut b = VolumeBuilder::new(letter);
+            let dir = b.push("dir", 0, ATTR_DIRECTORY, 0, 1);
+            for i in 0..20_000 {
+                b.push(&format!("f{i}"), dir, 0, i, 1);
+            }
+            Arc::new(b.finish(Source::Walk, Duration::ZERO).unwrap())
+        };
+        let index = Index::default().with_volume(volume('C')).with_volume(volume('D'));
+        let by_path = native(r"dir\f");
+        for (text, key, expected) in
+            [("", SortKey::Name, 40_002), ("", SortKey::Path, 40_002), ("f", SortKey::Size, 40_000), (&by_path, SortKey::Size, 40_000)]
+        {
+            let q = Query::parse(text, SearchOptions::default()).unwrap();
+            let sort = Sort { key, descending: false };
+            let mut failed = 0;
+            loop {
+                let (result, refused) = refusing(failed + 1, || search(&index, &q, sort, &|| false));
+                if !refused {
+                    assert_eq!(result.unwrap().len(), expected);
+                    break;
+                }
+                assert_eq!(result, Err(Stop::OutOfMemory));
+                failed += 1;
+            }
+            assert!(failed >= 3, "only {failed} allocations were refused for `{text}`");
+
+            let mut cache = EverythingCache::default();
+            cache.insert(sort, Arc::default());
+            let (result, refused) = refusing(1, || cache.search(&index, &q, sort, &|| false));
+            assert!(refused && cache.lists.is_empty());
+            assert_eq!(result.unwrap().len(), expected);
+        }
     }
 
     #[test]
@@ -1204,7 +1284,7 @@ mod tests {
                     .collect();
                 assert!(expected.iter().all(|l| !l.is_empty()), "`{text}` matches on every drive");
                 assert_eq!(filter_volumes(&index, &q, key, &|| false).unwrap(), expected, "`{text}` by {key:?}");
-                assert!(filter_volumes(&index, &q, key, &|| true).is_none(), "`{text}` cancelled");
+                assert_eq!(filter_volumes(&index, &q, key, &|| true), Err(Stop::Cancelled), "`{text}` cancelled");
 
                 let hits = search(&index, &q, Sort { key, descending: false }, &|| false).unwrap();
                 assert_eq!(hits.len(), expected.iter().map(Vec::len).sum::<usize>());

@@ -1,6 +1,7 @@
 //! In-memory file index: one [`VolumeIndex`] per drive, stored as compact arrays so that
 //! millions of entries can be scanned per keystroke.
 
+use crate::memory::{try_filled, try_room};
 use crate::util::{SEP, volume_name};
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -419,21 +420,6 @@ fn no_memory() -> io::Error {
 
 fn out_of_memory(_: TryReserveError) -> io::Error {
     no_memory()
-}
-
-/// An empty vector with room for exactly `n` items, or an error instead of aborting when the
-/// memory is not available.
-fn try_room<T>(n: usize) -> Result<Vec<T>, TryReserveError> {
-    let mut v = Vec::new();
-    v.try_reserve_exact(n)?;
-    Ok(v)
-}
-
-/// `n` copies of `value`, or an error instead of aborting when the memory is not available.
-pub fn try_filled<T: Clone>(n: usize, value: T) -> Result<Vec<T>, TryReserveError> {
-    let mut v = try_room(n)?;
-    v.resize(n, value);
-    Ok(v)
 }
 
 /// The ids `make` lists, in a vector of exactly their number. They are listed twice, to count

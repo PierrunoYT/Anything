@@ -3,8 +3,10 @@
 //! On Windows the job then follows the drive's changes and patches the index as they happen.
 
 #[cfg(windows)]
-use crate::index::patch::{Applied, Change, Deferred, Disk, OutOfMemory};
+use crate::index::patch::{Applied, Change, Deferred, Disk};
 use crate::index::{Source, VolumeIndex, cache_path};
+#[cfg(windows)]
+use crate::memory::OutOfMemory;
 use crate::mft_helper::MftHelper;
 #[cfg(windows)]
 use crate::watch::{LiveDisk, Watcher};

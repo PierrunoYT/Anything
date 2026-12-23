@@ -2,7 +2,8 @@
 //! (`index::patch`) instead of going stale until the next scan. This needs no administrator
 //! rights and works on every local file system, NTFS or not. Windows only.
 
-use crate::index::patch::{Change, Disk, Meta, OutOfMemory, Stat, try_push};
+use crate::index::patch::{Change, Disk, Meta, Stat};
+use crate::memory::{OutOfMemory, try_push};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

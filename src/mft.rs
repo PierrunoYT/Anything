@@ -165,7 +165,7 @@ fn out_of_memory() -> anyhow::Error {
 
 /// `n` copies of `value`, or an error instead of aborting when the memory is not available.
 fn try_filled<T: Clone>(n: usize, value: T) -> anyhow::Result<Vec<T>> {
-    crate::index::try_filled(n, value).map_err(|_| out_of_memory())
+    crate::memory::try_filled(n, value).map_err(|_| out_of_memory())
 }
 
 /// The per-record state and the name arena for `record_count` records. Allocated fallibly: a
