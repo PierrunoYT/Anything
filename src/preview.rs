@@ -594,7 +594,7 @@ impl SaveJob {
                     }
                     Err(e) => return Err(io_err(e)),
                 };
-                file.write_all(&self.out).and_then(|()| file.sync_all()).map_err(io_err)?;
+                file.write_all(&self.out).and_then(|()| sync_to_disk(&file)).map_err(io_err)?;
                 file
             }
             Err(e) => return Err(io_err(e)),
@@ -717,6 +717,22 @@ fn open_for_save(path: &Path) -> io::Result<fs::File> {
     options.open(path)
 }
 
+/// Waits until the file's content is on disk. On Apple systems `sync_all` asks the drive to flush
+/// its cache as well (`F_FULLFSYNC`), which SMB shares and some other file systems refuse; there
+/// a plain `fsync` is all that can be had, and the save itself has not failed.
+fn sync_to_disk(file: &fs::File) -> io::Result<()> {
+    let synced = file.sync_all();
+    #[cfg(target_vendor = "apple")]
+    if let Err(e) = &synced
+        && matches!(e.raw_os_error(), Some(libc::ENOTSUP | libc::ENOTTY | libc::EINVAL))
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: the descriptor stays open for the call.
+        return if unsafe { libc::fsync(file.as_raw_fd()) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) };
+    }
+    synced
+}
+
 /// Where a save keeps a copy of the original until the new content is completely written.
 fn backup_dir() -> PathBuf {
     if cfg!(test) {
@@ -780,7 +796,7 @@ fn write_backup(dir: &Path, source: &mut impl Read) -> io::Result<PathBuf> {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
         };
-        if let Err(e) = io::copy(source, &mut file).and_then(|_| file.sync_all()) {
+        if let Err(e) = io::copy(source, &mut file).and_then(|_| sync_to_disk(&file)) {
             let _ = fs::remove_file(&path);
             return Err(e);
         }
@@ -795,7 +811,7 @@ fn restore(file: &mut fs::File, backup: &Path) -> io::Result<()> {
     file.seek(SeekFrom::Start(0))?;
     io::copy(&mut source, file)?;
     file.set_len(len)?;
-    file.sync_all()
+    sync_to_disk(file)
 }
 
 fn overwrite(file: &mut fs::File, bytes: &[u8]) -> io::Result<()> {
@@ -807,7 +823,7 @@ fn overwrite(file: &mut fs::File, bytes: &[u8]) -> io::Result<()> {
     file.seek(SeekFrom::Start(0))?;
     file.write_all(bytes)?;
     file.set_len(len)?;
-    file.sync_all()
+    sync_to_disk(file)
 }
 
 /// Why a file over [`EDIT_MAX_BYTES`] is not edited inline.

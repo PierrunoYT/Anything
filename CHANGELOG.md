@@ -80,6 +80,8 @@ All notable changes to this project are documented here. The format follows
   program ever needs a newer one.
 - Windows: the installed app did not start on computers without the Visual C++ runtime
   (`VCRUNTIME140.dll` was not found). The release no longer needs it.
+- macOS: saving a file on a network share (SMB) reported a failure although the text was written,
+  and left a backup copy behind. Such saves now succeed.
 - openSUSE: the `.rpm` package required a package named `libxkbcommon`, which openSUSE does not
   have, so it could not be installed. It now requires the library itself, whatever the package is
   called.
