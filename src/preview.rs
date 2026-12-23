@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+use crate::memory::has_room;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use eframe::egui;
 
@@ -26,6 +27,14 @@ const IMAGE_MAX_SIDE: u32 = 16_384;
 const IMAGE_MAX_ALLOC: u64 = 256 * 1024 * 1024;
 /// Decoded images are scaled down to fit this square before they reach the UI.
 const IMAGE_PREVIEW_SIDE: u32 = 2048;
+/// Bytes of an image scaled down to that square, as RGBA.
+const IMAGE_PREVIEW_BYTES: usize = 4 * (IMAGE_PREVIEW_SIDE as usize).pow(2);
+/// The most reading a file for the pane or for editing takes: its bytes (up to
+/// [`EDIT_MAX_BYTES`]), the text, three times as long when none of it is UTF-8, and a copy of
+/// that with other line endings.
+const TEXT_ROOM: usize = 8 * EDIT_MAX_BYTES as usize;
+/// Shown, and given as the reason for not editing, when the memory runs out.
+const NO_MEMORY: &str = "not enough memory";
 /// Backups left in the backup folder this long are deleted when Anything starts.
 const STALE_BACKUP: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
@@ -278,6 +287,11 @@ impl Preview {
             );
             return p;
         }
+        if !has_room(TEXT_ROOM) {
+            p.not_editable = Some(NO_MEMORY.into());
+            p.content = Content::Message("Not enough memory for a preview.".into());
+            return p;
+        }
         p.content = if is_dir { load_dir(path, stale) } else { p.load_file(&meta) };
         p
     }
@@ -314,6 +328,9 @@ impl Preview {
         }
         if is_cloud_placeholder(&meta) {
             return Err("not available locally".into());
+        }
+        if !has_room(TEXT_ROOM) {
+            return Err(NO_MEMORY.into());
         }
         let mut bytes = Vec::new();
         (&file).take(EDIT_MAX_BYTES + 1).read_to_end(&mut bytes).map_err(|e| format!("file not readable ({e})"))?;
@@ -669,6 +686,9 @@ fn load_image(path: &Path) -> Result<egui::ColorImage, String> {
     // `ImageReader::decode` counts the decoded image against the limit; `into_decoder` does not.
     limits.reserve(decoder.total_bytes()).map_err(|e| e.to_string())?;
     decoder.set_limits(limits).map_err(|e| e.to_string())?;
+    if !has_image_room(decoder.total_bytes()) {
+        return Err(NO_MEMORY.into());
+    }
     // Unreadable metadata is no reason not to show the image.
     let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
     let mut image = image::DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
@@ -680,6 +700,14 @@ fn load_image(path: &Path) -> Result<egui::ColorImage, String> {
     let rgba = image.into_rgba8();
     let size = [rgba.width() as usize, rgba.height() as usize];
     Ok(egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
+}
+
+/// Whether there is memory to decode an image of `total` bytes: for the image, up to twice as much
+/// for the decoder's own tables (progressive JPEGs), and the scaled image with the copies made of
+/// it. The decoders end the process without it.
+fn has_image_room(total: u64) -> bool {
+    let needed = usize::try_from(total).ok().and_then(|n| n.checked_mul(3)?.checked_add(4 * IMAGE_PREVIEW_BYTES));
+    needed.is_some_and(has_room)
 }
 
 /// Runs an image decoder on untrusted file content. A decoder that panics on a malformed file
@@ -1386,6 +1414,34 @@ mod tests {
             _ => panic!("expected a decoded image"),
         }
         fs::remove_file(path).unwrap();
+    }
+
+    /// Without the memory for a preview the process ended while the file was read or the image
+    /// decoded. The pane now says so.
+    #[test]
+    fn previews_without_memory_for_them_are_not_loaded() {
+        use crate::index::tests::refusing;
+        let text = temp("no-memory.txt", &vec![b'x'; PREVIEW_BYTES + 1]);
+        let (p, refused) = refusing(1, || Preview::load(&text, false));
+        assert!(refused && !p.can_edit());
+        assert!(matches!(p.content, Content::Message(m) if m.contains("memory")));
+        // The preview fits, but not the whole file.
+        let mut p = Preview::load(&text, false);
+        assert!(p.needs_full_read());
+        let (whole, refused) = refusing(1, || p.read_full());
+        assert!(refused);
+        assert_eq!(whole.unwrap_err(), NO_MEMORY);
+
+        // An image's file and its decoder fit in what is asked for first, the pixels do not.
+        let image = temp("no-memory.png", &png(1024, 1024));
+        let (p, refused) = refusing(1, || Preview::load(&image, false));
+        assert!(refused);
+        assert!(matches!(p.content, Content::Message(m) if m.contains("memory")));
+        assert_eq!(refusing(1, || has_image_room(4 * 1024 * 1024)), (false, true));
+        assert!(has_image_room(4 * 1024 * 1024) && !has_image_room(u64::MAX));
+        assert!(load_image(&image).is_ok());
+        fs::remove_file(text).unwrap();
+        fs::remove_file(image).unwrap();
     }
 
     /// Photos taken with the phone held upright were shown lying on their side: the camera

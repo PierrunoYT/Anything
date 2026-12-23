@@ -317,7 +317,8 @@ newest result is shown. Each response carries the `Index` snapshot its hits refe
 never mixes ids from different snapshots. The unfiltered lists of the last two sort orders used
 are cached per snapshot, so clearing the query is instant. A panic while answering a request (in
 a filter worker, the merge or the ranker) is caught on the searcher's thread and answered with an
-error for that generation; the thread keeps serving later requests. If the thread is gone anyway,
+error for that generation; the thread keeps serving later requests. So is a search whose hits there
+is no memory for, after another try without the cached lists. If the thread is gone anyway,
 `submit` answers with an error itself, so the UI never waits for a result that cannot come.
 
 ## UI
@@ -328,6 +329,10 @@ when new results or a new index arrive: a request carries the selected item, and
 its row, as looking through millions of results would hold up the UI thread. If the selection has
 changed meanwhile, the results go back to the searcher for the new item before they are shown.
 Release builds use the Windows GUI subsystem (no console).
+
+The preview thread decodes images and text with libraries that end the process when an allocation
+fails, so it first asks for the most memory that can take (`memory::has_room`). Without it, the pane
+shows a message.
 
 ## Quick search and running in the background
 
