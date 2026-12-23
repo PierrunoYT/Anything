@@ -55,24 +55,68 @@ impl Drop for ComApartment {
     }
 }
 
+/// A shell item list (PIDL) that names one existing item, freed on drop.
+#[cfg(windows)]
+struct ItemIdList(*mut windows_sys::Win32::UI::Shell::Common::ITEMIDLIST);
+
+#[cfg(windows)]
+impl ItemIdList {
+    /// The item at the absolute, plain path `path`, exactly as named; an error when there is none.
+    fn parse(path: &Path) -> io::Result<ItemIdList> {
+        let name = wide(&path.to_string_lossy());
+        let mut list = std::ptr::null_mut();
+        // SAFETY: the name is NUL-terminated, `list` is writable, and the bind context and the
+        // attributes are optional.
+        let hr = unsafe {
+            windows_sys::Win32::UI::Shell::SHParseDisplayName(
+                name.as_ptr(),
+                std::ptr::null_mut(),
+                &mut list,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        if hr >= 0 {
+            return Ok(ItemIdList(list));
+        }
+        // An HRESULT that wraps a Win32 error (0x8007xxxx) is reported as that error.
+        let code = if hr as u32 >> 16 == 0x8007 { hr & 0xFFFF } else { hr };
+        Err(match code {
+            2 | 3 => shell_error(code as isize),
+            _ => io::Error::from_raw_os_error(code),
+        })
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ItemIdList {
+    fn drop(&mut self) {
+        // SAFETY: allocated by `SHParseDisplayName`, owned by this value and freed only here.
+        unsafe { windows_sys::Win32::UI::Shell::ILFree(self.0) };
+    }
+}
+
 /// `ShellExecuteExW` with the given verb (`open`, `properties`, …) and extra `SEE_MASK_*` flags.
+/// The item is passed as an item list, not as a path: ShellExecute also tries a path without an
+/// extension with `.exe`, `.bat` and so on added, so opening the folder `Invoices` could start
+/// the program `Invoices.exe` beside it.
 /// `SEE_MASK_NOASYNC` makes it return only once the launch (DDE included) is done, as required
 /// on a thread that ends right after, like the ones [`in_background`] starts. The shell may show
 /// its own UI (the "How do you want to open this file?" dialog, error messages).
 #[cfg(windows)]
 fn shell_execute(verb: &str, file: &Path, mask: u32) -> io::Result<()> {
-    use windows_sys::Win32::UI::Shell::{SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW};
+    use windows_sys::Win32::UI::Shell::{SEE_MASK_IDLIST, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW};
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
     let verb = wide(verb);
-    let file = wide(&file.to_string_lossy());
+    let item = ItemIdList::parse(file)?;
     // SAFETY: zero is a valid initial state for this plain struct.
     let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
     info.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
-    info.fMask = SEE_MASK_NOASYNC | mask;
+    info.fMask = SEE_MASK_NOASYNC | SEE_MASK_IDLIST | mask;
     info.lpVerb = verb.as_ptr();
-    info.lpFile = file.as_ptr();
+    info.lpIDList = item.0.cast();
     info.nShow = SW_SHOWNORMAL;
-    // SAFETY: `info` is initialised and its strings outlive the call.
+    // SAFETY: `info` is initialised, and its verb and item list outlive the call.
     if unsafe { ShellExecuteExW(&mut info) } != 0 {
         return Ok(());
     }
@@ -527,6 +571,36 @@ mod tests {
         let exe = explorer_exe().unwrap();
         assert!(exe.is_absolute() && exe.is_file(), "{}", exe.display());
         assert!(exe.file_name().unwrap().eq_ignore_ascii_case("explorer.exe"));
+    }
+
+    /// Opening a folder or a file without an extension could start the program of the same name
+    /// beside it. The shell is now given the item itself, and a missing item stays an error even
+    /// when there is such a program.
+    #[cfg(windows)]
+    #[test]
+    fn shell_items_are_not_confused_with_programs_beside_them() {
+        use windows_sys::Win32::UI::Shell::{GPFIDL_DEFAULT, SHGetPathFromIDListEx};
+        let _com = ComApartment::enter();
+        let dir = std::env::temp_dir().join(format!("anything-shell-item-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Invoices")).unwrap();
+        std::fs::write(dir.join("Readme"), "text").unwrap();
+        for program in ["Invoices.exe", "Invoices.bat", "Readme.exe", "Gone.exe", "Gone.bat"] {
+            std::fs::write(dir.join(program), "not a program").unwrap();
+        }
+        let parsed = ["Invoices", "Readme"].map(|name| {
+            let item = ItemIdList::parse(&dir.join(name)).unwrap();
+            let mut buf = [0u16; 1024];
+            // SAFETY: the item list is valid and the buffer's length is passed.
+            assert_ne!(unsafe { SHGetPathFromIDListEx(item.0, buf.as_mut_ptr(), buf.len() as u32, GPFIDL_DEFAULT) }, 0);
+            let len = buf.iter().position(|&c| c == 0).unwrap();
+            String::from_utf16_lossy(&buf[..len])
+        });
+        let missing = ItemIdList::parse(&dir.join("Gone")).err();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(parsed[0].ends_with(r"\Invoices"), "{parsed:?}");
+        assert!(parsed[1].ends_with(r"\Readme"), "{parsed:?}");
+        assert_eq!(missing.unwrap().to_string(), "file not found");
     }
 
     #[cfg(windows)]

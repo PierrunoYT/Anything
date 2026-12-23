@@ -71,6 +71,9 @@ All notable changes to this project are documented here. The format follows
 - Starting Anything twice in quick succession on Windows (such as with a double click too many)
   opens it once. The second start did not notice an instance that was still starting, so both
   loaded every index, and only one of them got the hotkey.
+- Windows: opening a folder or a file without an extension (`Invoices`) could start a program of
+  the same name beside it (`Invoices.exe`). Open and Properties now always act on the selected
+  item itself.
 
 ### Security
 
