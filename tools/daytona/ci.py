@@ -18,9 +18,11 @@ import sys
 import tarfile
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 from daytona import Daytona
+from daytona.v2 import ConnectionError as DaytonaConnectionError
 from daytona.v2 import ImageBuilder, Resources
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -47,6 +49,10 @@ command -v rustup >/dev/null 2>&1 || [ -x "$HOME/.cargo/bin/rustup" ] ||
 """
 
 START_TIMEOUT = 600  # seconds; a macOS VM boots far slower than a container
+
+# A dropped log stream is resumed this many times in a row, with this pause in seconds between.
+RECONNECTS = 24
+RECONNECT_DELAY = 5
 
 # The default Linux shape runs out of memory linking and running the tests. 2 cores = 4 vCPUs;
 # memory and disk in GiB.
@@ -78,24 +84,27 @@ def create(daytona: Daytona, platform: str, macos_region: str | None):
 def run(sandbox, script: str, cwd: str, label: str) -> int:
     """Run `script` under bash, print its output line by line with `label`, return its exit code."""
     handle = sandbox.process.start(f"set -eu\n{script}", cwd=cwd, shell="bash")
-    cursor, partial, exit_code = None, "", None
-    while exit_code is None:
+    cursor, partial, result, drops = None, "", None, 0
+    while result is None:
         try:
             for event in handle.stream_logs(cursor=cursor):
-                cursor = event.cursor
+                cursor, drops = event.cursor, 0
                 if event.type == "log":
                     *lines, partial = (partial + event.frame.data).split("\n")
                     for line in lines:
                         print(f"[{label}] {line}", flush=True)
                 elif event.type == "state":
-                    exit_code = event.result.exit_code
-            if exit_code is None:  # stream ended without a state event
-                exit_code = handle.wait().exit_code
-        except ConnectionError:
-            continue  # resume from the last cursor
+                    result = event.result
+            if result is None:  # stream ended without a state event
+                result = handle.wait()
+        except DaytonaConnectionError:  # not Python's own ConnectionError
+            drops += 1
+            if drops > RECONNECTS:
+                raise
+            time.sleep(RECONNECT_DELAY)  # then resume from the last cursor
     if partial:
         print(f"[{label}] {partial}", flush=True)
-    return -1 if exit_code is None else exit_code
+    return -1 if result.exit_code is None else result.exit_code  # None: ended by a signal
 
 
 def check(
