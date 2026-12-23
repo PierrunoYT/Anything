@@ -136,7 +136,10 @@ fn serve(conn: &mut (impl Read + Write + Pending), read_volume: &ReadVolume) -> 
         crate::memory::refill();
         let (progress, total, cancel) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicBool::new(false));
         let result = std::thread::scope(|s| -> io::Result<_> {
-            let job = s.spawn(|| read_volume(letter, &progress, &total, &cancel));
+            let job = match std::thread::Builder::new().spawn_scoped(s, || read_volume(letter, &progress, &total, &cancel)) {
+                Ok(job) => job,
+                Err(e) => return Ok(Ok(Err(anyhow::anyhow!("could not start reading the drive: {e}")))),
+            };
             while !job.is_finished() {
                 if let Err(e) = check_cancel(conn, &cancel).and_then(|()| send_progress(conn, &progress, &total)) {
                     // The window is gone (or out of step): stop reading the volume rather than
@@ -382,7 +385,10 @@ impl MftHelper {
         let reply = std::thread::scope(|s| {
             let (done, done_rx) = std::sync::mpsc::channel::<()>();
             let (heard, timed_out, idle) = (&heard, &timed_out, self.idle_timeout);
-            s.spawn(move || watchdog(done_rx, idle, heard, timed_out, interrupt));
+            if let Err(e) = std::thread::Builder::new().spawn_scoped(s, move || watchdog(done_rx, idle, heard, timed_out, interrupt)) {
+                // Nothing was asked yet, so the helper stays usable.
+                return Ok(Reply::Failed(format!("could not start reading the drive: {e}")));
+            }
             let reply = request(&mut Watched { pipe, heard, timed_out }, letter, progress, total, cancel, idle);
             drop(done);
             reply

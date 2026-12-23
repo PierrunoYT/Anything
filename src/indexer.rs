@@ -613,10 +613,11 @@ impl Job {
         let done = AtomicBool::new(false);
         let (v, lost) = std::thread::scope(|s| {
             let done = &done;
-            let drain = s.spawn(move || drain(w, done, pending));
+            let drain = std::thread::Builder::new().spawn_scoped(s, move || drain(w, done, pending));
             let v = self.scan(have_index);
             done.store(true, Ordering::Relaxed);
-            (v, drain.join().expect("draining changes does not panic"))
+            // Without the thread the changes wait in the watcher, which notes when they are too many.
+            (v, drain.is_ok_and(|drain| drain.join().expect("draining changes does not panic")))
         });
         (v, Scanned { took: started.elapsed(), lost: lost || w.take_overflow() })
     }
