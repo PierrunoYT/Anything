@@ -135,6 +135,8 @@ All notable changes to this project are documented here. The format follows
 - macOS: `Cmd+Q` quit without asking about unsaved changes in the inline editor. It now asks,
   like closing the window. The system menu that quit the app directly is gone, and `Cmd+H` with
   it.
+- macOS: **Quit** in the Dock's menu, logging out and shutting down discarded unsaved changes in the
+  inline editor without asking. They are now held up while Anything asks whether to save them.
 - The `ANYTHING_EDITOR`, `VISUAL` and `EDITOR` environment variables were ignored after the first
   run, because the default editor was saved as if it had been chosen. Only an editor set in
   Settings is saved now. An editor taken from one of these variables by 0.1.0 still counts as

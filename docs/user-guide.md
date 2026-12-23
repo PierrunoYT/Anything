@@ -31,7 +31,8 @@ the default text editor (`open -t`) unless `ANYTHING_EDITOR` (or the setting) na
 Folders that macOS privacy protection guards (such as Mail or Messages data) are only indexed when
 Anything has Full Disk Access; otherwise they count as items that could not be read. Fast NTFS
 indexing, the quick search bar, the notification area icon and Properties are not shown. `Cmd+Q`
-quits, asking first about unsaved edits; **Quit** in the Dock's menu does not ask.
+and **Quit** in the Dock's menu quit, asking first about unsaved edits. Unsaved edits also hold up
+logging out and shutting down: answer the question, then log out again.
 
 ## Window
 

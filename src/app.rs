@@ -317,7 +317,7 @@ pub struct AnythingApp {
     /// The NTFS helper being started (UAC prompt, connection).
     helper_start: Option<std::sync::mpsc::Receiver<std::io::Result<MftHelper>>>,
     allow_close: bool,
-    /// Holds up the end of the Windows session while there are unsaved edits.
+    /// Holds up the end of the session, and quitting on macOS, while there are unsaved edits.
     session_end: Option<SessionEnd>,
     /// The user asked to exit, as opposed to closing the window while the tray icon stays.
     quitting: bool,
@@ -536,10 +536,18 @@ impl AnythingApp {
         self.saving.is_some() || self.preview.as_ref().is_some_and(|p| p.dirty)
     }
 
-    /// Asks about the unsaved edits that have just held up signing out or shutting down.
+    /// Asks about the unsaved edits that have just held up signing out or shutting down (or on
+    /// macOS, where that cannot be told apart, quitting from the Dock).
     fn handle_session_end(&mut self, ctx: &egui::Context) {
         let Some(session_end) = &self.session_end else { return };
-        if !session_end.take_refused() || !self.has_unsaved() {
+        if !session_end.take_refused() {
+            return;
+        }
+        if cfg!(target_os = "macos") {
+            self.quit(ctx);
+            return;
+        }
+        if !self.has_unsaved() {
             return;
         }
         self.show_main(ctx);

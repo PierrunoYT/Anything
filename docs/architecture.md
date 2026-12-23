@@ -14,7 +14,7 @@
 | `src/search.rs` | Query language, parallel filtering, cross-drive merge, background searcher |
 | `src/quick_bar.rs` | The quick search bar: its window, its own searcher, launcher-style ranking of the hits |
 | `src/hotkey.rs` | Hotkey parsing; the background thread with the global hotkey and the tray icon |
-| `src/session_end.rs` | Holds up signing out and shutting down while the inline editor has unsaved changes (Windows): subclasses the main window to answer `WM_QUERYENDSESSION` |
+| `src/session_end.rs` | Holds up signing out and shutting down while the inline editor has unsaved changes: on Windows it subclasses the main window to answer `WM_QUERYENDSESSION`; on macOS it adds `applicationShouldTerminate:` to winit's application delegate, which also covers Quit in the Dock's menu |
 | `src/preview.rs` | Preview content (bounded image decoding) and inline editing (encoding, line endings, conflicts, save backups and their cleanup) |
 | `src/actions.rs` | Shell integration: open, reveal, properties and the external editor (resolved on `PATH` and launched on short-lived worker threads with COM initialised; the properties thread handles messages until its dialog closes) |
 | `src/util.rs` | FILETIME and size formatting, local-time helpers, verbatim file-system paths (`fs_path`) and detection of names Win32 would rewrite (`win32_alias`) |

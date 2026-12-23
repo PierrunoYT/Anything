@@ -1,16 +1,116 @@
-//! Holds up signing out and shutting down Windows while the inline editor has unsaved changes.
+//! Holds up signing out and shutting down, and on macOS Quit in the Dock's menu, while the inline
+//! editor has unsaved changes.
 //!
 //! Windows asks every top-level window with `WM_QUERYENDSESSION` and ends the process soon after
 //! the answer; winit leaves the message to the default answer, "go ahead". So the main window is
 //! subclassed: with unsaved changes it answers no, gives Windows a reason to show the user, and
 //! has the app ask about the changes.
+//!
+//! macOS asks the application's delegate with `applicationShouldTerminate:`, for the Dock as for
+//! logging out, and ends the process if there is no such method. winit's delegate has none, so it
+//! is added to the delegate's class.
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub use platform::SessionEnd;
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub use stub::SessionEnd;
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+mod platform {
+    use eframe::egui;
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyClass, AnyObject, Imp, Sel};
+    use objc2::{MainThreadMarker, class, ffi, msg_send, sel};
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// `NSApplicationTerminateReply`: go on running, or end the process.
+    const TERMINATE_CANCEL: usize = 0;
+    const TERMINATE_NOW: usize = 1;
+
+    // Shared with the delegate's method. There is one application per process.
+    static UNSAVED: AtomicBool = AtomicBool::new(false);
+    /// Quitting was refused, and the app has not heard of it yet.
+    static REFUSED: AtomicBool = AtomicBool::new(false);
+    static CTX: OnceLock<egui::Context> = OnceLock::new();
+
+    /// The method on the application's delegate, which stays for the life of the process.
+    pub struct SessionEnd(());
+
+    impl SessionEnd {
+        /// `None` when the delegate cannot be asked to hold up quitting.
+        pub fn watch(cc: &eframe::CreationContext<'_>) -> Option<SessionEnd> {
+            MainThreadMarker::new()?;
+            // SAFETY: on the main thread; both messages exist with these types, and `delegate`
+            // may be nil.
+            let delegate: Option<Retained<AnyObject>> = unsafe {
+                let app: Retained<AnyObject> = msg_send![class!(NSApplication), sharedApplication];
+                msg_send![&*app, delegate]
+            };
+            CTX.get_or_init(|| cc.egui_ctx.clone());
+            add_method(delegate?.class()).then_some(SessionEnd(()))
+        }
+
+        pub fn set_unsaved(&self, unsaved: bool) {
+            UNSAVED.store(unsaved, Ordering::Relaxed);
+        }
+
+        /// Whether quitting was refused since the last call.
+        pub fn take_refused(&self) -> bool {
+            REFUSED.swap(false, Ordering::Relaxed)
+        }
+    }
+
+    /// Adds `applicationShouldTerminate:` to `class`. False if the class has one already.
+    fn add_method(class: &AnyClass) -> bool {
+        // SAFETY: the runtime calls the method with the signature its type encoding states:
+        // `NSUInteger (id self, SEL _cmd, id sender)`, which is that of `should_terminate`.
+        unsafe {
+            let imp = std::mem::transmute::<unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> usize, Imp>(should_terminate);
+            let class = std::ptr::from_ref(class).cast_mut();
+            ffi::class_addMethod(class, sel!(applicationShouldTerminate:), imp, c"Q@:@".as_ptr()).as_bool()
+        }
+    }
+
+    unsafe extern "C-unwind" fn should_terminate(_this: *mut AnyObject, _cmd: Sel, _sender: *mut AnyObject) -> usize {
+        if !UNSAVED.load(Ordering::Relaxed) {
+            return TERMINATE_NOW;
+        }
+        REFUSED.store(true, Ordering::Relaxed);
+        if let Some(ctx) = CTX.get() {
+            ctx.request_repaint();
+        }
+        TERMINATE_CANCEL
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use objc2::runtime::ClassBuilder;
+
+        #[test]
+        fn quitting_is_refused_only_with_unsaved_changes() {
+            // A delegate without the method, as winit's.
+            let class = ClassBuilder::new(c"AnythingTestDelegate", class!(NSObject)).unwrap().register();
+            assert!(add_method(class));
+            // SAFETY: `new` is NSObject's, and the other method was added with these types.
+            let ask = || unsafe {
+                let delegate: Retained<AnyObject> = msg_send![class, new];
+                let answer: usize = msg_send![&*delegate, applicationShouldTerminate: std::ptr::null_mut::<AnyObject>()];
+                answer
+            };
+            let session_end = SessionEnd(());
+            assert_eq!((ask(), session_end.take_refused()), (TERMINATE_NOW, false));
+            session_end.set_unsaved(true);
+            assert_eq!((ask(), session_end.take_refused()), (TERMINATE_CANCEL, true));
+            assert!(!session_end.take_refused(), "told once");
+            session_end.set_unsaved(false);
+            assert_eq!((ask(), session_end.take_refused()), (TERMINATE_NOW, false));
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 mod stub {
     pub struct SessionEnd;
 
