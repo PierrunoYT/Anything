@@ -78,6 +78,8 @@ All notable changes to this project are documented here. The format follows
   Ubuntu 24.04 or Fedora 43. They are now built on Ubuntu 22.04 and need glibc 2.35 or newer
   (Ubuntu 22.04, Debian 12, Fedora 36, openSUSE Leap 15.6 or later). The release stops if the
   program ever needs a newer one.
+- Windows: the installed app did not start on computers without the Visual C++ runtime
+  (`VCRUNTIME140.dll` was not found). The release no longer needs it.
 - openSUSE: the `.rpm` package required a package named `libxkbcommon`, which openSUSE does not
   have, so it could not be installed. It now requires the library itself, whatever the package is
   called.

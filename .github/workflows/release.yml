@@ -38,7 +38,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable branch
         with:
           toolchain: stable
+      # The C runtime is linked in: VCRUNTIME140.dll is not part of Windows, and without it the
+      # program does not start.
       - run: cargo build --locked --release
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+      - name: Check the exe does not need the Visual C++ runtime
+        run: |
+          # Imported DLL names are plain ASCII in the file.
+          $exe = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes("$PWD\target\release\Anything.exe"))
+          if ($exe -match 'VCRUNTIME\d+\w*\.dll') { throw "Anything.exe imports $($Matches[0])" }
       - run: choco install innosetup --yes --no-progress
       - name: Build the installer
         run: >
