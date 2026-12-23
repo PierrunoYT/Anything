@@ -152,7 +152,7 @@ Terms separated by spaces must all match. Matching is case-insensitive unless **
 | `"foo bar"` | names containing the exact text `foo bar` |
 | `!foo` | names not containing `foo` |
 | `foo\|bar` | names containing `foo` or `bar` |
-| `*.rs`, `a?c` | wildcards, matched against the whole name |
+| `*.rs`, `a?c` | wildcards, matched against the whole name: `*` is any text, `?` is one character |
 | `src\main`, `c:/users/` | a term with `\` or `/` matches the full path |
 | `ext:pdf;docx` | files with these extensions |
 | `file:` / `folder:` | only files / only folders; `folder:src` = folders containing `src`, `!folder:src` = everything else |

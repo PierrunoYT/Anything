@@ -101,6 +101,10 @@ All notable changes to this project are documented here. The format follows
   only builds the installers, as documented.
 - Development: a pre-release version such as `1.0.0-rc.1` would have been published as the latest
   release. It is now marked as a pre-release.
+- Wildcards work with every letter: `*übung*` finds `ÜBUNG.txt`, and `?` stands for one character
+  such as `é`, where only ASCII letters matched before. `[ ]` and `{ }` are ordinary characters
+  in a wildcard term, so `foo[1]*` finds `foo[1].txt`, `*[1080p]*` no longer finds every name
+  with one of those characters, and `*{abc*` is not an error.
 
 ### Security
 

@@ -274,7 +274,8 @@ A cache that fails any check is ignored and rebuilt; a malformed cache never cau
 
 `Query::parse` turns the text into clauses (AND), each with alternatives (OR, from `a|b`) and an
 optional negation. A clause is a substring test (`memchr::memmem` on the lowercased name arena),
-a wildcard (`globset`), a regex, an extension, type, size or date test. Full paths are only built
+a wildcard (turned into an anchored regex over the same lowercased names, or the original ones with
+Match case), a regex, an extension, type, size or date test. Full paths are only built
 for path terms, once per entry, in a per-thread scratch buffer. The buffer keeps the folder chain
 of the last path and only adds or drops the names that differ, so a query with path terms is
 filtered in path order (where consecutive paths share most of their folders) and its hits are

@@ -5,7 +5,7 @@
 //! - `"foo bar"`       literal text with a space
 //! - `!foo`            names not containing `foo`
 //! - `foo|bar`         names containing `foo` or `bar`
-//! - `*.rs`, `a?c`     wildcards match the whole name
+//! - `*.rs`, `a?c`     wildcards match the whole name (`*` any text, `?` one character)
 //! - `src\main`        a term with `\` (or `/`) matches against the full path
 //! - `ext:rs;toml`     extension filter
 //! - `file:` `folder:` entry type
@@ -20,7 +20,6 @@ use crate::util::{
     SEP, TICKS_PER_SEC, add_days, local_midnight, local_midnight_today, local_today, native_separators, now_filetime, parse_date,
 };
 use crossbeam_channel::{Receiver, Sender, unbounded};
-use globset::{GlobBuilder, GlobMatcher};
 use memchr::memmem;
 use regex::{Regex, RegexBuilder};
 use std::cmp::Ordering;
@@ -81,7 +80,8 @@ impl Cmp {
 
 enum Test {
     Text { finder: memmem::Finder<'static>, path: bool },
-    Wildcard { glob: GlobMatcher, path: bool },
+    /// Like `Text`, matched against the lowercased names or paths unless Match case is on.
+    Wildcard { re: Regex, path: bool },
     Regex { re: Regex, path: bool },
     /// Extensions, lowercased unless `case` (Match case), which compares them as written.
     Ext { exts: Vec<String>, case: bool },
@@ -264,16 +264,47 @@ fn plain_test(text: &str, path: bool, case: bool) -> Result<Test, String> {
     let normalized = native_separators(text);
     let path = path || normalized.contains(SEP);
     if normalized.contains(['*', '?']) {
-        let glob = GlobBuilder::new(&normalized)
-            .case_insensitive(!case)
-            .literal_separator(false)
-            .backslash_escape(false)
-            .build()
-            .map_err(|e| short_error(&e.to_string()))?
-            .compile_matcher();
-        return Ok(Test::Wildcard { glob, path });
+        return Ok(Test::Wildcard { re: wildcard_regex(&normalized, case)?, path });
     }
     Ok(text_test(&normalized, path, case))
+}
+
+/// The regex for a wildcard term: `*` is any text, `?` one character, the rest is literal. It
+/// must match the whole name, but a `*` at either end becomes a missing anchor instead of `.*`,
+/// so `*.rs` and `*abc*` run as the regex engine's fast suffix and substring searches.
+fn wildcard_regex(pattern: &str, case: bool) -> Result<Regex, String> {
+    // `İ` is the one character whose lowercase form is two characters.
+    let any_char = if case { "." } else { r"(?:i\x{307}|.)" };
+    let mut re = String::from("(?s)");
+    let mut at_start = true;
+    let mut star = false;
+    let mut push = |part: &str, star: &mut bool| {
+        match (at_start, *star) {
+            (true, false) => re.push('^'),
+            (false, true) => re.push_str(".*"),
+            _ => {}
+        }
+        re.push_str(part);
+        (at_start, *star) = (false, false);
+    };
+    let mut rest = pattern;
+    while !rest.is_empty() {
+        let end = rest.find(['*', '?']).unwrap_or(rest.len());
+        if end > 0 {
+            let text = &rest[..end];
+            push(&regex::escape(&if case { text.to_string() } else { text.to_lowercase() }), &mut star);
+        }
+        match rest.as_bytes().get(end) {
+            Some(b'*') => star = true,
+            Some(_) => push(any_char, &mut star),
+            None => break,
+        }
+        rest = &rest[end + 1..];
+    }
+    if !star {
+        push("$", &mut star);
+    }
+    Regex::new(&re).map_err(|e| short_error(&e.to_string()))
 }
 
 fn text_test(text: &str, path: bool, case: bool) -> Test {
@@ -481,25 +512,21 @@ impl Query {
         })
     }
 
+    /// The name or full path that text and wildcards are compared with.
+    fn haystack<'a>(&self, path: bool, v: &'a VolumeIndex, idx: u32, scratch: &'a mut Scratch) -> &'a str {
+        if path {
+            scratch.path(v, idx, !self.case)
+        } else if self.case {
+            v.name(idx)
+        } else {
+            v.lower_name(idx)
+        }
+    }
+
     fn test(&self, test: &Test, v: &VolumeIndex, idx: u32, scratch: &mut Scratch) -> bool {
         match test {
-            Test::Text { finder, path } => {
-                let hay = if *path {
-                    scratch.path(v, idx, !self.case)
-                } else if self.case {
-                    v.name(idx)
-                } else {
-                    v.lower_name(idx)
-                };
-                finder.find(hay.as_bytes()).is_some()
-            }
-            Test::Wildcard { glob, path } => {
-                if *path {
-                    glob.is_match(scratch.path(v, idx, false))
-                } else {
-                    glob.is_match(v.name(idx))
-                }
-            }
+            Test::Text { finder, path } => finder.find(self.haystack(*path, v, idx, scratch).as_bytes()).is_some(),
+            Test::Wildcard { re, path } => re.is_match(self.haystack(*path, v, idx, scratch)),
             Test::Regex { re, path } => {
                 if *path {
                     re.is_match(scratch.path(v, idx, false))
@@ -1194,6 +1221,50 @@ mod tests {
         assert_eq!(names("regex:^[a-m].*\\.\\w+$"), ["big.bin", "main.rs"]);
         assert!(Query::parse("size:>10zb", SearchOptions::default()).is_err());
         assert!(Query::parse("regex:(", SearchOptions::default()).is_err());
+    }
+
+    /// Which of `files`, in the drive's root, `text` finds, in the order given.
+    fn found<'a>(files: &[&'a str], text: &str, opts: SearchOptions) -> Vec<&'a str> {
+        let mut b = VolumeBuilder::new('C');
+        for name in files {
+            b.push(name, 0, 0, 1, 1);
+        }
+        let index = Index::default().with_volume(Arc::new(b.finish(Source::Walk, Duration::ZERO)));
+        let q = Query::parse(text, opts).unwrap();
+        let hits = search(&index, &q, Sort::default(), &|| false).unwrap();
+        let hits: Vec<&str> = hits.iter().map(|h| index.volume(h.vol).name(h.idx)).collect();
+        files.iter().copied().filter(|name| hits.contains(name)).collect()
+    }
+
+    /// Wildcards used to compare bytes: `?` missed `é`, and letters outside ASCII matched only
+    /// in the case typed.
+    #[test]
+    fn wildcards_match_characters_in_any_case() {
+        let files = ["ÜBUNG.txt", "aéc", "ü.txt", "İ.txt", "abc", "xabcx"];
+        let any = |text| found(&files, text, SearchOptions::default());
+        assert_eq!(any("*übung*"), ["ÜBUNG.txt"]);
+        assert_eq!(any("a?c"), ["aéc", "abc"]);
+        assert_eq!(any("?.txt"), ["ü.txt", "İ.txt"]);
+        assert_eq!(any("*B?"), ["abc"]);
+        assert_eq!(any("?b*"), ["ÜBUNG.txt", "abc"]);
+        assert_eq!(any("**?b**x"), ["xabcx"]);
+        assert_eq!(any("*"), files);
+        assert_eq!(any("path:*\\a?c".replace('\\', std::path::MAIN_SEPARATOR_STR).as_str()), ["aéc", "abc"]);
+        let case = SearchOptions { match_case: true, ..Default::default() };
+        assert_eq!(found(&files, "*übung*", case), Vec::<&str>::new());
+        assert_eq!(found(&files, "*ÜBUNG*", case), ["ÜBUNG.txt"]);
+        assert_eq!(found(&files, "?.txt", case), ["ü.txt", "İ.txt"]);
+    }
+
+    /// `[ ]` and `{ }` had a meaning in wildcard terms that nothing documented.
+    #[test]
+    fn only_star_and_question_mark_are_wildcards() {
+        let files = ["foo[1].txt", "foo1.txt", "film 1.mkv", "film [1080p].mkv", "{abc}.txt", "a+b.txt"];
+        let any = |text| found(&files, text, SearchOptions::default());
+        assert_eq!(any("foo[1]*"), ["foo[1].txt"]);
+        assert_eq!(any("*[1080p]*"), ["film [1080p].mkv"]);
+        assert_eq!(any("*{abc*"), ["{abc}.txt"]);
+        assert_eq!(any("a+?.txt"), ["a+b.txt"]);
     }
 
     /// `!folder:o` excludes the folders containing `o`. It used to negate only the text, so it
