@@ -98,6 +98,11 @@ All notable changes to this project are documented here. The format follows
 - Fast NTFS indexing: the elevated helper now checks that the pipe it connects to belongs to the
   Anything window that started it, and exits otherwise. It trusted any program that served a
   pipe with a fitting name, and would have sent it the names of all files on a drive.
+- The Windows installer now installs for all users (in `Program Files`) by default; installing only
+  for you is still offered. In a per-user install, any program you run could replace
+  `Anything.exe`, which Fast NTFS indexing then started with administrator rights. Existing
+  per-user installs are updated in place, as before: to use Fast NTFS indexing safely, uninstall
+  Anything and install it again for all users.
 
 ## [0.1.0] - 2026-12-20
 

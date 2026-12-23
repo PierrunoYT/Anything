@@ -84,7 +84,7 @@ Each release has an installer per platform, named `anything-vX.Y.Z-<platform>`, 
 
 | Platform | File | Install |
 | --- | --- | --- |
-| Windows 10/11 (x64) | `anything-vX.Y.Z-windows-x64-setup.exe` | Run it. It installs for your user without a UAC prompt (or for all users, if you choose), adds a Start menu entry and an uninstaller in **Settings → Apps**. |
+| Windows 10/11 (x64) | `anything-vX.Y.Z-windows-x64-setup.exe` | Run it. It installs for all users (one UAC prompt), or only for you without one if you choose so, and adds a Start menu entry and an uninstaller in **Settings → Apps**. |
 | macOS 11+ (Apple silicon and Intel) | `anything-vX.Y.Z-macos-universal.dmg` | Open it and drag **Anything** to **Applications**. |
 | Debian, Ubuntu (x64) | `anything-vX.Y.Z-linux-x64.deb` | `sudo apt install ./anything-vX.Y.Z-linux-x64.deb` |
 | Fedora, openSUSE (x64) | `anything-vX.Y.Z-linux-x64.rpm` | `sudo dnf install ./anything-vX.Y.Z-linux-x64.rpm`, on openSUSE `sudo zypper install --allow-unsigned-rpm ./anything-vX.Y.Z-linux-x64.rpm` |
@@ -94,6 +94,9 @@ or later versions of them. On Linux the command is `anything`, and the app appea
 app menu. The installers are not code-signed yet:
 
 - **Windows:** SmartScreen may warn about an unknown publisher; choose **More info → Run anyway**.
+  Use **Fast NTFS indexing** only from an install for all users: it runs `Anything.exe` with
+  administrator rights, and in an install only for you, any program you run could replace that file
+  first. Updating keeps the kind of install you have; to change it, uninstall Anything first.
 - **macOS:** Gatekeeper blocks the first start. Run `xattr -d com.apple.quarantine /Applications/Anything.app`,
   or allow it under **System Settings → Privacy & Security**.
 

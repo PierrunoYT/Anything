@@ -109,6 +109,13 @@ helper ends when Anything closes. A folder scan cannot see into folders your acc
 everything on the volume. A heavily fragmented master file table is read in full too; if its
 layout cannot be read consistently, Anything uses the folder scan instead of a partial index.
 
+Use Fast NTFS indexing only when Anything is installed for all users, the installer's default. The
+helper is `Anything.exe` itself, started with administrator rights. In `Program Files` only an
+administrator can change that file; in an install only for you (or a copy you built or put in a
+folder of your own), any program you run could replace it and would get administrator rights the
+next time you confirm the prompt. An update keeps the kind of install you have, so to switch,
+uninstall Anything and install it again for all users; your settings and indexes are kept.
+
 ### Live updates
 
 On Windows, while Anything runs, it follows the changes on every indexed drive, whichever mode

@@ -24,9 +24,13 @@ AppUpdatesURL=https://github.com/PierrunoYT/Anything/releases
 DefaultDirName={autopf}\Anything
 DefaultGroupName=Anything
 DisableProgramGroupPage=yes
-; Installs for the current user without a UAC prompt; the first page offers all users instead.
-PrivilegesRequired=lowest
+; Installs for all users (Program Files) by default; the first page offers the current user instead.
+; Fast NTFS indexing starts Anything.exe elevated, so a copy that programs without administrator
+; rights can replace (a per-user install) would let them gain those rights.
+PrivilegesRequired=admin
 PrivilegesRequiredOverridesAllowed=dialog
+; An existing install is upgraded where it is, per-user ones included, without asking again.
+UsePreviousPrivileges=yes
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
