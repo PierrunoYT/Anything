@@ -117,6 +117,10 @@ All notable changes to this project are documented here. The format follows
   `Enter`, `Ctrl+Enter` or `Ctrl+Shift+C` act on the wrong item or do nothing. The updated
   results reset the quick search selection to the first row, and a key pressed during the update
   was dropped. The selection now stays on its item, and the keys work during an update.
+- The context menu of a result, and a double-click, could act on another file when a live update
+  moved the rows meanwhile. A menu command now always goes to the item the menu was opened on,
+  or says that it is no longer in the results, and a double-click opens an item only if both
+  clicks were on it.
 
 ### Security
 

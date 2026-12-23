@@ -7,7 +7,7 @@ use crate::indexer::{Drive, Indexer, Phase, Update, fixed_drives};
 use crate::mft_helper::MftHelper;
 use crate::preview::{Content, Preview, PreviewLoader, SaveError};
 use crate::quick_bar::{self, QuickBar};
-use crate::search::{Hit, SearchOptions, Searcher, Sort, find_row};
+use crate::search::{Hit, Item, SearchOptions, Searcher, Sort, find_row};
 use crate::util::{format_local, format_size, fs_path, group_digits, volume_name, win32_alias};
 use eframe::egui::{self, Align, Color32, Key, Layout, Modifiers, RichText};
 use egui_extras::{Column, TableBuilder};
@@ -52,9 +52,24 @@ struct Searched {
 }
 
 enum Pending {
-    /// The item to select, by lower-case name and full path: rows move when the index updates.
-    Select { lower_name: String, path: String },
+    /// The item to select, which can be in another row by then.
+    Select(Item),
     Close,
+}
+
+/// The result the context menu was opened on. The menu stays where it opened while live updates
+/// move the rows under it, so its commands go by this and not by the row.
+struct RowMenu {
+    item: Item,
+    is_dir: bool,
+}
+
+/// The row `item` is in: usually still `row`, where it was last seen.
+fn locate(index: &Index, hits: &[Hit], sort: Sort, item: &Item, row: usize) -> Option<usize> {
+    if hits.get(row).is_some_and(|&hit| Item::of(index, hit) == *item) {
+        return Some(row);
+    }
+    find_row(index, hits, sort, item)
 }
 
 /// A save running on a worker thread.
@@ -222,7 +237,11 @@ pub struct AnythingApp {
 
     selected: Option<Hit>,
     selected_row: Option<usize>,
-    selected_path: Option<(String, String)>,
+    selected_item: Option<Item>,
+    /// The result clicked last: a double-click opens it only if both clicks were on it.
+    last_clicked: Option<Item>,
+    /// What the context menu, if one is open, was opened on.
+    row_menu: Option<RowMenu>,
     scroll_to_selected: bool,
     visible_rows: usize,
 
@@ -349,7 +368,9 @@ impl AnythingApp {
             hits: Arc::new(Vec::new()),
             selected: None,
             selected_row: None,
-            selected_path: None,
+            selected_item: None,
+            last_clicked: None,
+            row_menu: None,
             scroll_to_selected: false,
             visible_rows: 20,
             show_preview,
@@ -637,15 +658,14 @@ impl AnythingApp {
     fn restore_selection(&mut self, sort: Sort) {
         self.selected = None;
         self.selected_row = None;
-        let Some((lower_name, path)) = &self.selected_path else { return };
-        let found = find_row(&self.shown, &self.hits, sort, lower_name, path);
-        match found {
+        let Some(item) = &self.selected_item else { return };
+        match find_row(&self.shown, &self.hits, sort, item) {
             Some(row) => {
                 self.selected_row = Some(row);
                 self.selected = Some(self.hits[row]);
             }
             None => {
-                self.selected_path = None;
+                self.selected_item = None;
                 // Unsaved changes and conflicts stay reachable in the preview pane.
                 if !self.preview.as_ref().is_some_and(|p| p.editing && (p.dirty || p.conflict.is_some())) {
                     self.preview = None;
@@ -678,9 +698,7 @@ impl AnythingApp {
             return;
         }
         if !same && self.preview.as_ref().is_some_and(|p| p.dirty) {
-            let v = self.shown.volume(self.hits[row].vol);
-            let idx = self.hits[row].idx;
-            self.pending = Some(Pending::Select { lower_name: v.lower_name(idx).to_string(), path: v.full_path(idx) });
+            self.pending = Some(Pending::Select(Item::of(&self.shown, self.hits[row])));
             return;
         }
         self.select(row);
@@ -688,17 +706,16 @@ impl AnythingApp {
 
     fn select(&mut self, row: usize) {
         let hit = self.hits[row];
-        let v = self.shown.volume(hit.vol);
         self.selected = Some(hit);
         self.selected_row = Some(row);
-        self.selected_path = Some((v.lower_name(hit.idx).to_string(), v.full_path(hit.idx)));
+        self.selected_item = Some(Item::of(&self.shown, hit));
         self.scroll_to_selected = true;
         self.load_preview();
     }
 
     /// Selects the item a pending selection named, wherever the latest results put it.
-    fn select_pending(&mut self, lower_name: &str, path: &str) {
-        if let Some(row) = find_row(&self.shown, &self.hits, self.answered.sort, lower_name, path) {
+    fn select_pending(&mut self, item: &Item) {
+        if let Some(row) = find_row(&self.shown, &self.hits, self.answered.sort, item) {
             self.select(row);
         }
     }
@@ -968,9 +985,9 @@ impl AnythingApp {
                 match then {
                     // Typed while saving: ask again rather than drop those edits.
                     Some(next) if dirty => self.pending = Some(next),
-                    Some(Pending::Select { lower_name, path }) => {
+                    Some(Pending::Select(item)) => {
                         self.preview = None;
-                        self.select_pending(&lower_name, &path);
+                        self.select_pending(&item);
                     }
                     Some(Pending::Close) => self.close_window(ctx),
                     None => {}
@@ -1291,6 +1308,7 @@ impl AnythingApp {
         self.visible_rows = ((ui.available_height() - 24.0) / row_height).max(1.0) as usize;
         let mut clicked: Option<usize> = None;
         let mut double_clicked = false;
+        let mut row_menu = self.row_menu.take();
         let mut menu_action: Option<(usize, RowAction)> = None;
         let mut header_click: Option<SortKey> = None;
 
@@ -1370,7 +1388,11 @@ impl AnythingApp {
                         clicked = Some(i);
                         double_clicked = true;
                     }
+                    if resp.secondary_clicked() {
+                        row_menu = Some(RowMenu { item: Item::of(&self.shown, hit), is_dir: e.is_dir() });
+                    }
                     resp.context_menu(|ui| {
+                        let is_dir = row_menu.as_ref().is_some_and(|menu| menu.is_dir);
                         let items = [
                             ("Open", RowAction::Open),
                             ("Show in folder", RowAction::Reveal),
@@ -1381,7 +1403,7 @@ impl AnythingApp {
                             ("Properties", RowAction::Properties),
                         ];
                         for (label, act) in items {
-                            if matches!(act, RowAction::EditInline | RowAction::EditExternal) && e.is_dir()
+                            if matches!(act, RowAction::EditInline | RowAction::EditExternal) && is_dir
                                 || matches!(act, RowAction::Properties) && !cfg!(windows)
                             {
                                 continue;
@@ -1404,18 +1426,27 @@ impl AnythingApp {
             self.submit_search();
         }
         if let Some(row) = clicked {
+            let item = Item::of(&self.shown, self.hits[row]);
             self.request_select(row);
             self.scroll_to_selected = false;
+            // A live update between the two clicks can put another item under the pointer.
+            if double_clicked && self.selected_row == clicked && self.last_clicked.as_ref() == Some(&item) {
+                self.run_action(RowAction::Open, ctx);
+            }
+            self.last_clicked = Some(item);
         }
-        if double_clicked && self.selected_row == clicked {
-            self.run_action(RowAction::Open, ctx);
-        }
-        if let Some((row, act)) = menu_action {
-            self.request_select(row);
-            if self.selected_row == Some(row) {
-                self.run_action(act, ctx);
+        if let (Some((row, act)), Some(menu)) = (menu_action, &row_menu) {
+            match locate(&self.shown, &self.hits, self.answered.sort, &menu.item, row) {
+                Some(row) => {
+                    self.request_select(row);
+                    if self.selected_row == Some(row) {
+                        self.run_action(act, ctx);
+                    }
+                }
+                None => self.set_status(format!("No longer in the results: {}", menu.item.path)),
             }
         }
+        self.row_menu = row_menu;
     }
 
     fn preview_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -1619,9 +1650,9 @@ impl AnythingApp {
             }
         }
         match pending {
-            Some(Pending::Select { lower_name, path }) => {
+            Some(Pending::Select(item)) => {
                 self.preview = None;
-                self.select_pending(&lower_name, &path);
+                self.select_pending(&item);
             }
             Some(Pending::Close) if closing => self.close_window(ctx),
             _ => {}
@@ -2115,6 +2146,18 @@ mod tests {
         let index = replace_drive(&mut drives, &index, drive('C', 2));
         assert_eq!(drives, [drive('C', 2), drive('D', 5)]);
         assert_eq!(index.volumes.iter().map(|v| v.letter).collect::<Vec<_>>(), ['D']);
+    }
+
+    /// A live update that moved the rows used to make the open context menu act on the item that
+    /// had taken the row it was opened on.
+    #[test]
+    fn a_menu_command_goes_to_the_item_the_menu_was_opened_on() {
+        let index = Index::default().with_volume(Arc::new(crate::index::tests::sample()));
+        let hits: Vec<Hit> = index.volumes[0].by_name.iter().map(|&idx| Hit { vol: 0, idx }).collect();
+        let item = Item::of(&index, hits[1]);
+        assert_eq!(locate(&index, &hits, Sort::default(), &item, 1), Some(1));
+        assert_eq!(locate(&index, &hits[1..], Sort::default(), &item, 1), Some(0));
+        assert_eq!(locate(&index, &hits[2..], Sort::default(), &item, 1), None);
     }
 
     #[test]

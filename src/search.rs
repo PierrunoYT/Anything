@@ -769,16 +769,32 @@ fn merge_two(a: Vec<Hit>, b: Vec<Hit>, cmp: &impl Fn(Hit, Hit) -> Ordering) -> V
     out
 }
 
-/// Where the entry with this lowercased name and full path is in `hits`, which are in `sort`
-/// order on `index`. Sorted by name, entries with the same name are next to each other, so a
-/// binary search finds them without looking at every hit; other orders are scanned.
-pub fn find_row(index: &Index, hits: &[Hit], sort: Sort, lower_name: &str, path: &str) -> Option<usize> {
+/// An entry remembered by what stays the same when the index updates, which moves rows and ids.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Item {
+    pub lower_name: String,
+    /// The full path.
+    pub path: String,
+}
+
+impl Item {
+    pub fn of(index: &Index, hit: Hit) -> Item {
+        let v = index.volume(hit.vol);
+        Item { lower_name: v.lower_name(hit.idx).to_string(), path: v.full_path(hit.idx) }
+    }
+}
+
+/// Where `item` is in `hits`, which are in `sort` order on `index`. Sorted by name, entries with
+/// the same name are next to each other, so a binary search finds them without looking at every
+/// hit; other orders are scanned.
+pub fn find_row(index: &Index, hits: &[Hit], sort: Sort, item: &Item) -> Option<usize> {
+    let Item { lower_name, path } = item;
     let name_of = |h: &Hit| index.volume(h.vol).lower_name(h.idx);
-    let is_it = |h: &Hit| name_of(h) == lower_name && index.volume(h.vol).full_path(h.idx) == path;
+    let is_it = |h: &Hit| name_of(h) == lower_name && index.volume(h.vol).full_path(h.idx) == *path;
     if sort.key != SortKey::Name {
         return hits.iter().position(is_it);
     }
-    let start = hits.partition_point(|h| if sort.descending { name_of(h) > lower_name } else { name_of(h) < lower_name });
+    let start = hits.partition_point(|h| if sort.descending { name_of(h) > lower_name.as_str() } else { name_of(h) < lower_name.as_str() });
     hits[start..]
         .iter()
         .take_while(|h| name_of(h) == lower_name)
@@ -1324,7 +1340,7 @@ mod tests {
         assert_eq!(hits, [Hit { vol: 0, idx: file }]);
         let full = native("C:\\u\u{308}\\e\u{301}.txt");
         assert_eq!(index.volume(0).full_path(file), full);
-        assert_eq!(find_row(&index, &hits, Sort::default(), index.volume(0).lower_name(file), &full), Some(0));
+        assert_eq!(find_row(&index, &hits, Sort::default(), &Item::of(&index, hits[0])), Some(0));
     }
 
     /// Quotes make only the text inside them literal. One quoted part used to make a whole term
@@ -1458,11 +1474,12 @@ mod tests {
                 let sort = Sort { key, descending };
                 let hits = search(&index, &q, sort, &|| false).unwrap();
                 for (row, h) in hits.iter().enumerate() {
-                    let v = index.volume(h.vol);
-                    assert_eq!(find_row(&index, &hits, sort, v.lower_name(h.idx), &v.full_path(h.idx)), Some(row), "{sort:?}");
+                    assert_eq!(find_row(&index, &hits, sort, &Item::of(&index, *h)), Some(row), "{sort:?}");
                 }
-                assert_eq!(find_row(&index, &hits, sort, "main.rs", r"E:\main.rs"), None);
-                assert_eq!(find_row(&index, &hits, sort, "zzz", r"C:\zzz"), None);
+                for (name, path) in [("main.rs", r"E:\main.rs"), ("zzz", r"C:\zzz")] {
+                    let item = Item { lower_name: name.into(), path: path.into() };
+                    assert_eq!(find_row(&index, &hits, sort, &item), None);
+                }
             }
         }
     }
