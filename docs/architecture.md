@@ -310,7 +310,10 @@ error for that generation; the thread keeps serving later requests. If the threa
 
 `egui`/`eframe` (OpenGL backend). The results table (`egui_extras::TableBuilder`) only lays out
 visible rows, so millions of results scroll smoothly. Selection is remembered by path and restored
-when new results or a new index arrive. Release builds use the Windows GUI subsystem (no console).
+when new results or a new index arrive: a request carries the selected item, and the searcher finds
+its row, as looking through millions of results would hold up the UI thread. If the selection has
+changed meanwhile, the results go back to the searcher for the new item before they are shown.
+Release builds use the Windows GUI subsystem (no console).
 
 ## Quick search and running in the background
 

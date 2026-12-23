@@ -720,6 +720,14 @@ impl AnythingApp {
             if res.generation != self.latest_generation {
                 continue;
             }
+            if let Some(item) = &self.selected_item
+                && res.error.is_none()
+                && res.select.as_ref() != Some(item)
+            {
+                // Selected while the search ran, which looked for the item selected before.
+                self.latest_generation = self.searcher.find_again(res, item.clone());
+                continue;
+            }
             self.searching = false;
             if let Some(err) = res.error {
                 // Keep the previous results visible while the query is being typed.
@@ -733,7 +741,7 @@ impl AnythingApp {
             let same_query = self.answered.query == self.submitted.query && self.answered.options == self.submitted.options;
             self.answered = self.submitted.clone();
             let had_selection = self.selected_item.is_some();
-            self.restore_selection(res.sort);
+            self.restore_selection(res.row);
             // A new query starts without a selection if its results do not have the item.
             self.selection_lost = same_query && (self.selection_lost || had_selection && self.selected_item.is_none());
         }
@@ -752,16 +760,20 @@ impl AnythingApp {
             self.needs_search = false;
             self.searching = true;
             self.submitted = Searched { query: self.query.clone(), options: self.options, sort: self.sort };
-            self.latest_generation = self.searcher.submit(self.index.clone(), &self.query, self.options, self.sort);
+            let select = self.selected_item.clone();
+            self.latest_generation = self.searcher.submit_selecting(self.index.clone(), &self.query, self.options, self.sort, select);
         }
     }
 
-    /// Finds the previously selected item in the new results (by name, then full path).
-    fn restore_selection(&mut self, sort: Sort) {
+    /// Selects the previously selected item in the new results, where the searcher found it in
+    /// `row`.
+    fn restore_selection(&mut self, row: Option<usize>) {
         self.selected = None;
         self.selected_row = None;
-        let Some(item) = &self.selected_item else { return };
-        match find_row(&self.shown, &self.hits, sort, item) {
+        if self.selected_item.is_none() {
+            return;
+        }
+        match row {
             Some(row) => {
                 self.selected_row = Some(row);
                 self.selected = Some(self.hits[row]);
@@ -2353,6 +2365,27 @@ mod tests {
         app.run_key_action(RowAction::Open, &ctx);
         assert_eq!(app.selected_row, None);
         assert!(app.status.is_some());
+    }
+
+    /// The search thread finds the row of the item selected when the search started; the user can
+    /// select another one before the results come.
+    #[test]
+    fn a_selection_made_during_a_search_is_kept() {
+        let mut app = app_showing(&["a1.txt", "a2.txt", "a3.txt"], "a");
+        app.request_select(0);
+        app.sort = Sort { key: SortKey::Size, descending: true };
+        app.submit_search();
+        app.poll();
+        assert!(app.searching);
+        app.request_select(1);
+        while app.searching {
+            app.poll();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // Largest first: a3, a2, a1.
+        assert_eq!((app.selected_row, selected_name(&app)), (Some(1), Some("a2.txt")));
+        app.request_select(2);
+        assert_eq!(selected_name(&app), Some("a1.txt"));
     }
 
     /// Typing something else starts over: Enter opens the first result, wherever the selection was.

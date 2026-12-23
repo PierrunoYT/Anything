@@ -150,6 +150,9 @@ All notable changes to this project are documented here. The format follows
   start when the window shows them.
 - **Reload from disk** for an edited file that was no longer in the results emptied the preview
   pane. The pane now shows the reloaded file.
+- With a file selected and millions of results sorted by path, size or date, the window stuttered
+  each time the results were updated, while it looked for the selected file among them. That now
+  happens in the background.
 
 ### Security
 

@@ -786,13 +786,23 @@ impl Item {
 
 /// Where `item` is in `hits`, which are in `sort` order on `index`. Sorted by name, entries with
 /// the same name are next to each other, so a binary search finds them without looking at every
-/// hit; other orders are scanned.
+/// hit. Other orders are scanned, but for the id a binary search in the index finds, as looking
+/// up the name of every hit takes far longer.
 pub fn find_row(index: &Index, hits: &[Hit], sort: Sort, item: &Item) -> Option<usize> {
     let Item { lower_name, path } = item;
     let name_of = |h: &Hit| index.volume(h.vol).lower_name(h.idx);
     let is_it = |h: &Hit| name_of(h) == lower_name && index.volume(h.vol).full_path(h.idx) == *path;
     if sort.key != SortKey::Name {
-        return hits.iter().position(is_it);
+        let hit = index.volumes.iter().enumerate().find_map(|(vol, v)| {
+            let order = v.order(SortKey::Name);
+            let start = order.partition_point(|&idx| v.lower_name(idx) < lower_name.as_str());
+            order[start..]
+                .iter()
+                .map(|&idx| Hit { vol: vol as u8, idx })
+                .take_while(|h| name_of(h) == lower_name)
+                .find(is_it)
+        })?;
+        return hits.iter().position(|h| *h == hit);
     }
     let start = hits.partition_point(|h| if sort.descending { name_of(h) > lower_name.as_str() } else { name_of(h) < lower_name.as_str() });
     hits[start..]
@@ -810,6 +820,15 @@ pub struct Request {
     pub text: String,
     pub options: SearchOptions,
     pub sort: Sort,
+    /// The selected item, to find in the results.
+    pub select: Option<Item>,
+}
+
+/// What the search thread does.
+enum Job {
+    Search(Request),
+    /// Finds another item in results it has already sent.
+    Find(Response),
 }
 
 pub struct Response {
@@ -819,10 +838,19 @@ pub struct Response {
     pub hits: Arc<Vec<Hit>>,
     /// The order the hits are in.
     pub sort: Sort,
+    /// The item the request asked to find, and its row, if the hits have it.
+    pub select: Option<Item>,
+    pub row: Option<usize>,
     /// What the searcher's ranker picked from the hits; empty without a ranker.
     pub top: Vec<Hit>,
     pub error: Option<String>,
     pub elapsed: Duration,
+}
+
+impl Response {
+    fn find_selected(&mut self) {
+        self.row = self.select.as_ref().and_then(|item| find_row(&self.index, &self.hits, self.sort, item));
+    }
 }
 
 /// Picks the hits worth showing, given the snapshot, the hits and the query text.
@@ -873,7 +901,7 @@ impl EverythingCache {
 
 /// Runs searches on a background thread; newer requests cancel older ones.
 pub struct Searcher {
-    tx: Sender<Request>,
+    tx: Sender<Job>,
     pub results: Receiver<Response>,
     /// Answers requests the search thread can no longer take.
     failed: Sender<Response>,
@@ -893,7 +921,7 @@ impl Searcher {
     }
 
     fn start(on_result: impl Fn() + Send + 'static, ranker: Option<Ranker>) -> Self {
-        let (tx, rx) = unbounded::<Request>();
+        let (tx, rx) = unbounded::<Job>();
         let (res_tx, res_rx) = unbounded::<Response>();
         let res_tx_failed = res_tx.clone();
         let latest = Arc::new(AtomicU64::new(0));
@@ -905,10 +933,21 @@ impl Searcher {
                 // Unfiltered result lists are large and expensive to merge; reuse them while the
                 // snapshot is unchanged (e.g. when the query is cleared again).
                 let mut everything = EverythingCache::default();
-                while let Ok(mut req) = rx.recv() {
+                while let Ok(mut job) = rx.recv() {
                     while let Ok(newer) = rx.try_recv() {
-                        req = newer;
+                        job = newer;
                     }
+                    let req = match job {
+                        Job::Search(req) => req,
+                        Job::Find(mut response) => {
+                            response.find_selected();
+                            if res_tx.send(response).is_err() {
+                                break;
+                            }
+                            on_result();
+                            continue;
+                        }
+                    };
                     let start = Instant::now();
                     let generation = req.generation;
                     let cancelled = || latest_bg.load(AtomicOrdering::Relaxed) != generation;
@@ -940,15 +979,18 @@ impl Searcher {
                         Ok(None) => continue,
                         Err(_) => (Arc::new(Vec::new()), Vec::new(), Some("This search failed (an internal error).".into())),
                     };
-                    let response = Response {
+                    let mut response = Response {
                         generation,
                         index: req.index,
                         hits,
                         sort: req.sort,
+                        select: req.select,
+                        row: None,
                         top,
                         error,
                         elapsed: start.elapsed(),
                     };
+                    response.find_selected();
                     if res_tx.send(response).is_err() {
                         break;
                     }
@@ -961,23 +1003,52 @@ impl Searcher {
     }
 
     pub fn submit(&mut self, index: Index, text: &str, options: SearchOptions, sort: Sort) -> u64 {
+        self.submit_selecting(index, text, options, sort, None)
+    }
+
+    /// Like [`Searcher::submit`], and also finds the row `select` has in the results: the list can
+    /// be too long to look through on the UI thread.
+    pub fn submit_selecting(&mut self, index: Index, text: &str, options: SearchOptions, sort: Sort, select: Option<Item>) -> u64 {
+        let generation = self.next_generation();
+        self.send(generation, sort, Job::Search(Request { generation, index, text: text.to_string(), options, sort, select }));
+        generation
+    }
+
+    /// Asks for the same results again with the row of another item, for a selection that changed
+    /// while the search ran.
+    pub fn find_again(&mut self, results: Response, select: Item) -> u64 {
+        let generation = self.next_generation();
+        self.send(generation, results.sort, Job::Find(Response { generation, select: Some(select), ..results }));
+        generation
+    }
+
+    /// The number of a new request, which cancels the ones before it.
+    fn next_generation(&mut self) -> u64 {
         self.next_generation += 1;
-        let generation = self.next_generation;
-        self.latest.store(generation, AtomicOrdering::Relaxed);
-        if let Err(unsent) = self.tx.send(Request { generation, index, text: text.to_string(), options, sort }) {
+        self.latest.store(self.next_generation, AtomicOrdering::Relaxed);
+        self.next_generation
+    }
+
+    fn send(&self, generation: u64, sort: Sort, job: Job) {
+        if let Err(unsent) = self.tx.send(job) {
             // The search thread is gone (it panicked): answer with an error rather than leave
             // the caller waiting for a result that never comes.
+            let index = match unsent.into_inner() {
+                Job::Search(request) => request.index,
+                Job::Find(response) => response.index,
+            };
             let _ = self.failed.send(Response {
                 generation,
-                index: unsent.into_inner().index,
+                index,
                 hits: Arc::new(Vec::new()),
                 sort,
+                select: None,
+                row: None,
                 top: Vec::new(),
                 error: Some("Searching stopped working. Restart Anything.".into()),
                 elapsed: Duration::ZERO,
             });
         }
-        generation
     }
 }
 
