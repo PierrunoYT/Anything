@@ -116,6 +116,19 @@ fn close_step(has_background: bool, quitting: bool, notice_shown: bool, window_v
     }
 }
 
+/// Takes a press of `key` without Ctrl, Cmd or Alt. egui's own `consume_key` lets Alt pass as no
+/// modifier, which made Alt+F4 an F4 as well.
+pub fn take_plain_key(input: &mut egui::InputState, key: Key) -> bool {
+    let mut taken = false;
+    input.events.retain(|event| {
+        let hit = matches!(event, egui::Event::Key { key: pressed_key, modifiers, pressed: true, .. }
+            if *pressed_key == key && !modifiers.alt && modifiers.matches_logically(Modifiers::NONE));
+        taken |= hit;
+        !hit
+    });
+    taken
+}
+
 /// Where Tab takes the keyboard focus in the main window.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum TabMove {
@@ -136,7 +149,7 @@ fn take_tab(ctx: &egui::Context) -> Option<TabMove> {
     } else {
         TabMove::ToSearchBox
     };
-    if !ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Tab)) {
+    if !ctx.input_mut(|i| take_plain_key(i, Key::Tab)) {
         return None;
     }
     ctx.memory_mut(|m| {
@@ -163,7 +176,7 @@ fn typing_in(ctx: &egui::Context) -> Option<egui::Id> {
 /// taken the focus from the field when the pass begins, and still needs the key for the menu.
 fn take_escape(ctx: &egui::Context, was_typing_in: Option<egui::Id>) -> bool {
     let left_field = was_typing_in.is_some_and(|id| ctx.memory(|m| m.had_focus_last_frame(id) && !m.has_focus(id)));
-    !left_field && !egui::Popup::is_any_open(ctx) && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+    !left_field && !egui::Popup::is_any_open(ctx) && ctx.input_mut(|i| take_plain_key(i, Key::Escape))
 }
 
 /// Selects all of `text` in the text field `id`, so typing replaces it.
@@ -1117,24 +1130,24 @@ impl AnythingApp {
         let page = self.visible_rows.max(1) as isize;
 
         ctx.input_mut(|i| {
-            f1 = i.consume_key(Modifiers::NONE, Key::F1);
-            f2 = i.consume_key(Modifiers::NONE, Key::F2);
-            f5 = i.consume_key(Modifiers::NONE, Key::F5);
+            f1 = take_plain_key(i, Key::F1);
+            f2 = take_plain_key(i, Key::F2);
+            f5 = take_plain_key(i, Key::F5);
             find = i.consume_key(Modifiers::COMMAND, Key::F);
             save = i.consume_key(Modifiers::COMMAND, Key::S);
             if editing_text || dialog_open {
                 return;
             }
-            if i.consume_key(Modifiers::NONE, Key::ArrowDown) {
+            if take_plain_key(i, Key::ArrowDown) {
                 nav = 1;
             }
-            if i.consume_key(Modifiers::NONE, Key::ArrowUp) {
+            if take_plain_key(i, Key::ArrowUp) {
                 nav = -1;
             }
-            if i.consume_key(Modifiers::NONE, Key::PageDown) {
+            if take_plain_key(i, Key::PageDown) {
                 nav = page;
             }
-            if i.consume_key(Modifiers::NONE, Key::PageUp) {
+            if take_plain_key(i, Key::PageUp) {
                 nav = -page;
             }
             if i.consume_key(Modifiers::COMMAND, Key::Home) {
@@ -1149,11 +1162,11 @@ impl AnythingApp {
                 action = Some(RowAction::Reveal);
             } else if i.consume_key(Modifiers::ALT, Key::Enter) {
                 action = Some(RowAction::Properties);
-            } else if i.consume_key(Modifiers::NONE, Key::Enter) {
+            } else if take_plain_key(i, Key::Enter) {
                 action = Some(RowAction::Open);
             } else if i.consume_key(Modifiers::COMMAND, Key::E) {
                 action = Some(RowAction::EditExternal);
-            } else if i.consume_key(Modifiers::NONE, Key::F4) {
+            } else if take_plain_key(i, Key::F4) {
                 action = Some(RowAction::EditInline);
             }
         });
@@ -2478,6 +2491,17 @@ mod tests {
         assert!(!pass(press(Key::Escape)));
         assert_eq!(focused(&ctx), None);
         assert!(pass(press(Key::Escape)), "the field was left by the first Esc");
+    }
+
+    /// Alt+F4 also started editing the selected file, which then held up closing the window.
+    #[test]
+    fn a_plain_key_does_not_count_with_alt_held() {
+        for (modifiers, taken) in [(Modifiers::NONE, true), (Modifiers::ALT, false), (Modifiers::COMMAND, false)] {
+            let mut input = egui::InputState::default();
+            input.events = vec![egui::Event::Key { key: Key::F4, physical_key: None, pressed: true, repeat: false, modifiers }];
+            assert_eq!(take_plain_key(&mut input, Key::F4), taken, "{modifiers:?}");
+            assert_eq!(input.events.is_empty(), taken);
+        }
     }
 
     #[test]

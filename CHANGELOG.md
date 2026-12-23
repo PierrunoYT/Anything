@@ -138,6 +138,10 @@ All notable changes to this project are documented here. The format follows
 - `Esc` in the inline editor also cleared the search, and in a field of Settings also closed
   Settings; now it only leaves the field. With a menu open, `Esc` cleared the search as well, and
   `Enter` and the arrow keys acted on the results instead of the menu.
+- `Alt+F4` also counted as `F4` and started editing the selected file while the window closed.
+  In the main window and in quick search, the keys that work on their own (`F1`, `F2`, `F4`,
+  `F5`, `Esc`, `Tab`, `Enter`, the arrows and `PgUp`/`PgDn`) no longer react while `Alt` is held.
+  `Alt+Enter` still shows the properties.
 
 ### Security
 

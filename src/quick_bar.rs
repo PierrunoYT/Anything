@@ -6,6 +6,7 @@
 //! is also why the state lives behind a mutex and the bar has a searcher of its own.
 
 use crate::actions;
+use crate::app::take_plain_key;
 use crate::hotkey::{self, BarRequest, BarSignals};
 use crate::index::{ATTR_HIDDEN, ATTR_SYSTEM, Index, VolumeIndex, fold_case};
 use crate::search::{Hit, SearchOptions, Searcher, Sort};
@@ -368,11 +369,11 @@ impl QuickBar {
         let (mut close, mut to_main, mut action) = (false, false, None);
         let mut nav = 0isize;
         ctx.input_mut(|i| {
-            close = i.consume_key(Modifiers::NONE, Key::Escape);
-            if i.consume_key(Modifiers::NONE, Key::ArrowDown) {
+            close = take_plain_key(i, Key::Escape);
+            if take_plain_key(i, Key::ArrowDown) {
                 nav = 1;
             }
-            if i.consume_key(Modifiers::NONE, Key::ArrowUp) {
+            if take_plain_key(i, Key::ArrowUp) {
                 nav = -1;
             }
             if i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::C) {
@@ -381,7 +382,7 @@ impl QuickBar {
                 action = Some(Activate::Reveal);
             } else if i.consume_key(Modifiers::SHIFT, Key::Enter) {
                 to_main = true;
-            } else if i.consume_key(Modifiers::NONE, Key::Enter) {
+            } else if take_plain_key(i, Key::Enter) {
                 action = Some(Activate::Open);
             }
         });
