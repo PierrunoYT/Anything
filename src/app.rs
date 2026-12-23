@@ -86,6 +86,14 @@ struct Saving {
     then: Option<Pending>,
 }
 
+/// A look for drives on a worker thread: a disk that has to spin up, or a faulty one, can take
+/// seconds to answer.
+struct DriveSearch {
+    found: std::sync::mpsc::Receiver<Vec<Drive>>,
+    /// Re-index every included drive afterwards (F5), not only those without an index.
+    reindex: bool,
+}
+
 /// An elevated launch of the external editor waiting for the user's confirmation.
 struct EditorConfirm {
     /// The editor command line; its arguments are passed to the program.
@@ -260,6 +268,7 @@ pub struct AnythingApp {
     indexer: Indexer,
     searcher: Searcher,
     drives: Vec<Drive>,
+    drive_search: Option<DriveSearch>,
     /// Latest snapshot of all indexed volumes.
     index: Index,
 
@@ -418,6 +427,7 @@ impl AnythingApp {
             indexer,
             searcher,
             drives,
+            drive_search: None,
             index: Index::default(),
             query: String::new(),
             options,
@@ -985,15 +995,53 @@ impl AnythingApp {
     /// Re-indexes every included drive, after looking for drives again: one attached since
     /// startup is added, and one that is gone is dropped from the index and the drive list.
     fn rescan(&mut self) {
-        self.find_drives();
-        self.indexer.start(self.included_drives(), self.max_age(), true);
-        self.set_status("Re-indexing all drives…");
+        self.find_drives(true);
+        if self.drive_search.is_some() {
+            self.set_status("Re-indexing all drives…");
+        }
     }
 
-    /// Looks for drives again, and drops the index and status of those that are gone or that are
-    /// another disk now.
-    fn find_drives(&mut self) {
-        let (drives, gone) = refresh_drives(&self.drives, fixed_drives());
+    /// Starts looking for drives, unless that is still going on. [`Self::poll_drives`] then
+    /// re-indexes every included drive, or indexes only those that have no index yet.
+    fn find_drives(&mut self, reindex: bool) {
+        if let Some(search) = &mut self.drive_search {
+            search.reindex |= reindex;
+            return;
+        }
+        let (tx, found) = std::sync::mpsc::channel();
+        let repaint = self.egui_ctx.clone();
+        let spawned = std::thread::Builder::new().name("find drives".into()).spawn(move || {
+            let _ = tx.send(fixed_drives());
+            repaint.request_repaint();
+        });
+        match spawned {
+            Ok(_) => self.drive_search = Some(DriveSearch { found, reindex }),
+            Err(e) => self.set_status(format!("Could not look for drives: {e}")),
+        }
+    }
+
+    fn poll_drives(&mut self) {
+        let Some(search) = &self.drive_search else { return };
+        let found = match search.found.try_recv() {
+            Ok(found) => found,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.drive_search = None;
+                self.set_status("Could not look for drives");
+                return;
+            }
+        };
+        let reindex = search.reindex;
+        self.drive_search = None;
+        self.apply_drives(found);
+        let drives = if reindex { self.included_drives() } else { self.unindexed_drives() };
+        self.indexer.start(drives, self.max_age(), reindex);
+    }
+
+    /// Takes over the drives found, and drops the index and status of those that are gone or that
+    /// are another disk now.
+    fn apply_drives(&mut self, found: Vec<Drive>) {
+        let (drives, gone) = refresh_drives(&self.drives, found);
         for &letter in &gone {
             self.indexer.remove(letter);
             self.index = self.index.without_volume(letter);
@@ -1925,9 +1973,7 @@ impl AnythingApp {
             if on {
                 self.excluded.remove(&letter);
                 // Nothing followed the drive while it was left out: it can be another disk now.
-                self.find_drives();
-                let unindexed = self.unindexed_drives();
-                self.indexer.start(unindexed, self.max_age(), false);
+                self.find_drives(false);
             } else {
                 self.excluded.insert(letter);
                 self.indexer.remove(letter);
@@ -2218,6 +2264,7 @@ impl eframe::App for AnythingApp {
         self.poll();
         self.poll_save(ctx);
         self.poll_helper_start();
+        self.poll_drives();
         self.poll_shell(ctx);
         self.handle_session_end(ctx);
         self.update_session_end();
@@ -2458,6 +2505,29 @@ mod tests {
         let (drives, gone) = refresh_drives(&known, found.clone());
         assert_eq!(drives, found);
         assert_eq!(gone, ['E', 'D']);
+    }
+
+    /// The drives found in the background are taken over once they arrive; F5 pressed again until
+    /// then starts nothing new.
+    #[test]
+    fn drives_found_in_the_background_replace_the_known_ones() {
+        let drive = |volume_id| Drive { letter: 'C', filesystem: "NTFS".into(), label: String::new(), volume_id };
+        let mut app = app_showing(&["a.txt"], "");
+        app.drives = vec![drive(1)];
+        // Left out, so that the test indexes nothing.
+        app.excluded.insert('C');
+        let (tx, found) = std::sync::mpsc::channel();
+        app.drive_search = Some(DriveSearch { found, reindex: false });
+        app.rescan();
+        app.poll_drives();
+        assert!(app.drive_search.as_ref().is_some_and(|search| search.reindex));
+        assert_eq!(app.index.volumes.len(), 1, "nothing was found yet");
+
+        tx.send(vec![drive(2)]).unwrap();
+        app.poll_drives();
+        assert!(app.drive_search.is_none());
+        assert_eq!(app.drives, [drive(2)]);
+        assert!(app.index.volumes.is_empty(), "the files of the old disk");
     }
 
     /// Forgetting the disk's serial would hide that another disk takes its place later.

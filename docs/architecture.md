@@ -128,7 +128,9 @@ Folder sizes are the sum of all files below them, propagated up the parent chain
   current one, and the window takes a queued index only if its generation is still current, so
   neither a superseded job nor one whose drive was removed can replace a newer index or bring the
   drive back. On Windows the thread then stays on to follow the drive (below) until its job is
-  cancelled.
+  cancelled. For F5, and when a drive is included again, a worker thread looks for the drives
+  first, as a slow or faulty one can take seconds to answer; `App::logic` takes over what it found
+  and starts the jobs. A drive whose volume serial changed is dropped and indexed as a new one.
 - **Live updates** (Windows only: `watch.rs`, `index/patch.rs`) — the job starts a watcher before
   it loads or builds the index, and `Watcher::start` returns only once the first read is armed,
   so changes made meanwhile are queued, not missed. The watcher thread keeps an overlapped

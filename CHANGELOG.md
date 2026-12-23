@@ -153,6 +153,9 @@ All notable changes to this project are documented here. The format follows
 - With a file selected and millions of results sorted by path, size or date, the window stuttered
   each time the results were updated, while it looked for the selected file among them. That now
   happens in the background.
+- F5 froze the window while a slow drive (a disk that has to spin up, or a faulty one) answered.
+  Drives are now looked for in the background, also when a drive is included again in Settings;
+  pressing F5 again meanwhile does nothing more.
 
 ### Security
 
