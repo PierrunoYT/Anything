@@ -5,6 +5,7 @@ use crate::hotkey::{self, Background, BarSignals, DEFAULT_HOTKEY, Hotkey};
 use crate::index::{ATTR_HIDDEN, ATTR_SYSTEM, Index, SortKey, Source, data_dir};
 use crate::indexer::{Drive, Indexer, Phase, Update, fixed_drives};
 use crate::mft_helper::MftHelper;
+use crate::memory;
 use crate::preview::{Content, Preview, PreviewLoader, SaveError};
 use crate::quick_bar::{self, QuickBar};
 use crate::search::{Hit, Item, SearchOptions, Searcher, Sort, find_row};
@@ -1434,6 +1435,11 @@ impl AnythingApp {
             } else if !self.hits.is_empty() || !self.query.is_empty() {
                 ui.weak(format!("{:.0} ms", self.search_time.as_secs_f64() * 1000.0));
             }
+            if memory::is_low() {
+                ui.separator();
+                ui.colored_label(ui.visuals().warn_fg_color, "Low memory")
+                    .on_hover_text("The computer is almost out of memory. Save your changes and close other programs.");
+            }
             if let Some((msg, since)) = &mut self.status {
                 // This also runs for a hidden window, while the quick search bar shows: the
                 // message's time only starts when the user can read it.
@@ -2267,6 +2273,10 @@ impl eframe::App for AnythingApp {
     /// then (the tray icon, indexing for the bar, closing) belongs here.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.window_visible = ctx.input(|i| i.viewport().visible() != Some(false) && i.viewport().minimized != Some(true));
+        if !memory::refill() {
+            // Tried again until there is memory for it.
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
         self.handle_close_request(ctx);
         self.poll_background(ctx);
         self.poll();

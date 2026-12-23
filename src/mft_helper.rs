@@ -133,6 +133,7 @@ impl Pending for std::fs::File {
 /// The helper's side: answers requests until the window closes the pipe.
 fn serve(conn: &mut (impl Read + Write + Pending), read_volume: &ReadVolume) -> io::Result<()> {
     while let Some(letter) = read_request(conn)? {
+        crate::memory::refill();
         let (progress, total, cancel) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicBool::new(false));
         let result = std::thread::scope(|s| -> io::Result<_> {
             let job = s.spawn(|| read_volume(letter, &progress, &total, &cancel));

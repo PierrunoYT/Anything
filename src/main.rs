@@ -21,6 +21,7 @@ mod watch;
 use eframe::egui;
 
 fn main() -> eframe::Result {
+    memory::refill();
     // The elevated NTFS reader the window starts for fast indexing (see `mft_helper`).
     let mut args = std::env::args_os().skip(1);
     if args.next().is_some_and(|a| a == mft_helper::HELPER_ARG) {
@@ -55,15 +56,17 @@ fn main() -> eframe::Result {
         })),
         ..Default::default()
     };
-    let result = eframe::run_native(
-        "Anything",
-        options,
-        Box::new(|cc| {
-            #[cfg(windows)]
-            set_taskbar_icon(cc);
-            Ok(Box::new(app::AnythingApp::new(cc)))
-        }),
-    );
+    let result = memory::patiently(|| {
+        eframe::run_native(
+            "Anything",
+            options,
+            Box::new(|cc| {
+                #[cfg(windows)]
+                set_taskbar_icon(cc);
+                Ok(Box::new(app::AnythingApp::new(cc)))
+            }),
+        )
+    });
     // The window has gone, so waiting for the tray icon to be removed freezes nothing.
     hotkey::finish_shutdown();
     result

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use crate::memory::has_room;
+use crate::memory::{has_room, patiently};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use eframe::egui;
 
@@ -689,17 +689,20 @@ fn load_image(path: &Path) -> Result<egui::ColorImage, String> {
     if !has_image_room(decoder.total_bytes()) {
         return Err(NO_MEMORY.into());
     }
-    // Unreadable metadata is no reason not to show the image.
-    let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
-    let mut image = image::DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
-    if image.width().max(image.height()) > IMAGE_PREVIEW_SIDE {
-        image = image.thumbnail(IMAGE_PREVIEW_SIDE, IMAGE_PREVIEW_SIDE);
-    }
-    // After scaling down: turning by 90° makes a copy.
-    image.apply_orientation(orientation);
-    let rgba = image.into_rgba8();
-    let size = [rgba.width() as usize, rgba.height() as usize];
-    Ok(egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
+    // Something else can take the memory first: the decoder then waits for more.
+    patiently(|| {
+        // Unreadable metadata is no reason not to show the image.
+        let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
+        let mut image = image::DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
+        if image.width().max(image.height()) > IMAGE_PREVIEW_SIDE {
+            image = image.thumbnail(IMAGE_PREVIEW_SIDE, IMAGE_PREVIEW_SIDE);
+        }
+        // After scaling down: turning by 90° makes a copy.
+        image.apply_orientation(orientation);
+        let rgba = image.into_rgba8();
+        let size = [rgba.width() as usize, rgba.height() as usize];
+        Ok(egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
+    })
 }
 
 /// Whether there is memory to decode an image of `total` bytes: for the image, up to twice as much

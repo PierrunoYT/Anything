@@ -11,7 +11,7 @@
 | `src/mft_helper.rs` | The elevated helper process that runs `mft.rs` for the unelevated window, and its pipe protocol |
 | `src/walk.rs` | Parallel directory walk (fallback, no admin) |
 | `src/indexer.rs` | Drive discovery and background (re)indexing per drive |
-| `src/memory.rs` | Allocations that report running out of memory instead of ending the process |
+| `src/memory.rs` | Running out of memory without ending the process: allocations that report it, and the global allocator with its reserve |
 | `src/search.rs` | Query language, parallel filtering, cross-drive merge, background searcher |
 | `src/quick_bar.rs` | The quick search bar: its window, its own searcher, launcher-style ranking of the hits |
 | `src/hotkey.rs` | Hotkey parsing; the background thread with the global hotkey and the tray icon |
@@ -333,6 +333,15 @@ Release builds use the Windows GUI subsystem (no console).
 The preview thread decodes images and text with libraries that end the process when an allocation
 fails, so it first asks for the most memory that can take (`memory::has_room`). Without it, the pane
 shows a message.
+
+The small allocations everywhere else, most of them in `egui` and the standard library, cannot
+report a failure either. The global allocator (`memory::Reserve`) therefore keeps 32 MB aside. When
+an allocation of up to 4 MiB fails, it frees that reserve and tries again, then every 100 ms for ten
+seconds, while the scan or search that used up the memory fails and frees its own; only then does
+the process end. Bigger allocations fail at once on other threads, as the code of the big tables
+handles that, but get the same treatment on the UI thread and while an image is decoded
+(`memory::patiently`). `App::logic` sets the reserve aside again once there is memory for it; until
+then the status bar shows "Low memory".
 
 ## Quick search and running in the background
 
