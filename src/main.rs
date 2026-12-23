@@ -27,8 +27,8 @@ fn main() -> eframe::Result {
     }
 
     // Closing the window keeps Anything running in the notification area, so starting the same
-    // executable again means "show me the window".
-    if hotkey::activate_running_instance() {
+    // executable again means "show me the window". Also when the first one is only just starting.
+    if hotkey::defer_to_running_instance() {
         return Ok(());
     }
 

@@ -316,8 +316,14 @@ the background thread) lives in `logic`, and these two parts work without the wi
   receives a hotkey may do that, but a window that is not shown yet cannot take keystrokes. The
   window class also identifies a running instance, which a second start asks to show its window
   before exiting. That request and Explorer's `TaskbarCreated` (which adds the icon again) are
-  allowed through the message filter, so both reach an elevated instance. Since any program can register that class name, a window only counts if its
-  process runs the same executable (`QueryFullProcessImageNameW`, compared without case).
+  allowed through the message filter, so both reach an elevated instance. Since any program can
+  register that class name, a window only counts if its process runs the same executable
+  (`QueryFullProcessImageNameW`, compared without case).
+  The window appears only once the instance has started up, so `main` first takes the mutex
+  `Local\Anything-<hash of the executable's path>` and keeps it until the process ends. While
+  another instance has it, a second start looks for the window for up to 3 seconds. If none
+  appears (quick search is off there), it starts normally; if the mutex is freed (that instance
+  was exiting), it takes over at once.
 - **Bar** (`quick_bar.rs`) — a *deferred* viewport, which renders on its own; an immediate one only
   renders inside its parent's pass, which does not run for a hidden window. Its state is therefore
   behind a mutex, and it has its own `Searcher`. The main window passes it each new index snapshot.

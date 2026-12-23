@@ -68,6 +68,9 @@ All notable changes to this project are documented here. The format follows
   could only be reached with the hotkey or by starting it again.
 - Quick search bar: it opens centered on a monitor with a different scale than the one it was last
   on. It was placed by its old size and then resized, so it appeared off center.
+- Starting Anything twice in quick succession on Windows (such as with a double click too many)
+  opens it once. The second start did not notice an instance that was still starting, so both
+  loaded every index, and only one of them got the hotkey.
 
 ### Security
 

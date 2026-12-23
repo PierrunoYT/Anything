@@ -163,11 +163,11 @@ pub enum Event {
 }
 
 #[cfg(windows)]
-pub use platform::{Background, activate_running_instance, finish_shutdown, focus_bar, hide_bar, show_bar};
+pub use platform::{Background, defer_to_running_instance, finish_shutdown, focus_bar, hide_bar, show_bar};
 
 /// Other platforms have no quick search: `start` fails, so the window just closes as usual.
 #[cfg(not(windows))]
-pub use stub::{Background, activate_running_instance, finish_shutdown, focus_bar, hide_bar, show_bar};
+pub use stub::{Background, defer_to_running_instance, finish_shutdown, focus_bar, hide_bar, show_bar};
 
 #[cfg(not(windows))]
 mod stub {
@@ -187,7 +187,7 @@ mod stub {
         pub fn set_hotkey(&self, _hotkey: Hotkey) {}
     }
 
-    pub fn activate_running_instance() -> bool {
+    pub fn defer_to_running_instance() -> bool {
         false
     }
 
@@ -209,16 +209,19 @@ mod platform {
     use crossbeam_channel::{Receiver, Sender, unbounded};
     use eframe::egui;
     use std::cell::{Cell, RefCell};
-    use std::hash::{BuildHasher, RandomState};
+    use std::hash::{BuildHasher, DefaultHasher, Hash, Hasher, RandomState};
     use std::io;
     use std::rc::Rc;
     use std::sync::{Arc, Condvar, Mutex};
-    use std::time::Duration;
-    use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_ACCESS_DENIED, GetLastError, HWND, LPARAM, LRESULT, RECT, WAIT_TIMEOUT, WPARAM,
+    };
     use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcessId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+        CreateMutexExW, GetCurrentProcessId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW, SYNCHRONIZATION_SYNCHRONIZE, WaitForSingleObject,
     };
     use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey};
@@ -252,6 +255,9 @@ mod platform {
     /// of `main` for the last one to remove the tray icon. A thread blocked on one of its windows
     /// would never finish.
     const SHUTDOWN_WAIT: Duration = Duration::from_secs(1);
+    /// How long a second start waits for the background window of an instance that is running but
+    /// has none: it may be just starting, or have quick search off and never get one.
+    const INSTANCE_WAIT: Duration = Duration::from_secs(3);
     const MENU_OPEN: usize = 1;
     const MENU_SEARCH: usize = 2;
     const MENU_EXIT: usize = 3;
@@ -601,7 +607,7 @@ mod platform {
 
     /// Creates the hidden window. It is an ordinary top-level window, not a message-only one,
     /// because only top-level windows hear that the taskbar was restarted and can be found by
-    /// `activate_running_instance`.
+    /// `activate_instance`.
     fn create_window() -> io::Result<HWND> {
         let class = wide(CLASS_NAME);
         // SAFETY: the class name is NUL-terminated and outlives both calls; a class that is
@@ -782,16 +788,73 @@ mod platform {
         ok.then(|| String::from_utf16_lossy(&path[..len as usize]))
     }
 
-    /// If Anything is already running in the background, asks it to show its window and returns
-    /// `true`. Otherwise a second start would quietly load every index a second time.
+    /// If Anything is already running, asks it to show its window and returns `true`. Otherwise a
+    /// second start would quietly load every index a second time.
+    ///
+    /// The window to ask exists only once the other instance has started up, so each instance
+    /// first takes a mutex that tells the next one to wait for that window. When none appears
+    /// (quick search is off there), this instance starts after all. An instance that is just
+    /// exiting frees the mutex, and this one takes over at once.
+    ///
+    /// For the main thread: it owns the mutex, which is free again when the thread ends.
+    pub fn defer_to_running_instance() -> bool {
+        // SAFETY: plain Win32 call.
+        let own_pid = unsafe { GetCurrentProcessId() };
+        // Paths compare without case, as the file system does: a shortcut and a command line
+        // may spell the same executable differently.
+        let Some(own_image) = process_image(own_pid).map(|image| image.to_lowercase()) else { return false };
+        let mutex = instance_mutex_name(&own_image);
+        let start = Instant::now();
+        loop {
+            if activate_instance(own_pid, &own_image) {
+                return true;
+            }
+            if take_instance_mutex(&mutex) || start.elapsed() >= INSTANCE_WAIT {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// The mutex of the instances running `image`, a lowercase path. Hashed, because the names of
+    /// kernel objects may not contain `\`. `Local\` is the user's session: an instance in another
+    /// one has its own window there.
+    fn instance_mutex_name(image: &str) -> String {
+        let mut hasher = DefaultHasher::new();
+        image.hash(&mut hasher);
+        format!(r"Local\Anything-{:016x}", hasher.finish())
+    }
+
+    /// Takes the mutex `name` for this thread until it ends; `false` if another instance has it.
+    fn take_instance_mutex(name: &str) -> bool {
+        let name = wide(name);
+        // SAFETY: `name` is NUL-terminated and outlives the call; default security. The handle is
+        // checked before use. When the mutex is taken it stays open, so that the mutex exists for
+        // as long as the process does; otherwise it is closed here.
+        unsafe {
+            // Only the right to wait, which an instance running as administrator grants others.
+            let mutex = CreateMutexExW(std::ptr::null(), name.as_ptr(), 0, SYNCHRONIZATION_SYNCHRONIZE);
+            if mutex.is_null() {
+                // Access denied: it exists, and belongs to an instance with more rights. After
+                // any other error there is no telling, and starting is better than refusing to.
+                return GetLastError() != ERROR_ACCESS_DENIED;
+            }
+            // An instance that ended without releasing it (they all do) leaves it abandoned, which
+            // hands it over just the same.
+            if WaitForSingleObject(mutex, 0) != WAIT_TIMEOUT {
+                return true;
+            }
+            CloseHandle(mutex);
+        }
+        false
+    }
+
+    /// Asks an instance of `own_image` (a lowercase path) that has its background window to show
+    /// the main window; `false` if there is none.
     ///
     /// The class name is no secret, so a window of that class only counts if it belongs to a
     /// process running this same executable; anything else would make every start exit at once.
-    pub fn activate_running_instance() -> bool {
-        // SAFETY: plain Win32 call.
-        let own_pid = unsafe { GetCurrentProcessId() };
-        let Some(own_image) = process_image(own_pid) else { return false };
-        let own_image = own_image.to_lowercase();
+    fn activate_instance(own_pid: u32, own_image: &str) -> bool {
         let class = wide(CLASS_NAME);
         let mut after: HWND = std::ptr::null_mut();
         loop {
@@ -806,8 +869,6 @@ mod platform {
             unsafe {
                 GetWindowThreadProcessId(hwnd, &mut pid);
             }
-            // Paths compare without case, as the file system does: a shortcut and a command line
-            // may spell the same executable differently.
             if pid != own_pid && process_image(pid).is_some_and(|image| image.to_lowercase() == own_image) {
                 // SAFETY: plain Win32 calls; they fail harmlessly if the window has gone meanwhile.
                 // We were just started by the user, so we may pass the foreground on.
@@ -822,7 +883,29 @@ mod platform {
 
     #[cfg(test)]
     mod tests {
-        use super::{centered, menu_anchor};
+        use super::{centered, instance_mutex_name, menu_anchor, take_instance_mutex};
+        use std::sync::mpsc;
+
+        /// Two quick starts both used to find no window and became two full instances. The second
+        /// now sees the first one's mutex from the start, and gets it when the first has ended.
+        #[test]
+        fn only_one_instance_holds_the_mutex() {
+            // Backslashes after the prefix are refused by Windows, and every start would go ahead.
+            let name = instance_mutex_name(&format!(r"c:\apps\test {}\anything.exe", std::process::id()));
+            let (taken_tx, taken) = mpsc::channel();
+            let (end, ended) = mpsc::channel::<()>();
+            let first_name = name.clone();
+            // The mutex belongs to a thread, which stands in for the first instance's process.
+            let first = std::thread::spawn(move || {
+                taken_tx.send(take_instance_mutex(&first_name)).unwrap();
+                let _ = ended.recv();
+            });
+            assert!(taken.recv().unwrap());
+            assert!(!take_instance_mutex(&name));
+            drop(end);
+            first.join().unwrap();
+            assert!(take_instance_mutex(&name));
+        }
 
         /// The width used to be taken as it was on the previous monitor, so the bar opened off
         /// center on a monitor with another scale.

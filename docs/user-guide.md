@@ -3,7 +3,8 @@
 Anything indexes every file and folder on your fixed drives and finds them as you type,
 like [Everything](https://www.voidtools.com/). Start `Anything.exe`; there are no command-line options (Anything starts its own NTFS
 helper with an internal one). When it is already running in the notification area, starting the
-same `Anything.exe` again shows its window; a copy elsewhere on disk starts on its own.
+same `Anything.exe` again shows its window; a copy elsewhere on disk starts on its own. With quick
+search off, a second start opens another window after about 3 seconds.
 
 ## On Linux
 
