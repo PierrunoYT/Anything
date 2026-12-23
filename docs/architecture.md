@@ -27,7 +27,10 @@ into two string arenas: original names and lowercased names). Entry 0 is the dri
 paths are rebuilt on demand by walking parent ids, so no path strings are stored. One function,
 `fold_case`, lowercases stored names, the names live updates look up, query text and the quick
 bar's ranking term, so they always agree; it writes every small sigma as `σ`, whatever its place
-in the word. Names are shown and paths opened in their original form.
+in the word, and composes characters (Unicode NFC), as names made on a Mac may hold `ü` as `u`
+and a combining `¨`. With Match case, original names outside ASCII are composed while they are
+compared; regular expressions see them unchanged. Names are shown and paths opened in their
+original form.
 
 Four sort orders (`by_name`, `by_path`, `by_size`, `by_date`) are precomputed with a parallel
 merge sort when the index is built, one after another so a build never runs more sort threads

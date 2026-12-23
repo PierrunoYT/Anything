@@ -16,13 +16,14 @@
 //! - `regex:^a.*z$`    regular expression on the name
 //! - `path:foo`        force a term to match the full path
 
-use crate::index::{Index, SortKey, VolumeIndex, fold_case, thread_count};
+use crate::index::{Index, SortKey, VolumeIndex, compose, fold_case, thread_count};
 use crate::util::{
     SEP, TICKS_PER_SEC, add_days, local_midnight, local_midnight_today, local_today, native_separators, now_filetime, parse_date,
 };
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use memchr::memmem;
 use regex::{Regex, RegexBuilder};
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
@@ -85,8 +86,8 @@ enum Test {
     /// Like `Text`, matched against the lowercased names or paths unless Match case is on.
     Wildcard { re: Regex, path: bool },
     Regex { re: Regex, path: bool },
-    /// Extensions, lowercased unless `case` (Match case), which compares them as written.
-    Ext { exts: Vec<String>, case: bool },
+    /// Extensions, lowercased unless Match case is on, which compares them as written.
+    Ext { exts: Vec<String> },
     Folder,
     File,
     Size(Cmp),
@@ -264,9 +265,9 @@ fn parse_term(term: Term, opts: SearchOptions, case: bool) -> Result<Vec<Test>, 
                     .split([';', ',', '|'])
                     .map(|e| e.trim().trim_start_matches('.'))
                     .filter(|e| !e.is_empty())
-                    .map(|e| if case { e.to_string() } else { fold_case(e).into_owned() })
+                    .map(|e| literal(e, case))
                     .collect();
-                return Ok(vec![Test::Ext { exts, case }]);
+                return Ok(vec![Test::Ext { exts }]);
             }
             "size" => return Ok(vec![Test::Size(parse_size_cmp(value.text)?)]),
             "dm" | "datemodified" | "modified" => return Ok(vec![Test::Modified(parse_date_cmp(value.text)?)]),
@@ -296,10 +297,10 @@ fn plain_test(term: Term, path: bool, case: bool) -> Result<Test, String> {
     Ok(Test::Text { finder: Box::new(memmem::Finder::new(needle.as_bytes()).into_owned()), path })
 }
 
-/// Query text as the names it is compared with are stored.
+/// Query text in the form of the names it is compared with (see [`Query::haystack`]).
 fn literal(text: &str, case: bool) -> String {
     let text = native_separators(text);
-    if case { text } else { fold_case(&text).into_owned() }
+    if case { compose(&text) } else { fold_case(&text) }.into_owned()
 }
 
 /// The regex for a wildcard term: `*` is any text, `?` one character, the rest is literal. It
@@ -538,21 +539,21 @@ impl Query {
         })
     }
 
-    /// The name or full path that text and wildcards are compared with.
-    fn haystack<'a>(&self, path: bool, v: &'a VolumeIndex, idx: u32, scratch: &'a mut Scratch) -> &'a str {
-        if path {
-            scratch.path(v, idx, !self.case)
-        } else if self.case {
-            v.name(idx)
-        } else {
-            v.lower_name(idx)
+    /// The name or full path that text, wildcards and extensions are compared with. Lowercase
+    /// names are stored composed; the original ones may not be.
+    fn haystack<'a>(&self, path: bool, v: &'a VolumeIndex, idx: u32, scratch: &'a mut Scratch) -> Cow<'a, str> {
+        match (path, self.case) {
+            (true, true) => compose(scratch.path(v, idx, false)),
+            (true, false) => Cow::Borrowed(scratch.path(v, idx, true)),
+            (false, true) => compose(v.name(idx)),
+            (false, false) => Cow::Borrowed(v.lower_name(idx)),
         }
     }
 
     fn test(&self, test: &Test, v: &VolumeIndex, idx: u32, scratch: &mut Scratch) -> bool {
         match test {
             Test::Text { finder, path } => finder.find(self.haystack(*path, v, idx, scratch).as_bytes()).is_some(),
-            Test::Wildcard { re, path } => re.is_match(self.haystack(*path, v, idx, scratch)),
+            Test::Wildcard { re, path } => re.is_match(&self.haystack(*path, v, idx, scratch)),
             Test::Regex { re, path } => {
                 if *path {
                     re.is_match(scratch.path(v, idx, false))
@@ -560,11 +561,11 @@ impl Query {
                     re.is_match(v.name(idx))
                 }
             }
-            Test::Ext { exts, case } => {
+            Test::Ext { exts } => {
                 if v.entry(idx).is_dir() {
                     return false;
                 }
-                let name = if *case { v.name(idx) } else { v.lower_name(idx) };
+                let name = self.haystack(false, v, idx, scratch);
                 match name.rfind('.') {
                     Some(dot) if dot > 0 => exts.iter().any(|e| *e == name[dot + 1..]),
                     _ => exts.iter().any(|e| e.is_empty()),
@@ -1297,6 +1298,33 @@ mod tests {
         assert_eq!(any("ext:οδος"), ["a.ΟΔΟΣ"]);
         let case = SearchOptions { match_case: true, ..Default::default() };
         assert_eq!(found(&files, "οδος", case), ["οδος"]);
+    }
+
+    /// A name made on a Mac can hold `ü` as `u` and a combining `¨`, which the typed `ü` missed.
+    /// The name shown and the path opened stay as they are on the disk.
+    #[test]
+    fn decomposed_names_match_composed_text_and_back() {
+        let files = ["U\u{308}bung.a\u{308}x", "übung 2.txt", "ubung.txt"];
+        let any = |text| found(&files, text, SearchOptions::default());
+        for text in ["übung", "ÜBUNG", "u\u{308}bung", "\"übung\"", "?bung* !ubung", "path:übung"] {
+            assert_eq!(any(text), files[..2], "{text}");
+        }
+        assert_eq!(any("ext:äx"), files[..1]);
+        let case = SearchOptions { match_case: true, ..Default::default() };
+        for text in ["Übung", "U\u{308}bung", "?bung.*x", "path:Übung", "ext:äx"] {
+            assert_eq!(found(&files, text, case), files[..1], "{text}");
+        }
+
+        let mut b = VolumeBuilder::new('C');
+        let dir = b.push("u\u{308}", 0, ATTR_DIRECTORY, 0, 0);
+        let file = b.push("e\u{301}.txt", dir, 0, 1, 1);
+        let index = Index::default().with_volume(Arc::new(b.finish(Source::Walk, Duration::ZERO)));
+        let q = Query::parse("ü/é", SearchOptions::default()).unwrap();
+        let hits = search(&index, &q, Sort::default(), &|| false).unwrap();
+        assert_eq!(hits, [Hit { vol: 0, idx: file }]);
+        let full = native("C:\\u\u{308}\\e\u{301}.txt");
+        assert_eq!(index.volume(0).full_path(file), full);
+        assert_eq!(find_row(&index, &hits, Sort::default(), index.volume(0).lower_name(file), &full), Some(0));
     }
 
     /// Quotes make only the text inside them literal. One quoted part used to make a whole term

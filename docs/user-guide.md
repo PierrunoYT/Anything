@@ -169,6 +169,9 @@ text, so `"!draft"` searches for `!draft`; `|`, `*` and `?` outside them keep th
 `"old copy"|"new copy"` or `*"my report"*.pdf`. In the values of `ext:`, `size:`, `dm:` and
 `regex:`, quotes only keep spaces: `regex:"^my .*\.pdf$"`.
 
+Accented letters match however the name stores them: a file from a Mac may hold `ü` as `u` and a
+separate `¨`, and typing `ü` finds it. Regular expressions see the name exactly as it is stored.
+
 ## Reading and editing files
 
 Select a file to preview it. Text files show their first 512 KB. Images (PNG, JPEG, GIF, BMP,

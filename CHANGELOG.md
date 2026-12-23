@@ -110,6 +110,9 @@ All notable changes to this project are documented here. The format follows
   text. After `path:`, quoted `|`, `*` and `?` are now literal text too.
 - Greek names ending in a sigma are found: `ΟΔΟΣ` and `οδος` find `ΟΔΟΣ.txt`, and `ΣΥΜΒΑΣ` finds
   `ΣΥΜΒΑΣΗ.pdf`. The final form `ς` and `σ` now count as the same letter unless Match case is on.
+- Files whose names store an accented letter as two characters, as names made on a Mac often do,
+  are found by typing the letter: `übung` missed such a file before. Names are still shown, and
+  files opened, exactly as they are on the disk.
 
 ### Security
 

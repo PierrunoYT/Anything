@@ -9,6 +9,7 @@ use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use unicode_normalization::{UnicodeNormalization, is_nfc};
 
 /// Live updates follow the drive's changes on Windows only.
 #[cfg(windows)]
@@ -404,14 +405,21 @@ fn by_name_order<'a>(entries: &[Entry], lower_of: &impl Fn(u32) -> &'a str, a: u
         .then(a.cmp(&b))
 }
 
+/// `text` with composed characters (Unicode NFC): `ü` rather than `u` and a combining `¨`. Names
+/// made on a Mac are often stored decomposed, while keyboards type composed characters.
+pub fn compose(text: &str) -> Cow<'_, str> {
+    if text.is_ascii() || is_nfc(text) { Cow::Borrowed(text) } else { Cow::Owned(text.nfc().collect()) }
+}
+
 /// The form of names and query text that is compared without case: lowercase, with `σ` for every
-/// lowercase sigma. (`str::to_lowercase` turns a `Σ` at the end of a word into `ς`, so whether it
-/// matched depended on what follows it in the name.) Names are stored in this form, so a change
-/// to it needs a new [`CACHE_MAGIC`] version.
+/// lowercase sigma, and composed (see [`compose`]). (`str::to_lowercase` turns a `Σ` at the end
+/// of a word into `ς`, so whether it matched depended on what follows it in the name.) Names are
+/// stored in this form, so a change to it needs a new [`CACHE_MAGIC`] version.
 pub fn fold_case(text: &str) -> Cow<'_, str> {
     if !text.is_ascii() {
         let lower = text.chars().flat_map(char::to_lowercase);
-        Cow::Owned(lower.map(|c| if c == 'ς' { 'σ' } else { c }).collect())
+        let lower: String = lower.map(|c| if c == 'ς' { 'σ' } else { c }).collect();
+        Cow::Owned(if is_nfc(&lower) { lower } else { lower.nfc().collect() })
     } else if text.bytes().any(|b| b.is_ascii_uppercase()) {
         Cow::Owned(text.to_ascii_lowercase())
     } else {
