@@ -170,8 +170,8 @@ text, so `"!draft"` searches for `!draft`.
 ## Reading and editing files
 
 Select a file to preview it. Text files show their first 512 KB. Images (PNG, JPEG, GIF, BMP,
-ICO, WebP) up to 64 MB and 16,384 pixels per side are shown scaled to fit; animations show their
-first frame.
+ICO, WebP) up to 64 MB and 16,384 pixels per side are shown scaled to fit, and photos the way up
+the camera recorded (EXIF orientation); animations show their first frame.
 
 - **✏ Edit** (or F4) turns the preview into an editor for files up to 1 MB that are UTF-8 text;
   open larger files in the external editor (Ctrl+E).

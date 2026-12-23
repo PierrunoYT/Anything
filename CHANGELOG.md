@@ -80,6 +80,8 @@ All notable changes to this project are documented here. The format follows
   program ever needs a newer one.
 - Windows: the installed app did not start on computers without the Visual C++ runtime
   (`VCRUNTIME140.dll` was not found). The release no longer needs it.
+- Preview: photos taken with a phone or camera held upright were shown lying on their side. The
+  preview now follows the orientation stored in the photo (EXIF).
 - macOS: saving a file on a network share (SMB) reported a failure although the text was written,
   and left a backup copy behind. Such saves now succeed.
 - macOS: selecting a file or folder that is only in the cloud (iCloud Drive and similar) downloaded

@@ -649,8 +649,10 @@ impl SaveJob {
 }
 
 /// Reads and decodes an image within byte, size and memory budgets. Only the first frame of an
-/// animation is decoded, and the result is scaled down to [`IMAGE_PREVIEW_SIDE`].
+/// animation is decoded, and the result is scaled down to [`IMAGE_PREVIEW_SIDE`] and turned the
+/// way its EXIF orientation says (phones store photos sideways and note how they were held).
 fn load_image(path: &Path) -> Result<egui::ColorImage, String> {
+    use image::ImageDecoder;
     let file = fs::File::open(path).map_err(|e| e.to_string())?;
     let mut bytes = Vec::new();
     (&file).take(IMAGE_MAX_BYTES + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
@@ -662,11 +664,19 @@ fn load_image(path: &Path) -> Result<egui::ColorImage, String> {
     limits.max_image_width = Some(IMAGE_MAX_SIDE);
     limits.max_image_height = Some(IMAGE_MAX_SIDE);
     limits.max_alloc = Some(IMAGE_MAX_ALLOC);
-    reader.limits(limits);
-    let mut image = reader.decode().map_err(|e| e.to_string())?;
+    reader.limits(limits.clone());
+    let mut decoder = reader.into_decoder().map_err(|e| e.to_string())?;
+    // `ImageReader::decode` counts the decoded image against the limit; `into_decoder` does not.
+    limits.reserve(decoder.total_bytes()).map_err(|e| e.to_string())?;
+    decoder.set_limits(limits).map_err(|e| e.to_string())?;
+    // Unreadable metadata is no reason not to show the image.
+    let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut image = image::DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
     if image.width().max(image.height()) > IMAGE_PREVIEW_SIDE {
         image = image.thumbnail(IMAGE_PREVIEW_SIDE, IMAGE_PREVIEW_SIDE);
     }
+    // After scaling down: turning by 90° makes a copy.
+    image.apply_orientation(orientation);
     let rgba = image.into_rgba8();
     let size = [rgba.width() as usize, rgba.height() as usize];
     Ok(egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
@@ -1375,6 +1385,42 @@ mod tests {
             Content::Image(ImagePreview { pixels: Some(pixels), .. }) => assert_eq!(pixels.resolution(), [2048, 512]),
             _ => panic!("expected a decoded image"),
         }
+        fs::remove_file(path).unwrap();
+    }
+
+    /// Photos taken with the phone held upright were shown lying on their side: the camera
+    /// stores them sideways and notes the rotation in the EXIF data.
+    #[test]
+    fn photos_are_turned_as_their_exif_orientation_says() {
+        use image::ImageEncoder;
+        // White on the left, black on the right; orientation 6 is "turn 90° clockwise to show".
+        let photo = image::RgbImage::from_fn(64, 32, |x, _| image::Rgb([if x < 32 { 255 } else { 0 }; 3]));
+        let exif = b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0".to_vec();
+        let mut bytes = Vec::new();
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new(&mut bytes);
+        encoder.set_exif_metadata(exif).unwrap();
+        encoder.write_image(&photo, 64, 32, image::ExtendedColorType::Rgb8).unwrap();
+        let path = temp("exif-orientation.jpg", &bytes);
+
+        let pixels = load_image(&path).unwrap();
+        assert_eq!(pixels.resolution(), [32, 64]);
+        assert!(pixels[(16, 4)].r() > 200, "the left side of the stored image is on top");
+        assert!(pixels[(16, 60)].r() < 50);
+        fs::remove_file(path).unwrap();
+    }
+
+    /// A small file can claim dimensions within the side limit whose pixels need far more memory
+    /// than the budget: refused before anything of that size is allocated.
+    #[test]
+    fn images_over_the_memory_budget_are_not_decoded() {
+        let mut bmp = Vec::new();
+        image::RgbImage::new(1, 1).write_to(&mut io::Cursor::new(&mut bmp), image::ImageFormat::Bmp).unwrap();
+        // Width and height in the BMP header: 16,000 × 16,000 pixels, 768 MB as RGB.
+        bmp[18..22].copy_from_slice(&16_000u32.to_le_bytes());
+        bmp[22..26].copy_from_slice(&16_000u32.to_le_bytes());
+        let path = temp("over-budget.bmp", &bmp);
+        let error = load_image(&path).unwrap_err();
+        assert!(error.contains("Memory limit"), "{error}");
         fs::remove_file(path).unwrap();
     }
 
