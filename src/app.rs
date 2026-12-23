@@ -289,6 +289,8 @@ pub struct AnythingApp {
     selected: Option<Hit>,
     selected_row: Option<usize>,
     selected_item: Option<Item>,
+    /// The selected item left the results of the query it was selected in (deleted, renamed).
+    selection_lost: bool,
     /// The result clicked last: a double-click opens it only if both clicks were on it.
     last_clicked: Option<Item>,
     /// What the context menu, if one is open, was opened on.
@@ -362,6 +364,16 @@ pub struct AnythingApp {
 
 impl AnythingApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let mut app = Self::with_drives(cc, fixed_drives());
+        // The hotkey and tray icon exist on Windows only.
+        if app.quick_search && cfg!(windows) {
+            app.start_background(&cc.egui_ctx);
+        }
+        app
+    }
+
+    /// The app with the stored settings, indexing those of `drives` that are not left out.
+    fn with_drives(cc: &eframe::CreationContext<'_>, drives: Vec<Drive>) -> Self {
         let get = |key: &str| cc.storage.and_then(|s| s.get_string(key));
         let editor = chosen_editor(get(KEY_EDITOR), get(KEY_EDITOR_IN_USE)).unwrap_or_else(actions::default_editor);
         let excluded: BTreeSet<char> = get(KEY_EXCLUDED).unwrap_or_default().chars().filter(|&c| is_volume_id(c)).collect();
@@ -383,7 +395,6 @@ impl AnythingApp {
         let ctx = cc.egui_ctx.clone();
         let preview_loader = PreviewLoader::new(move || ctx.request_repaint());
 
-        let drives = fixed_drives();
         let included: Vec<Drive> = drives.iter().filter(|d| !excluded.contains(&d.letter)).cloned().collect();
         indexer.start(included, Duration::from_secs(max_age_minutes * 60), false);
 
@@ -402,7 +413,7 @@ impl AnythingApp {
         )));
 
         let nothing_searched = Searched { query: String::new(), options, sort };
-        let mut app = AnythingApp {
+        AnythingApp {
             indexer,
             searcher,
             drives,
@@ -424,6 +435,7 @@ impl AnythingApp {
             selected: None,
             selected_row: None,
             selected_item: None,
+            selection_lost: false,
             last_clicked: None,
             row_menu: None,
             scroll_to_selected: false,
@@ -466,12 +478,7 @@ impl AnythingApp {
             egui_ctx: cc.egui_ctx.clone(),
             editor_session: 0,
             save_shortcut: false,
-        };
-        // The hotkey and tray icon exist on Windows only.
-        if app.quick_search && cfg!(windows) {
-            app.start_background(&cc.egui_ctx);
         }
-        app
     }
 
     // ── Quick search and the background window ──
@@ -723,8 +730,12 @@ impl AnythingApp {
             self.search_time = res.elapsed;
             self.hits = res.hits;
             self.shown = res.index;
+            let same_query = self.answered.query == self.submitted.query && self.answered.options == self.submitted.options;
             self.answered = self.submitted.clone();
+            let had_selection = self.selected_item.is_some();
             self.restore_selection(res.sort);
+            // A new query starts without a selection if its results do not have the item.
+            self.selection_lost = same_query && (self.selection_lost || had_selection && self.selected_item.is_none());
         }
 
         if let Some(preview) = self.preview_loader.poll()
@@ -800,6 +811,7 @@ impl AnythingApp {
         self.selected = Some(hit);
         self.selected_row = Some(row);
         self.selected_item = Some(Item::of(&self.shown, hit));
+        self.selection_lost = false;
         self.scroll_to_selected = true;
         self.load_preview();
     }
@@ -1233,8 +1245,15 @@ impl AnythingApp {
         if !self.rows_answer_query() {
             return;
         }
-        if self.selected.is_none() && !self.hits.is_empty() && matches!(a, RowAction::Open) {
-            self.request_select(0);
+        if self.selected.is_none() {
+            // The user meant the item that was selected, not whatever is first now.
+            if self.selection_lost {
+                self.set_status("The selected item is no longer in the results");
+                return;
+            }
+            if !self.hits.is_empty() && matches!(a, RowAction::Open) {
+                self.request_select(0);
+            }
         }
         self.run_action(a, ctx);
     }
@@ -2271,6 +2290,67 @@ mod tests {
         let index = replace_drive(&mut drives, &index, drive('C', 2));
         assert_eq!(drives, [drive('C', 2), drive('D', 5)]);
         assert_eq!(index.volumes.iter().map(|v| v.letter).collect::<Vec<_>>(), ['D']);
+    }
+
+    /// The app without drives, showing the results of `query` on an index with these files in `C:\`.
+    fn app_showing(files: &[&str], query: &str) -> AnythingApp {
+        let mut app = AnythingApp::with_drives(&eframe::CreationContext::_new_kittest(egui::Context::default()), Vec::new());
+        app.query = query.into();
+        update_index(&mut app, files);
+        app
+    }
+
+    /// An index with only these files arrives, and the search has run on it.
+    fn update_index(app: &mut AnythingApp, files: &[&str]) {
+        let mut b = crate::index::VolumeBuilder::new('C');
+        for (size, name) in files.iter().enumerate() {
+            b.push(name, 0, 0, size as u64, 0);
+        }
+        app.index = Index::default().with_volume(Arc::new(b.finish(Source::Walk, Duration::ZERO)));
+        search(app);
+    }
+
+    fn search(app: &mut AnythingApp) {
+        app.submit_search();
+        let start = Instant::now();
+        while app.needs_search || app.searching {
+            app.poll();
+            assert!(start.elapsed() < Duration::from_secs(10), "the search never answered");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn selected_name(app: &AnythingApp) -> Option<&str> {
+        app.selected.map(|hit| app.shown.volume(hit.vol).name(hit.idx))
+    }
+
+    /// Enter just after a live update had removed the selected file opened the first result.
+    #[test]
+    fn a_key_for_an_item_that_has_just_gone_does_nothing() {
+        let ctx = egui::Context::default();
+        let mut app = app_showing(&["a1.txt", "a2.txt", "a3.txt"], "a");
+        app.request_select(1);
+        update_index(&mut app, &["a0.txt", "a1.txt", "a2.txt", "a3.txt"]);
+        assert_eq!((app.selected_row, selected_name(&app)), (Some(2), Some("a2.txt")));
+
+        update_index(&mut app, &["a1.txt", "a3.txt"]);
+        assert_eq!(app.selected_row, None);
+        // Later updates do not forget it.
+        update_index(&mut app, &["a1.txt", "a3.txt", "a4.txt"]);
+        app.run_key_action(RowAction::Open, &ctx);
+        assert_eq!(app.selected_row, None);
+        assert!(app.status.is_some());
+    }
+
+    /// Typing something else starts over: Enter opens the first result, wherever the selection was.
+    #[test]
+    fn a_selection_left_behind_by_a_new_query_is_not_missed() {
+        let mut app = app_showing(&["a1.txt", "b1.txt"], "a");
+        app.request_select(0);
+        app.query = "b".into();
+        search(&mut app);
+        assert_eq!(app.selected_row, None);
+        assert!(!app.selection_lost);
     }
 
     /// F5 compared only the letters, so the old disk's files stayed in the results and its status

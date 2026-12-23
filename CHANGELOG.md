@@ -142,6 +142,9 @@ All notable changes to this project are documented here. The format follows
   In the main window and in quick search, the keys that work on their own (`F1`, `F2`, `F4`,
   `F5`, `Esc`, `Tab`, `Enter`, the arrows and `PgUp`/`PgDn`) no longer react while `Alt` is held.
   `Alt+Enter` still shows the properties.
+- `Enter` opened the first result when the selected file had just been deleted, renamed or moved.
+  It now opens nothing and says that the item is no longer in the results; select another one or
+  change the query to go on.
 
 ### Security
 
