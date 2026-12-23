@@ -220,6 +220,7 @@ mod platform {
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcessId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
     };
+    use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey};
     use windows_sys::Win32::UI::Shell::{
         NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_SETVERSION, NIN_SELECT, NINF_KEY, NOTIFYICON_VERSION_4,
@@ -432,6 +433,14 @@ mod platform {
         true
     }
 
+    /// The left edge that centers a window of `width` pixels on the `left` to `right` edge of a
+    /// monitor. `width` is measured at `window_dpi`; on a monitor with another scale the window
+    /// is resized to keep its logical size.
+    fn centered(left: i32, right: i32, width: i32, window_dpi: u32, monitor_dpi: u32) -> i32 {
+        let width = i64::from(width) * i64::from(monitor_dpi) / i64::from(window_dpi.max(1));
+        left + (right - left - width as i32) / 2
+    }
+
     /// Centers the bar near the top of the monitor the user is working on.
     ///
     /// # Safety
@@ -447,10 +456,19 @@ mod platform {
                 return;
             }
             let work = info.rcWork;
-            let x = work.left + ((work.right - work.left) - (rect.right - rect.left)) / 2;
+            let window_dpi = GetDpiForWindow(bar);
+            let (mut monitor_dpi, mut dpi_y) = (window_dpi, 0);
+            GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut monitor_dpi, &mut dpi_y);
+            let x = centered(work.left, work.right, rect.right - rect.left, window_dpi, monitor_dpi);
             let y = work.top + (work.bottom - work.top) / 5;
             let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
             SetWindowPos(bar, std::ptr::null_mut(), x, y, 0, 0, flags);
+            // Arriving on a monitor with another scale sends the bar WM_DPICHANGED, and winit
+            // resizes it and puts it where that message suggests. Queued behind that, this puts
+            // the resized bar where it belongs.
+            if monitor_dpi != window_dpi {
+                SetWindowPos(bar, std::ptr::null_mut(), x, y, 0, 0, flags);
+            }
         }
     }
 
@@ -804,7 +822,18 @@ mod platform {
 
     #[cfg(test)]
     mod tests {
-        use super::menu_anchor;
+        use super::{centered, menu_anchor};
+
+        /// The width used to be taken as it was on the previous monitor, so the bar opened off
+        /// center on a monitor with another scale.
+        #[test]
+        fn the_bar_is_centered_at_the_scale_of_its_monitor() {
+            assert_eq!(centered(0, 1920, 640, 96, 96), 640);
+            // From a 100% monitor to a 4K one at 150% right of it: 640 pixels become 960.
+            assert_eq!(centered(1920, 5760, 640, 96, 144), 1920 + (3840 - 960) / 2);
+            // And back, to one left of the primary monitor.
+            assert_eq!(centered(-1920, 0, 960, 144, 96), -1280);
+        }
 
         #[test]
         fn the_menu_anchor_reads_signed_coordinates() {

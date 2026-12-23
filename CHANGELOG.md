@@ -66,6 +66,8 @@ All notable changes to this project are documented here. The format follows
 - When Anything runs as administrator, its notification area icon comes back after Explorer
   restarts. Windows withheld Explorer's announcement, so the icon was gone and a hidden Anything
   could only be reached with the hotkey or by starting it again.
+- Quick search bar: it opens centered on a monitor with a different scale than the one it was last
+  on. It was placed by its old size and then resized, so it appeared off center.
 
 ### Security
 
