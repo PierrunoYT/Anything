@@ -785,13 +785,21 @@ fn write_in_place(file: &mut fs::File, new: &[u8], backup_dir: &Path) -> io::Res
 
 /// Streams `source` to a new `{pid}-{n}.bak` in `dir`. The name never includes the original's:
 /// a name near the 255-character limit would make it too long, and on Windows a trailing dot or
-/// space would be stripped from it.
+/// space would be stripped from it. On Linux and macOS only this user can read the copy, since
+/// the original may be just as private.
 fn write_backup(dir: &Path, source: &mut impl Read) -> io::Result<PathBuf> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     crate::index::ensure_own_dir(dir)?;
+    let mut options = fs::File::options();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
     loop {
         let path = dir.join(format!("{}-{}.bak", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
-        let mut file = match fs::File::options().write(true).create_new(true).open(&path) {
+        let mut file = match options.open(&path) {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
@@ -1244,6 +1252,20 @@ mod tests {
         assert!(err.to_string().contains(&backups[0].display().to_string()), "{err}");
         assert_eq!(fs::read(&backups[0]).unwrap(), b"original");
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Other users could read the backup of a private file, during a save or after a failed one.
+    #[cfg(unix)]
+    #[test]
+    fn backups_are_readable_by_their_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("anything-backup-private-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let backup = write_backup(&dir, &mut &b"secret"[..]).unwrap();
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let modes = (mode(&dir), mode(&backup));
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(modes, (0o700, 0o600));
     }
 
     #[test]

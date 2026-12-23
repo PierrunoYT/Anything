@@ -111,6 +111,9 @@ All notable changes to this project are documented here. The format follows
   `Anything.exe`, which Fast NTFS indexing then started with administrator rights. Existing
   per-user installs are updated in place, as before: to use Fast NTFS indexing safely, uninstall
   Anything and install it again for all users.
+- Linux and macOS: other users of the computer could read the backup copy Anything makes of a file
+  while saving it, even when the file itself was private. New backup copies and Anything's own
+  new folders are now accessible to your user only.
 
 ## [0.1.0] - 2026-12-20
 

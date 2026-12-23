@@ -195,7 +195,8 @@ first frame.
 - Saving writes into the existing file, so its permissions, attributes and hard links are kept.
   A copy of the original is kept in `%LOCALAPPDATA%\Anything\backup` until the write finishes;
   if a save fails and the original cannot be restored, the error names that copy. Copies older
-  than 7 days are deleted when Anything starts, so recover one before then.
+  than 7 days are deleted when Anything starts, so recover one before then. On Linux and macOS the
+  copies are in `backup` next to the `index` folder, and only your user can read them.
 - Saving fails with "being used by another process" while another program has the file open
   for writing.
 - Switching to another result or closing the window with unsaved changes asks whether to save.

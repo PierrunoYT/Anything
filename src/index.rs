@@ -723,7 +723,7 @@ fn check_own_dir_in(dir: &Path, base: &Path, create: bool) -> io::Result<()> {
     for d in chain.into_iter().rev() {
         let meta = match fs::symlink_metadata(d) {
             Err(e) if e.kind() == io::ErrorKind::NotFound && create => {
-                if let Err(e) = fs::create_dir(d)
+                if let Err(e) = create_private_dir(d)
                     && e.kind() != io::ErrorKind::AlreadyExists
                 {
                     return Err(e);
@@ -744,6 +744,21 @@ fn check_own_dir_in(dir: &Path, base: &Path, create: bool) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Creates one of Anything's folders. On Linux and macOS only this user may enter it: it holds
+/// copies of edited files and the names of every file. (On Windows it inherits the access of
+/// `%LOCALAPPDATA%`, which is private already.)
+fn create_private_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir(dir)
+    }
 }
 
 fn is_reparse_point(meta: &fs::Metadata) -> bool {
