@@ -222,7 +222,7 @@ mod platform {
     };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey};
     use windows_sys::Win32::UI::Shell::{
-        NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_SETVERSION, NIN_SELECT, NINF_KEY, NOTIFYICON_VERSION_4,
+        NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_SETVERSION, NIN_SELECT, NINF_KEY, NOTIFYICON_VERSION_4,
         NOTIFYICONDATAW, Shell_NotifyIconW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -466,7 +466,8 @@ mod platform {
 
     fn add_tray_icon(hwnd: HWND) {
         let mut data = tray_data(hwnd);
-        data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        // Version 4 icons (below) show the standard tooltip only with NIF_SHOWTIP.
+        data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
         data.uCallbackMessage = WM_TRAY;
         data.hIcon = small_icon();
         for (slot, unit) in data.szTip.iter_mut().zip("Anything".encode_utf16()) {
