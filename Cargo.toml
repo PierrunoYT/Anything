@@ -1,6 +1,6 @@
 [package]
 name = "anything"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Instant file search for Windows, Linux and macOS: an Everything-style desktop app, with NTFS MFT indexing on Windows"
 keywords = ["file-search", "desktop-app", "everything", "ntfs", "egui"]

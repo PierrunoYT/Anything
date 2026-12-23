@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-23
+
 ### Added
 
 - Live index updates on Windows. Anything follows each drive's changes with
@@ -860,5 +862,6 @@ All notable changes to this project are documented here. The format follows
   saved to the cache) and lock the real helper out. Anything now checks that the connected
   process is the helper it started, disconnects anyone else and keeps waiting for the helper.
 
-[Unreleased]: https://github.com/PierrunoYT/Anything/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/PierrunoYT/Anything/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/PierrunoYT/Anything/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/PierrunoYT/Anything/releases/tag/v0.1.0
