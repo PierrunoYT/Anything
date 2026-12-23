@@ -96,8 +96,9 @@ On start, each drive's index is loaded from the cache in `%LOCALAPPDATA%\Anythin
 so the window is searchable in about a second. A drive is then re-indexed in the background when
 its cache is older than the configured age (default 60 minutes); **File → Re-index all drives**
 (F5) forces it. Results stay searchable while re-indexing runs. F5 also looks for drives again:
-a drive attached since Anything started is added, and one that is gone is removed. A cache is
-only used for the disk it was built from, not for another disk that now has the same letter.
+a drive attached since Anything started is added, and one that is gone, or whose letter another
+disk has now, is removed from the results. A cache is only used for the disk it was built from,
+not for another disk that now has the same letter.
 
 | Mode | When | Speed |
 | --- | --- | --- |

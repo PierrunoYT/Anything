@@ -131,6 +131,10 @@ All notable changes to this project are documented here. The format follows
   run, because the default editor was saved as if it had been chosen. Only an editor set in
   Settings is saved now. An editor taken from one of these variables by 0.1.0 still counts as
   chosen; clear the field in Settings to follow the variables again.
+- When another disk had taken a drive's letter, F5 kept the old disk's files in the results until
+  the new one was indexed, or for good if that failed, and including the drive again in Settings
+  indexed it as the old disk. The old disk's files now go at once, and the new disk is indexed as
+  a new drive.
 
 ### Security
 

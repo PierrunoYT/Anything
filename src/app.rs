@@ -653,6 +653,13 @@ impl AnythingApp {
         self.drives.iter().filter(|d| !self.excluded.contains(&d.letter)).cloned().collect()
     }
 
+    /// The included drives that have no index and no job making one: just included, attached or
+    /// swapped for another disk.
+    fn unindexed_drives(&self) -> Vec<Drive> {
+        let status = self.indexer.status.lock().unwrap_or_else(|e| e.into_inner());
+        self.included_drives().into_iter().filter(|d| !status.contains_key(&d.letter)).collect()
+    }
+
     // ── Background results ──
 
     fn poll(&mut self) {
@@ -922,8 +929,15 @@ impl AnythingApp {
     /// Re-indexes every included drive, after looking for drives again: one attached since
     /// startup is added, and one that is gone is dropped from the index and the drive list.
     fn rescan(&mut self) {
-        let drives = fixed_drives();
-        let gone: Vec<char> = self.drives.iter().map(|d| d.letter).filter(|&l| !drives.iter().any(|d| d.letter == l)).collect();
+        self.find_drives();
+        self.indexer.start(self.included_drives(), self.max_age(), true);
+        self.set_status("Re-indexing all drives…");
+    }
+
+    /// Looks for drives again, and drops the index and status of those that are gone or that are
+    /// another disk now.
+    fn find_drives(&mut self) {
+        let (drives, gone) = refresh_drives(&self.drives, fixed_drives());
         for &letter in &gone {
             self.indexer.remove(letter);
             self.index = self.index.without_volume(letter);
@@ -933,8 +947,6 @@ impl AnythingApp {
             self.publish_index();
             self.submit_search();
         }
-        self.indexer.start(self.included_drives(), self.max_age(), true);
-        self.set_status("Re-indexing all drives…");
     }
 
     /// Starts the elevated NTFS helper (UAC prompt) on a background thread. The window keeps
@@ -1842,9 +1854,10 @@ impl AnythingApp {
         for (letter, on) in changed_drives {
             if on {
                 self.excluded.remove(&letter);
-                if let Some(d) = self.drives.iter().find(|d| d.letter == letter).cloned() {
-                    self.indexer.start(vec![d], self.max_age(), false);
-                }
+                // Nothing followed the drive while it was left out: it can be another disk now.
+                self.find_drives();
+                let unindexed = self.unindexed_drives();
+                self.indexer.start(unindexed, self.max_age(), false);
             } else {
                 self.excluded.insert(letter);
                 self.indexer.remove(letter);
@@ -2002,6 +2015,26 @@ fn replace_drive(drives: &mut [Drive], index: &Index, drive: Drive) -> Index {
         *d = drive;
     }
     index.without_volume(letter)
+}
+
+/// The drives there are now, given those known before and those just found, and the letters of
+/// the known ones that are gone. A letter that belongs to another disk now is one of these too,
+/// so that nothing of the old disk is kept for the new one. A drive whose volume could not be
+/// read just now stays as it was known.
+fn refresh_drives(known: &[Drive], found: Vec<Drive>) -> (Vec<Drive>, Vec<char>) {
+    let mut gone: Vec<char> = known.iter().map(|d| d.letter).filter(|&l| !found.iter().any(|d| d.letter == l)).collect();
+    let drives = found
+        .into_iter()
+        .map(|drive| match known.iter().find(|k| k.letter == drive.letter) {
+            Some(k) if k.volume_id != 0 && drive.volume_id == 0 => k.clone(),
+            Some(k) if k.volume_id != 0 && k.volume_id != drive.volume_id => {
+                gone.push(drive.letter);
+                drive
+            }
+            _ => drive,
+        })
+        .collect();
+    (drives, gone)
 }
 
 fn drive_chip(ui: &mut egui::Ui, s: &crate::indexer::VolumeStatus) {
@@ -2211,6 +2244,27 @@ mod tests {
         let index = replace_drive(&mut drives, &index, drive('C', 2));
         assert_eq!(drives, [drive('C', 2), drive('D', 5)]);
         assert_eq!(index.volumes.iter().map(|v| v.letter).collect::<Vec<_>>(), ['D']);
+    }
+
+    /// F5 compared only the letters, so the old disk's files stayed in the results and its status
+    /// passed for the new disk's.
+    #[test]
+    fn a_swapped_disk_is_gone_and_new() {
+        let drive = |letter, volume_id| Drive { letter, filesystem: "NTFS".into(), label: String::new(), volume_id };
+        let known = [drive('C', 1), drive('D', 5), drive('E', 6), drive('F', 0)];
+        // C is the same, D another disk, E gone, F readable for the first time and G attached.
+        let found = vec![drive('C', 1), drive('D', 7), drive('F', 8), drive('G', 9)];
+        let (drives, gone) = refresh_drives(&known, found.clone());
+        assert_eq!(drives, found);
+        assert_eq!(gone, ['E', 'D']);
+    }
+
+    /// Forgetting the disk's serial would hide that another disk takes its place later.
+    #[test]
+    fn a_disk_that_cannot_be_read_for_now_stays_known() {
+        let known = [Drive { letter: 'D', filesystem: "NTFS".into(), label: "Data".into(), volume_id: 5 }];
+        let unread = Drive { letter: 'D', filesystem: String::new(), label: String::new(), volume_id: 0 };
+        assert_eq!(refresh_drives(&known, vec![unread]), (known.to_vec(), vec![]));
     }
 
     /// A live update that moved the rows used to make the open context menu act on the item that
