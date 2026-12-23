@@ -1,7 +1,8 @@
 //! Fallback indexer: a parallel directory walk (works without administrator rights).
 
-use crate::index::{ATTR_DIRECTORY, ATTR_REPARSE_POINT, NONE, Source, VolumeBuilder, VolumeIndex, thread_count};
+use crate::index::{ATTR_DIRECTORY, ATTR_REPARSE_POINT, NONE, Source, VolumeBuilder, VolumeIndex, thread_count, valid_name};
 use crossbeam_channel::{RecvTimeoutError, Sender, bounded, unbounded};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -164,6 +165,14 @@ pub fn walk_volume(
     Ok(builder.finish(Source::Walk, start.elapsed()))
 }
 
+/// `name` as the index can store it, or `None` when it cannot be stored exactly or is not one path
+/// component. NTFS itself allows names such as `..\x`, `C:\` or `\\host\share` (other systems
+/// write them): joined to the folder's path they lead back up, to another drive or to a server, so
+/// entering such a folder could scan for ever, or anything.
+fn usable_name(name: &OsStr) -> Option<&str> {
+    name.to_str().filter(|n| valid_name(n))
+}
+
 /// Lists one folder, streaming its entries to the collector in batches of at most [`BATCH`] and
 /// queueing its subfolders. Stops part-way when the walk is cancelled.
 fn read_one_dir(
@@ -193,13 +202,15 @@ fn read_one_dir(
         // folder with such a name is not entered because its children's paths would be wrong.
         // `?` cannot name a real file on Windows. Elsewhere it can, so a name that is not UTF-8
         // is left out entirely: as `?` its actions would reach another file of that name.
+        // A name that is not one path component is treated the same (see `usable_name`).
         let file_name = entry.file_name();
-        let lossy = file_name.to_str().is_none();
+        let usable = usable_name(&file_name);
+        let lossy = usable.is_none();
         if lossy && cfg!(not(windows)) {
             shared.skipped.fetch_add(1, Ordering::Relaxed);
             continue;
         }
-        let name = if lossy { "?".to_owned() } else { file_name.to_string_lossy().into_owned() };
+        let name = usable.unwrap_or("?").to_owned();
         // On Windows this metadata comes from the directory listing itself (no extra syscall).
         let Ok(meta) = entry.metadata() else {
             shared.skipped.fetch_add(1, Ordering::Relaxed);
@@ -287,6 +298,16 @@ fn links_to_folder(_: &std::fs::Metadata, _: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Such names exist on NTFS drives other systems wrote to; none may be joined to a path.
+    #[cfg(windows)]
+    #[test]
+    fn names_that_lead_elsewhere_are_not_entered() {
+        for name in [r"..\x", r"\\host\share", r"C:\", r"a\b", "a/b", "file:stream", ".."] {
+            assert_eq!(usable_name(OsStr::new(name)), None, "{name}");
+        }
+        assert_eq!(usable_name(OsStr::new("..x")), Some("..x"));
+    }
 
     #[test]
     fn walks_a_directory_tree() {

@@ -37,6 +37,12 @@ All notable changes to this project are documented here. The format follows
   overwrote, renamed or removed the `Makefile` next to it in the index. Such items are now told
   apart.
 
+### Security
+
+- A folder scan on Windows entered folders with names such as `..\x`, `C:\` or `\\host\share`,
+  which a prepared NTFS drive can hold: it could run for ever, list another drive or connect to
+  a server. Such folders are now listed as `?`, counted as skipped and not entered.
+
 ## [0.1.0] - 2026-12-20
 
 ### Added
