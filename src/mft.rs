@@ -151,7 +151,7 @@ pub fn read_volume(
     let mut read = |offset: u64, buf: &mut [u8]| read_exact_at(&volume, buf, offset);
     read_records(&runs, cluster, record_size, &mut table, progress, total, cancel, &mut read)?;
 
-    build(letter, &table, start)
+    build(letter, table, start)
 }
 
 #[cfg(not(windows))]
@@ -779,13 +779,15 @@ fn runs_cover_records(runs: &[(Option<u64>, u64)], cluster: u64, record_size: u6
 }
 
 /// Keeps records reachable from the root through valid parents and turns them into an index.
-fn build(letter: char, table: &Table, start: Instant) -> anyhow::Result<VolumeIndex> {
+/// Takes the table to free it before the index is sorted: together they would need the memory
+/// for every name and record twice.
+fn build(letter: char, table: Table, start: Instant) -> anyhow::Result<VolumeIndex> {
     const UNKNOWN: u8 = 0;
     const VALID: u8 = 1;
     const INVALID: u8 = 2;
     const VISITING: u8 = 3;
 
-    let Table { recs, names, links, .. } = table;
+    let Table { recs, names, links, .. } = &table;
     let n = recs.len();
     // Every record is reached through the root. If it was not read (a torn read of the live
     // volume), no parent reference matches its sequence number and the index would be empty
@@ -825,6 +827,7 @@ fn build(letter: char, table: &Table, start: Instant) -> anyhow::Result<VolumeIn
             next += 1;
         }
     }
+    drop(state);
 
     // POSIX-namespace names may hold characters Win32 paths cannot; keep the path structure
     // intact (and the saved cache loadable) by substituting them (FC-17).
@@ -838,7 +841,8 @@ fn build(letter: char, table: &Table, start: Instant) -> anyhow::Result<VolumeIn
     };
 
     let mut builder = VolumeBuilder::new(letter);
-    builder.reserve(next as usize + links.len());
+    // All names read, those of dropped records too: at most a little more than needed.
+    builder.reserve(next as usize + links.len(), names.len()).map_err(|_| out_of_memory())?;
     for i in 0..n {
         if ids[i] == NONE || i == ROOT_RECORD {
             continue;
@@ -858,6 +862,8 @@ fn build(letter: char, table: &Table, start: Instant) -> anyhow::Result<VolumeIn
         builder.push(name_at(l.name_off, l.name_len), parent_id, attrs_of(r), r.size, r.mtime);
     }
     builder.check_capacity()?;
+    drop(ids);
+    drop(table);
     Ok(builder.finish(Source::Mft, start.elapsed()))
 }
 
@@ -1208,7 +1214,7 @@ mod tests {
         )
         .unwrap();
 
-        let v = build('C', &table, Instant::now()).unwrap();
+        let v = build('C', table, Instant::now()).unwrap();
         let mut files: Vec<(String, u64)> = v.by_name.iter().map(|&i| (v.full_path(i), v.entry(i).size)).collect();
         files.sort();
         assert_eq!(files, [(native(r"C:\early.txt"), 7), (native(r"C:\new.txt"), 0)]);
@@ -1259,7 +1265,7 @@ mod tests {
         read_records(&[(Some(0), 6)], CLUSTER, RECORD, &mut table, &progress, &total, &AtomicBool::new(false), &mut read).unwrap();
         assert_eq!(progress.load(Ordering::Relaxed), total.load(Ordering::Relaxed));
 
-        let v = build('C', &table, Instant::now()).unwrap();
+        let v = build('C', table, Instant::now()).unwrap();
         let mut attrs: Vec<(&str, u32)> = v.by_name.iter().map(|&i| (v.name(i), v.entry(i).attrs)).collect();
         attrs.sort();
         assert_eq!(
@@ -1303,6 +1309,15 @@ mod tests {
         assert!(table.names.capacity() >= 1600);
     }
 
+    /// An index that does not fit in memory is an error too: the folder scan takes over, and an
+    /// index due for compaction stays as it is. Reserving aborted the program instead.
+    #[test]
+    fn an_index_that_does_not_fit_is_an_error() {
+        assert!(VolumeBuilder::new('C').reserve(usize::MAX, 0).is_err());
+        assert!(VolumeBuilder::new('C').reserve(0, usize::MAX).is_err());
+        assert!(VolumeBuilder::new('C').reserve(100, 1600).is_ok());
+    }
+
     #[test]
     fn rejects_torn_records() {
         let mut rec = record(RECORD_IN_USE, 0, &[]);
@@ -1340,7 +1355,7 @@ mod tests {
         }
         assert_eq!(table.links.len(), 2);
 
-        let v = build('C', &table, Instant::now()).unwrap();
+        let v = build('C', table, Instant::now()).unwrap();
         let mut paths: Vec<String> = v.by_name.iter().map(|&i| v.full_path(i)).collect();
         paths.sort();
         assert_eq!(paths, [r"C:\Users", r"C:\Users\a.txt", r"C:\b link.txt"].map(native));
@@ -1361,7 +1376,7 @@ mod tests {
             parse_record(rec, *frn, &mut table).unwrap();
         }
 
-        let v = build('C', &table, Instant::now()).unwrap();
+        let v = build('C', table, Instant::now()).unwrap();
         let mut paths: Vec<String> = v.by_name.iter().map(|&i| v.full_path(i)).collect();
         paths.sort();
         assert_eq!(paths, [r"C:\Users", r"C:\Users\visible.txt"].map(native));
@@ -1389,7 +1404,7 @@ mod tests {
             parse_record(rec, *frn, &mut table).unwrap();
         }
 
-        let v = build('C', &table, Instant::now()).unwrap();
+        let v = build('C', table, Instant::now()).unwrap();
         let mut paths: Vec<String> = v.by_name.iter().map(|&i| v.full_path(i)).collect();
         paths.sort();
         assert_eq!(paths, [r"C:\?", r"C:\?"].map(native));
@@ -1414,7 +1429,7 @@ mod tests {
             parse_record(rec, *frn, &mut table).unwrap();
         }
 
-        let v = build('C', &table, Instant::now()).unwrap();
+        let v = build('C', table, Instant::now()).unwrap();
         let mut paths: Vec<String> = v.by_name.iter().map(|&i| v.full_path(i)).collect();
         paths.sort();
         assert_eq!(paths, [r"C:\New", r"C:\New\new child.txt"].map(native));
@@ -1437,7 +1452,7 @@ mod tests {
             for (frn, rec) in raw.iter_mut() {
                 parse_record(rec, *frn, &mut table).unwrap();
             }
-            assert!(build('C', &table, Instant::now()).is_err());
+            assert!(build('C', table, Instant::now()).is_err());
         }
     }
 
@@ -1461,7 +1476,7 @@ mod tests {
         }
         assert!(table.links.is_empty(), "a DOS alias is not another link");
 
-        let v = build('C', &table, Instant::now()).unwrap();
+        let v = build('C', table, Instant::now()).unwrap();
         assert_eq!(v.len(), 2);
         let report = v.by_name.iter().copied().find(|&i| v.name(i) == "Report final.docx").unwrap();
         assert_eq!(v.full_path(report), native(r"C:\Users\Report final.docx"));

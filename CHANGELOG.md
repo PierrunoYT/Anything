@@ -52,6 +52,9 @@ All notable changes to this project are documented here. The format follows
   of fragments no longer keeps the reader busy with no way to cancel it, or uses up the memory.
   Longer lists than NTFS allows are rejected, and reading stops when the job is cancelled or
   the whole table is found.
+- Fast NTFS indexing: when the memory runs out while the index is put together, the drive is
+  indexed with the folder scan instead of the program or its helper crashing. The data read from
+  the drive is also freed before the index is sorted, which lowers the peak memory use.
 
 ### Security
 

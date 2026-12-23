@@ -259,12 +259,14 @@ impl VolumeBuilder {
         self.entries.len()
     }
 
-    /// Only the NTFS reader knows its entry count up front, and it runs on Windows only.
+    /// Makes room for `entries` more entries with `name_bytes` bytes of names in all, or fails
+    /// when the memory is not available, instead of aborting the process while pushing them.
+    /// Only the NTFS reader and live updates know this up front, and they run on Windows only.
     #[cfg_attr(not(windows), allow(dead_code))]
-    pub fn reserve(&mut self, entries: usize) {
-        self.entries.reserve(entries);
-        self.names.reserve(entries * 16);
-        self.lower.reserve(entries * 16);
+    pub fn reserve(&mut self, entries: usize, name_bytes: usize) -> Result<(), std::collections::TryReserveError> {
+        self.entries.try_reserve(entries)?;
+        self.names.try_reserve(name_bytes)?;
+        self.lower.try_reserve(name_bytes)
     }
 
     /// Fails when some name did not fit the name arenas (more than 4 GiB of names), instead of

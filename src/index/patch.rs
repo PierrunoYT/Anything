@@ -721,20 +721,26 @@ fn reorder(order: &mut Vec<u32>, touched: &[u32], any_removed: bool, entries: &[
     *order = out;
 }
 
-/// Rebuilds the index without its unused slots and dead names. Ids change.
+/// Rebuilds the index without its unused slots and dead names. Ids change. Without the memory
+/// for a second copy, the index stays as it is.
 fn compact(v: &mut VolumeIndex) {
     let n = v.entries.len();
     let mut ids = vec![NONE; n];
     ids[0] = 0;
     let mut next = 1u32;
+    let mut name_bytes = 0;
     for (i, id) in ids.iter_mut().enumerate().skip(1) {
-        if v.entries[i].parent != NONE {
+        let e = &v.entries[i];
+        if e.parent != NONE {
             *id = next;
             next += 1;
+            name_bytes += e.name_len.max(e.lower_len) as usize;
         }
     }
     let mut b = VolumeBuilder::new(v.letter);
-    b.reserve(next as usize);
+    if b.reserve(next as usize, name_bytes).is_err() {
+        return;
+    }
     for i in 1..n {
         if ids[i] == NONE {
             continue;
