@@ -200,6 +200,11 @@ Folder sizes are the sum of all files below them, propagated up the parent chain
     or minimized, searches wait until it is shown. The replayed batches are kept for the copy
     furthest behind; a copy that missed more than 64 batches, or batches of more than 32 MiB, is
     let go.
+  - **Low memory.** The tables a patch takes, and a new copy, are allocated fallibly. Without
+    memory for a copy the changes wait. When it runs out during a patch, that copy is half-changed
+    and dropped, and its batch goes back to the waiting changes, to be tried again after 30 s,
+    doubling up to 10 minutes; the published copy is never touched. If no copy is left, the drive
+    is scanned again like after a failed re-index.
   - **Saving and recovery.** A patched index is saved to the cache 30 minutes per million entries
     after its first unsaved change (10 minutes to 6 hours), as each save rewrites the whole cache;
     its build time stays that of the scan, so the cache age still decides when the drive is

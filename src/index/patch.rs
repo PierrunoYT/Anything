@@ -12,13 +12,34 @@
 //! [`NONE`]) and their names stay in the arenas until the index is compacted. The four sort orders
 //! are updated by taking the changed entries out and merging them back in, which costs a pass
 //! over each order instead of a full sort.
+//!
+//! The tables this takes can be as large as the index, so they are allocated fallibly. Without
+//! the memory for one the patch ends with [`OutOfMemory`] and leaves the index half-changed: the
+//! caller drops it and applies the changes to another copy later.
 
 use super::{
-    ATTR_DIRECTORY, ATTR_REPARSE_POINT, Entry, NONE, VolumeBuilder, VolumeIndex, ancestors, by_name_order, directory_ranks, lower_key,
-    par_sort_by, store_name, valid_name,
+    ATTR_DIRECTORY, ATTR_REPARSE_POINT, Entry, NONE, NoRoom, VolumeBuilder, VolumeIndex, ancestors, by_name_order, directory_ranks,
+    lower_key, par_sort_by, store_name, try_filled, valid_name,
 };
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, TryReserveError};
+
+/// The memory for a table was not available.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OutOfMemory;
+
+impl From<TryReserveError> for OutOfMemory {
+    fn from(_: TryReserveError) -> Self {
+        OutOfMemory
+    }
+}
+
+/// `v.push(item)`, or an error instead of aborting when the memory is not available.
+pub fn try_push<T>(v: &mut Vec<T>, item: T) -> Result<(), OutOfMemory> {
+    v.try_reserve(1)?;
+    v.push(item);
+    Ok(())
+}
 
 /// What the file system reports about one item.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,7 +72,7 @@ pub enum Stat {
 pub trait Disk {
     fn stat(&self, path: &str) -> Stat;
     /// The items in folder `path` that can be read, with their names.
-    fn list(&self, path: &str) -> Vec<(String, Meta)>;
+    fn list(&self, path: &str) -> Result<Vec<(String, Meta)>, OutOfMemory>;
 }
 
 /// One reported change.
@@ -71,9 +92,8 @@ pub enum Change {
 pub struct Applied {
     /// The index changed.
     pub changed: bool,
-    /// Some change could not be stored (the drive ran out of entry ids or name space), the memory
-    /// to sort the index again was not available, or a change held back in [`Deferred`] was never
-    /// resolved: only a new scan brings the index up to date.
+    /// Some change could not be stored (the drive ran out of entry ids or name space), or a change
+    /// held back in [`Deferred`] was never resolved: only a new scan brings the index up to date.
     pub rescan: bool,
 }
 
@@ -173,8 +193,9 @@ impl Lookup {
     }
 
     /// Remembers that `id` now is the child of `parent` with this lowercase name.
-    fn add(&mut self, parent: u32, lower: String, id: u32) {
-        self.fresh.entry((parent, lower)).or_default().push(id);
+    fn add(&mut self, parent: u32, lower: String, id: u32) -> Result<(), OutOfMemory> {
+        self.fresh.try_reserve(1)?;
+        try_push(self.fresh.entry((parent, lower)).or_default(), id)
     }
 
     fn find(&self, v: &VolumeIndex, path: &str) -> Option<u32> {
@@ -182,15 +203,44 @@ impl Lookup {
     }
 
     /// Remembers where the name order lists `id`, before its name or folder changes.
-    fn unlist(&mut self, v: &VolumeIndex, id: u32) {
+    fn unlist(&mut self, v: &VolumeIndex, id: u32) -> Result<(), OutOfMemory> {
+        self.listed_as.try_reserve(1)?;
         self.listed_as.entry(id).or_insert_with(|| (v.lower_name(id).to_owned(), v.entries[id as usize].parent));
+        Ok(())
     }
 }
 
 impl VolumeIndex {
+    /// A copy, or an error instead of aborting when the memory for it is not available. All of it
+    /// is asked for before anything is copied, so failing costs little.
+    pub fn try_clone(&self) -> Result<VolumeIndex, OutOfMemory> {
+        let room = |order: &Vec<u32>| try_room(order.len());
+        let mut copy = VolumeIndex {
+            names: String::new(),
+            lower: String::new(),
+            entries: try_room(self.entries.len())?,
+            by_name: room(&self.by_name)?,
+            by_path: room(&self.by_path)?,
+            by_size: room(&self.by_size)?,
+            by_date: room(&self.by_date)?,
+            ..*self
+        };
+        copy.names.try_reserve_exact(self.names.len())?;
+        copy.lower.try_reserve_exact(self.lower.len())?;
+        copy.names.push_str(&self.names);
+        copy.lower.push_str(&self.lower);
+        copy.entries.extend_from_slice(&self.entries);
+        copy.by_name.extend_from_slice(&self.by_name);
+        copy.by_path.extend_from_slice(&self.by_path);
+        copy.by_size.extend_from_slice(&self.by_size);
+        copy.by_date.extend_from_slice(&self.by_date);
+        Ok(copy)
+    }
+
     /// Brings the index in line with the disk at every path in `changes`. `deferred` carries the
-    /// changes that wait for their folder's rename from one batch to the next.
-    pub fn apply(&mut self, changes: &[Change], deferred: &mut Deferred, disk: &dyn Disk) -> Applied {
+    /// changes that wait for their folder's rename from one batch to the next. After an error
+    /// neither the index nor `deferred` can be used any more.
+    pub fn apply(&mut self, changes: &[Change], deferred: &mut Deferred, disk: &dyn Disk) -> Result<Applied, OutOfMemory> {
         let mut p = Patcher {
             first_new: self.entries.len() as u32,
             v: self,
@@ -208,15 +258,15 @@ impl VolumeIndex {
         };
         for change in changes {
             match change {
-                Change::Path(path) => p.refresh(path, false),
-                Change::Added(path) => p.refresh(path, true),
-                Change::Renamed { from, to } => p.rename(from, to),
+                Change::Path(path) => p.refresh(path, false)?,
+                Change::Added(path) => p.refresh(path, true)?,
+                Change::Renamed { from, to } => p.rename(from, to)?,
             }
         }
         let mut applied = Applied { changed: p.changed, rescan: p.out_of_room };
         let mut waiting = std::mem::take(&mut p.deferred);
-        if p.changed && !p.finish() {
-            applied.rescan = true;
+        if p.changed {
+            p.finish()?;
         }
         // Resolved once the index no longer has the folder there: it was moved (a rename of a
         // folder the index did not have adds it with its contents) or removed with its contents.
@@ -234,8 +284,15 @@ impl VolumeIndex {
             true
         });
         deferred.paths = waiting;
-        applied
+        Ok(applied)
     }
+}
+
+/// An empty vector with room for exactly `n` items.
+fn try_room<T>(n: usize) -> Result<Vec<T>, OutOfMemory> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(n)?;
+    Ok(v)
 }
 
 struct Patcher<'a> {
@@ -266,17 +323,17 @@ impl Patcher<'_> {
     /// The entry of the item at `path`. An entry whose name differs in case is that item too,
     /// unless the folder is case-sensitive and the disk has (or had) both: the entry is another
     /// item then, and the index does not have this one. Only such a difference costs a listing.
-    fn find_item(&self, path: &str) -> Option<u32> {
-        let id = self.lookup.find(self.v, path)?;
-        let Some((parent, name)) = split_last(path) else { return Some(id) };
+    fn find_item(&self, path: &str) -> Result<Option<u32>, OutOfMemory> {
+        let Some(id) = self.lookup.find(self.v, path) else { return Ok(None) };
+        let Some((parent, name)) = split_last(path) else { return Ok(Some(id)) };
         let indexed = self.v.name(id);
         if indexed == name {
-            return Some(id);
+            return Ok(Some(id));
         }
-        let names = self.disk.list(&parent);
+        let names = self.disk.list(&parent)?;
         let has = |name: &str| names.iter().any(|(n, _)| n == name);
         let another = has(indexed) && (has(name) || self.disk.stat(path) == Stat::Missing);
-        (!another).then_some(id)
+        Ok((!another).then_some(id))
     }
 
     fn entry(&self, id: u32) -> Entry {
@@ -284,10 +341,10 @@ impl Patcher<'_> {
     }
 
     /// Makes the index agree with the disk at `path`. `added`: something new was reported there.
-    fn refresh(&mut self, path: &str, added: bool) {
-        let found = self.find_item(path);
+    fn refresh(&mut self, path: &str, added: bool) -> Result<(), OutOfMemory> {
+        let found = self.find_item(path)?;
         if found == Some(0) {
-            return;
+            return Ok(());
         }
         let stat = self.disk.stat(path);
         if stat == Stat::Missing
@@ -297,10 +354,10 @@ impl Patcher<'_> {
             // Its folder is gone too: it was moved along with it (a rename reported later), or
             // deleted with it. That folder's own change handles both; see `Patcher::rename`.
             self.defer(path, added);
-            return;
+            return Ok(());
         }
         match (found, stat) {
-            (_, Stat::Unknown) | (None, Stat::Missing) => {}
+            (_, Stat::Unknown) | (None, Stat::Missing) => Ok(()),
             (Some(id), Stat::Missing) => self.remove(id),
             (Some(id), Stat::Found(m)) => {
                 // A new folder where the index has one may be another folder (`dist` deleted, and
@@ -309,10 +366,10 @@ impl Patcher<'_> {
                 let another = added && walked_dir(m.attrs) && id < self.first_new;
                 if kind(self.entry(id).attrs) == kind(m.attrs) && !another {
                     let name = split_last(path).map_or("", |(_, n)| n);
-                    self.update(id, name, m);
+                    self.update(id, name, m)
                 } else {
-                    self.remove(id);
-                    self.add(path, m);
+                    self.remove(id)?;
+                    self.add(path, m)
                 }
             }
             (None, Stat::Found(m)) => self.add(path, m),
@@ -325,60 +382,74 @@ impl Patcher<'_> {
     }
 
     /// The folder at `path`, added (with its contents) when the index does not have it yet.
-    fn folder(&mut self, path: &str) -> Option<u32> {
-        if let Some(id) = self.find_item(path) {
-            return Some(id);
+    fn folder(&mut self, path: &str) -> Result<Option<u32>, OutOfMemory> {
+        if let Some(id) = self.find_item(path)? {
+            return Ok(Some(id));
         }
         if matches!(self.disk.stat(path), Stat::Found(m) if m.is_dir()) {
-            self.refresh(path, false);
+            self.refresh(path, false)?;
         }
         self.find_item(path)
     }
 
     /// Adds the item at `path`, which the index does not have, with everything below it.
-    fn add(&mut self, path: &str, m: Meta) {
-        let Some((parent_path, name)) = split_last(path) else { return };
+    fn add(&mut self, path: &str, m: Meta) -> Result<(), OutOfMemory> {
+        let Some((parent_path, name)) = split_last(path) else { return Ok(()) };
         if !valid_name(name) {
-            return;
+            return Ok(());
         }
-        let known = self.find_item(&parent_path);
-        let Some(parent) = known.or_else(|| self.folder(&parent_path)) else { return };
-        if known.is_none() && self.find_item(path).is_some() {
+        let known = self.find_item(&parent_path)?;
+        let parent = if known.is_some() { known } else { self.folder(&parent_path)? };
+        let Some(parent) = parent else { return Ok(()) };
+        if known.is_none() && self.find_item(path)?.is_some() {
             // Adding its folder listed it.
-            return;
+            return Ok(());
         }
         // The contents of links are not indexed below them (as the scans do).
         if !walked_dir(self.entry(parent).attrs) {
-            return;
+            return Ok(());
         }
-        let Some(id) = self.attach(parent, name, m) else { return };
+        let Some(id) = self.attach(parent, name, m)? else { return Ok(()) };
         if !walked_dir(m.attrs) {
-            return;
+            return Ok(());
         }
         let mut stack = vec![(id, path.to_owned())];
         while let Some((dir, dir_path)) = stack.pop() {
-            for (child, cm) in self.disk.list(&dir_path) {
+            for (child, cm) in self.disk.list(&dir_path)? {
                 if !valid_name(&child) {
                     continue;
                 }
-                let Some(cid) = self.attach(dir, &child, cm) else { return };
+                let Some(cid) = self.attach(dir, &child, cm)? else { return Ok(()) };
                 if walked_dir(cm.attrs) {
-                    stack.push((cid, format!("{dir_path}\\{child}")));
+                    try_push(&mut stack, (cid, format!("{dir_path}\\{child}")))?;
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Stores `name` in the name arenas; `None` (and a new scan) when they are full.
+    fn store(&mut self, name: &str) -> Result<Option<super::StoredName>, OutOfMemory> {
+        match store_name(&mut self.v.names, &mut self.v.lower, u32::MAX as usize, name) {
+            Ok(n) => Ok(Some(n)),
+            Err(NoRoom::Memory) => Err(OutOfMemory),
+            Err(NoRoom::Names) => {
+                self.out_of_room = true;
+                Ok(None)
             }
         }
     }
 
-    /// Stores a new entry in folder `parent`.
-    fn attach(&mut self, parent: u32, name: &str, m: Meta) -> Option<u32> {
+    /// Stores a new entry in folder `parent`; `None` when the index has no room for more.
+    fn attach(&mut self, parent: u32, name: &str, m: Meta) -> Result<Option<u32>, OutOfMemory> {
         let id = self.v.entries.len();
-        let stored = if id < NONE as usize { store_name(&mut self.v.names, &mut self.v.lower, u32::MAX as usize, name).ok() } else { None };
-        let Some(n) = stored else {
+        if id >= NONE as usize {
             self.out_of_room = true;
-            return None;
-        };
+            return Ok(None);
+        }
+        let Some(n) = self.store(name)? else { return Ok(None) };
         let size = if m.is_dir() { 0 } else { m.size };
-        self.v.entries.push(Entry {
+        let entry = Entry {
             name_off: n.name_off,
             lower_off: n.lower_off,
             parent,
@@ -387,36 +458,37 @@ impl Patcher<'_> {
             attrs: m.attrs,
             size,
             mtime: m.mtime,
-        });
+        };
+        try_push(&mut self.v.entries, entry)?;
         let id = id as u32;
-        self.lookup.add(parent, self.v.lower_name(id).to_owned(), id);
-        self.named.push(id);
-        self.sized.push(id);
-        self.dated.push(id);
-        self.grow(parent, size);
+        self.lookup.add(parent, self.v.lower_name(id).to_owned(), id)?;
+        try_push(&mut self.named, id)?;
+        try_push(&mut self.sized, id)?;
+        try_push(&mut self.dated, id)?;
+        self.grow(parent, size)?;
         self.changed = true;
-        Some(id)
+        Ok(Some(id))
     }
 
     /// Removes an entry and (when it is a folder, in [`Patcher::finish`]) everything below it.
-    fn remove(&mut self, id: u32) {
+    fn remove(&mut self, id: u32) -> Result<(), OutOfMemory> {
         let e = self.entry(id);
         if id == 0 || e.parent == NONE {
-            return;
+            return Ok(());
         }
-        self.lookup.unlist(self.v, id);
-        self.shrink(e.parent, e.size);
+        self.lookup.unlist(self.v, id)?;
+        self.shrink(e.parent, e.size)?;
         self.removed_dir |= e.is_dir();
         self.v.dead_name_bytes += e.name_len as usize + e.lower_len as usize;
         self.v.entries[id as usize].parent = NONE;
-        self.removed.push(id);
         self.changed = true;
+        try_push(&mut self.removed, id)
     }
 
     /// Takes `m` and the name `name` (which can differ in case or be a long form) for entry `id`.
-    fn update(&mut self, id: u32, name: &str, m: Meta) {
+    fn update(&mut self, id: u32, name: &str, m: Meta) -> Result<(), OutOfMemory> {
         if name != self.v.name(id) && valid_name(name) {
-            self.set_name(id, name);
+            self.set_name(id, name)?;
         }
         let e = self.entry(id);
         if e.attrs != m.attrs {
@@ -425,28 +497,26 @@ impl Patcher<'_> {
         }
         if !e.is_dir() && e.size != m.size {
             if m.size > e.size {
-                self.grow(e.parent, m.size - e.size);
+                self.grow(e.parent, m.size - e.size)?;
             } else {
-                self.shrink(e.parent, e.size - m.size);
+                self.shrink(e.parent, e.size - m.size)?;
             }
             self.v.entries[id as usize].size = m.size;
-            self.sized.push(id);
+            try_push(&mut self.sized, id)?;
             self.changed = true;
         }
         if e.mtime != m.mtime {
             self.v.entries[id as usize].mtime = m.mtime;
-            self.dated.push(id);
+            try_push(&mut self.dated, id)?;
             self.changed = true;
         }
+        Ok(())
     }
 
-    fn set_name(&mut self, id: u32, name: &str) {
+    fn set_name(&mut self, id: u32, name: &str) -> Result<(), OutOfMemory> {
         let old = self.v.lower_name(id).to_owned();
-        let Ok(n) = store_name(&mut self.v.names, &mut self.v.lower, u32::MAX as usize, name) else {
-            self.out_of_room = true;
-            return;
-        };
-        self.lookup.unlist(self.v, id);
+        let Some(n) = self.store(name)? else { return Ok(()) };
+        self.lookup.unlist(self.v, id)?;
         let e = &mut self.v.entries[id as usize];
         self.v.dead_name_bytes += e.name_len as usize + e.lower_len as usize;
         (e.name_off, e.name_len, e.lower_off, e.lower_len) = (n.name_off, n.name_len, n.lower_off, n.lower_len);
@@ -454,108 +524,111 @@ impl Patcher<'_> {
         let new = self.v.lower_name(id).to_owned();
         if new != old {
             self.dir_moved |= is_dir;
-            self.named.push(id);
+            try_push(&mut self.named, id)?;
         }
-        self.lookup.add(parent, new, id);
         self.changed = true;
+        self.lookup.add(parent, new, id)
     }
 
     /// Handles an item that moved from `from` to `to`, keeping its entry (and subtree) when the
     /// index has it.
-    fn rename(&mut self, from: &str, to: &str) {
-        if !self.try_move(from, to) {
+    fn rename(&mut self, from: &str, to: &str) -> Result<(), OutOfMemory> {
+        if !self.try_move(from, to)? {
             // Something stands at the old path again (the item moved on before this was applied,
             // A → B → C, and a new A was made): what the index has below it belongs to the moved
             // folder, not to the new one, so the new one is read from the disk.
-            if let Some(id) = self.find_item(from).filter(|&id| id != 0)
+            if let Some(id) = self.find_item(from)?.filter(|&id| id != 0)
                 && walked_dir(self.entry(id).attrs)
                 && let Stat::Found(m) = self.disk.stat(from)
                 && walked_dir(m.attrs)
             {
-                self.remove(id);
-                self.add(from, m);
+                self.remove(id)?;
+                self.add(from, m)?;
             } else {
-                self.refresh(from, false);
+                self.refresh(from, false)?;
             }
-            self.refresh(to, true);
+            self.refresh(to, true)?;
         } else if from.to_lowercase() != to.to_lowercase() {
             // A new item may have taken the old name since (unless only the case changed).
-            self.refresh(from, false);
+            self.refresh(from, false)?;
             // A folder made with the old name since: a change below the old path checked after
             // it was made (earlier in this batch, or in an earlier one) found that folder, not
             // the moved one, and may have dropped an item that moved along. The moved folder is
             // read again.
             if matches!(self.disk.stat(from), Stat::Found(_))
-                && let Some(id) = self.find_item(to)
+                && let Some(id) = self.find_item(to)?
                 && walked_dir(self.entry(id).attrs)
                 && let Stat::Found(m) = self.disk.stat(to)
             {
-                self.remove(id);
-                self.add(to, m);
+                self.remove(id)?;
+                self.add(to, m)?;
             }
         }
         // Changes reported below the old path before the move happened below the new one.
         let below_from = (format!("{}\\", from.to_lowercase()), String::new());
         let depth = components(from).count();
-        let moved: Vec<_> =
-            self.deferred.range(&below_from..).take_while(|((lower, _), _)| lower.starts_with(&below_from.0)).map(|(key, w)| (key.clone(), w.added)).collect();
+        let mut moved = Vec::new();
+        for (key, w) in self.deferred.range(&below_from..).take_while(|((lower, _), _)| lower.starts_with(&below_from.0)) {
+            try_push(&mut moved, (key.clone(), w.added))?;
+        }
         for (key, _) in &moved {
             self.deferred.remove(key);
         }
         for ((_, d), added) in &moved {
             let below: Vec<&str> = components(d).skip(depth).collect();
-            self.refresh(&format!("{to}\\{}", below.join("\\")), *added);
+            self.refresh(&format!("{to}\\{}", below.join("\\")), *added)?;
         }
+        Ok(())
     }
 
-    fn try_move(&mut self, from: &str, to: &str) -> bool {
-        let Some(id) = self.find_item(from).filter(|&id| id != 0) else { return false };
-        let Stat::Found(m) = self.disk.stat(to) else { return false };
-        let Some((parent_path, name)) = split_last(to) else { return false };
+    fn try_move(&mut self, from: &str, to: &str) -> Result<bool, OutOfMemory> {
+        let Some(id) = self.find_item(from)?.filter(|&id| id != 0) else { return Ok(false) };
+        let Stat::Found(m) = self.disk.stat(to) else { return Ok(false) };
+        let Some((parent_path, name)) = split_last(to) else { return Ok(false) };
         if !valid_name(name) || kind(self.entry(id).attrs) != kind(m.attrs) {
-            return false;
+            return Ok(false);
         }
         // The destination folder first: when the index does not have it yet, adding it lists its
         // contents, which already hold the moved item (replaced below).
-        let Some(parent) = self.folder(&parent_path) else { return false };
+        let Some(parent) = self.folder(&parent_path)? else { return Ok(false) };
         // A folder cannot move into itself; nor can anything go below a link.
-        if !walked_dir(self.entry(parent).attrs) || ancestors(&self.v.entries, parent).any(|a| a == id) || self.find_item(from) != Some(id) {
-            return false;
+        if !walked_dir(self.entry(parent).attrs) || ancestors(&self.v.entries, parent).any(|a| a == id) || self.find_item(from)? != Some(id) {
+            return Ok(false);
         }
         // Moving onto an existing item (saving through a temporary file) replaces it, as it
         // replaces the copy listed with a destination folder added just now.
-        if let Some(old) = self.find_item(to)
+        if let Some(old) = self.find_item(to)?
             && old != id
         {
-            self.remove(old);
+            self.remove(old)?;
         }
         let e = self.entry(id);
         if e.parent != parent {
-            self.lookup.unlist(self.v, id);
-            self.shrink(e.parent, e.size);
+            self.lookup.unlist(self.v, id)?;
+            self.shrink(e.parent, e.size)?;
             self.v.entries[id as usize].parent = parent;
-            self.grow(parent, e.size);
-            self.lookup.add(parent, self.v.lower_name(id).to_owned(), id);
-            self.named.push(id);
+            self.grow(parent, e.size)?;
+            self.lookup.add(parent, self.v.lower_name(id).to_owned(), id)?;
+            try_push(&mut self.named, id)?;
             self.dir_moved |= e.is_dir();
             self.changed = true;
         }
-        self.update(id, name, m);
-        true
+        self.update(id, name, m)?;
+        Ok(true)
     }
 
     /// Adds `amount` to the sizes of `dir` and the folders above it.
-    fn grow(&mut self, dir: u32, amount: u64) {
-        self.resize(dir, |s| s.saturating_add(amount), amount);
+    fn grow(&mut self, dir: u32, amount: u64) -> Result<(), OutOfMemory> {
+        self.resize(dir, |s| s.saturating_add(amount), amount)
     }
 
-    fn shrink(&mut self, dir: u32, amount: u64) {
-        self.resize(dir, |s| s.saturating_sub(amount), amount);
+    fn shrink(&mut self, dir: u32, amount: u64) -> Result<(), OutOfMemory> {
+        self.resize(dir, |s| s.saturating_sub(amount), amount)
     }
 
-    fn resize(&mut self, dir: u32, f: impl Fn(u64) -> u64, amount: u64) {
+    fn resize(&mut self, dir: u32, f: impl Fn(u64) -> u64, amount: u64) -> Result<(), OutOfMemory> {
         if amount == 0 {
-            return;
+            return Ok(());
         }
         let mut cur = dir;
         for _ in 0..self.v.entries.len() {
@@ -565,18 +638,17 @@ impl Patcher<'_> {
             let e = &mut self.v.entries[cur as usize];
             e.size = f(e.size);
             if cur != 0 {
-                self.sized.push(cur);
+                try_push(&mut self.sized, cur)?;
             }
             cur = e.parent;
         }
+        Ok(())
     }
 
-    /// Removes what was below removed folders and brings the sort orders up to date. Returns
-    /// false when the memory to sort by path was not available.
-    fn finish(mut self) -> bool {
-        let mut sorted = true;
+    /// Removes what was below removed folders and brings the sort orders up to date.
+    fn finish(mut self) -> Result<(), OutOfMemory> {
         if self.removed_dir {
-            self.detach_orphans();
+            self.detach_orphans()?;
         }
         let v = &mut *self.v;
         let entries = &v.entries;
@@ -590,7 +662,7 @@ impl Patcher<'_> {
         live(&mut self.dated);
         let any_removed = !self.removed.is_empty();
 
-        let mut mark = vec![false; entries.len()];
+        let mut mark = try_filled(entries.len(), false)?;
         let lower = &v.lower;
         let lower_of = |i: u32| {
             let e = &entries[i as usize];
@@ -600,23 +672,20 @@ impl Patcher<'_> {
         let by_size = |a: u32, b: u32| entries[a as usize].size.cmp(&entries[b as usize].size).then(a.cmp(&b));
         let by_date = |a: u32, b: u32| entries[a as usize].mtime.cmp(&entries[b as usize].mtime).then(a.cmp(&b));
 
-        reorder(&mut v.by_name, &self.named, any_removed, entries, &mut mark, &|a, b| by_name_order(entries, &lower_of, a, b));
-        reorder(&mut v.by_size, &self.sized, any_removed, entries, &mut mark, &by_size);
-        reorder(&mut v.by_date, &self.dated, any_removed, entries, &mut mark, &by_date);
+        reorder(&mut v.by_name, &self.named, any_removed, entries, &mut mark, &|a, b| by_name_order(entries, &lower_of, a, b))?;
+        reorder(&mut v.by_size, &self.sized, any_removed, entries, &mut mark, &by_size)?;
+        reorder(&mut v.by_date, &self.dated, any_removed, entries, &mut mark, &by_date)?;
 
         if self.dir_moved || self.named.len() > PATH_MERGE_LIMIT {
             // Folders changed place, so whole subtrees move: sort again, as a scan does.
             v.by_path.clear();
+            v.by_path.try_reserve_exact(v.by_name.len())?;
             v.by_path.extend_from_slice(&v.by_name);
-            match directory_ranks(entries, &lower_of) {
-                Ok(rank) => par_sort_by(&mut v.by_path, |&a, &b| {
-                    let (pa, pb) = (entries[a as usize].parent, entries[b as usize].parent);
-                    rank[pa as usize].cmp(&rank[pb as usize]).then_with(|| by_lower(a, b))
-                }),
-                // Every item is still listed, but in the order of the names: only a new scan
-                // sorts them again.
-                Err(_) => sorted = false,
-            }
+            let rank = directory_ranks(entries, &lower_of).map_err(|_| OutOfMemory)?;
+            par_sort_by(&mut v.by_path, |&a, &b| {
+                let (pa, pb) = (entries[a as usize].parent, entries[b as usize].parent);
+                rank[pa as usize].cmp(&rank[pb as usize]).then_with(|| by_lower(a, b))
+            });
         } else if !self.named.is_empty() || any_removed {
             // The folders kept their relative order, so comparing the chains of folder names
             // above two entries orders them as the folders' ranks would, without computing those.
@@ -631,15 +700,18 @@ impl Patcher<'_> {
                     .find(|(x, y)| x != y)
                     .map_or_else(|| ca.len().cmp(&cb.len()), |(&x, &y)| by_lower(x, y))
             };
-            let chains: HashMap<u32, Vec<u32>> = self.named.iter().map(|&i| (i, chain(entries[i as usize].parent))).collect();
-            let mut added = self.named.clone();
+            let mut chains: HashMap<u32, Vec<u32>> = HashMap::new();
+            chains.try_reserve(self.named.len())?;
+            chains.extend(self.named.iter().map(|&i| (i, chain(entries[i as usize].parent))));
+            let mut added = try_room(self.named.len())?;
+            added.extend_from_slice(&self.named);
             added.sort_unstable_by(|&a, &b| by_chain(&chains[&a], &chains[&b]).then_with(|| by_lower(a, b)));
             for &i in &self.named {
                 mark[i as usize] = true;
             }
             let mut by_path = std::mem::take(&mut v.by_path);
             by_path.retain(|&i| !mark[i as usize] && entries[i as usize].parent != NONE);
-            let mut out = Vec::with_capacity(by_path.len() + added.len());
+            let mut out = try_room(by_path.len() + added.len())?;
             let mut start = 0;
             for &a in &added {
                 let ca = &chains[&a];
@@ -662,17 +734,17 @@ impl Patcher<'_> {
         if (dead_slots > COMPACT_MIN_SLOTS && dead_slots > live_count / 2) || (v.dead_name_bytes > COMPACT_MIN_BYTES && v.dead_name_bytes > arena / 2) {
             compact(v);
         }
-        sorted
+        Ok(())
     }
 
     /// Removes the entries below removed folders (they stay linked to the unused slots).
-    fn detach_orphans(&mut self) {
+    fn detach_orphans(&mut self) -> Result<(), OutOfMemory> {
         const UNKNOWN: u8 = 0;
         const ROOTED: u8 = 1;
         const DETACHED: u8 = 2;
         let entries = &mut self.v.entries;
         let n = entries.len();
-        let mut state = vec![UNKNOWN; n];
+        let mut state = try_filled(n, UNKNOWN)?;
         state[0] = ROOTED;
         let mut chain = Vec::new();
         for start in 1..n {
@@ -683,7 +755,7 @@ impl Patcher<'_> {
                     state[cur] = DETACHED;
                     break;
                 }
-                chain.push(cur);
+                try_push(&mut chain, cur)?;
                 cur = parent as usize;
             }
             let end = if state[cur] == UNKNOWN { DETACHED } else { state[cur] };
@@ -695,17 +767,25 @@ impl Patcher<'_> {
             if state[i] == DETACHED && e.parent != NONE {
                 e.parent = NONE;
                 self.v.dead_name_bytes += e.name_len as usize + e.lower_len as usize;
-                self.removed.push(i as u32);
+                try_push(&mut self.removed, i as u32)?;
             }
         }
+        Ok(())
     }
 }
 
 /// Takes `touched` (and every removed entry) out of `order` and merges `touched` back in at the
 /// places `cmp` gives them. `touched` holds distinct live ids.
-fn reorder(order: &mut Vec<u32>, touched: &[u32], any_removed: bool, entries: &[Entry], mark: &mut [bool], cmp: &dyn Fn(u32, u32) -> Ordering) {
+fn reorder(
+    order: &mut Vec<u32>,
+    touched: &[u32],
+    any_removed: bool,
+    entries: &[Entry],
+    mark: &mut [bool],
+    cmp: &dyn Fn(u32, u32) -> Ordering,
+) -> Result<(), OutOfMemory> {
     if touched.is_empty() && !any_removed {
-        return;
+        return Ok(());
     }
     for &i in touched {
         mark[i as usize] = true;
@@ -715,9 +795,10 @@ fn reorder(order: &mut Vec<u32>, touched: &[u32], any_removed: bool, entries: &[
     for &i in touched {
         mark[i as usize] = false;
     }
-    let mut added = touched.to_vec();
+    let mut added = try_room(touched.len())?;
+    added.extend_from_slice(touched);
     added.sort_unstable_by(|&a, &b| cmp(a, b));
-    let mut out = Vec::with_capacity(base.len() + added.len());
+    let mut out = try_room(base.len() + added.len())?;
     let mut start = 0;
     for &a in &added {
         let pos = start + base[start..].partition_point(|&b| cmp(b, a) == Ordering::Less);
@@ -727,13 +808,14 @@ fn reorder(order: &mut Vec<u32>, touched: &[u32], any_removed: bool, entries: &[
     }
     out.extend_from_slice(&base[start..]);
     *order = out;
+    Ok(())
 }
 
 /// Rebuilds the index without its unused slots and dead names. Ids change. Without the memory
 /// for a second copy, the index stays as it is.
 fn compact(v: &mut VolumeIndex) {
     let n = v.entries.len();
-    let mut ids = vec![NONE; n];
+    let Ok(mut ids) = try_filled(n, NONE) else { return };
     ids[0] = 0;
     let mut next = 1u32;
     let mut name_bytes = 0;
@@ -846,15 +928,13 @@ mod tests {
             self.items.get(&self.key(path)).map_or(Stat::Missing, |(_, m)| Stat::Found(*m))
         }
 
-        fn list(&self, path: &str) -> Vec<(String, Meta)> {
+        fn list(&self, path: &str) -> Result<Vec<(String, Meta)>, OutOfMemory> {
             let key = self.key(path);
-            self.items
-                .iter()
-                .filter_map(|(k, (p, m))| {
-                    let (parent, name) = split_last(p)?;
-                    (self.key(&parent) == key && *k != key).then(|| (name.to_owned(), *m))
-                })
-                .collect()
+            let below = self.items.iter().filter_map(|(k, (p, m))| {
+                let (parent, name) = split_last(p)?;
+                (self.key(&parent) == key && *k != key).then(|| (name.to_owned(), *m))
+            });
+            Ok(below.collect())
         }
     }
 
@@ -902,7 +982,7 @@ mod tests {
 
     /// Applies one batch of several, carrying `deferred` from the batches before.
     fn apply_after(v: &mut VolumeIndex, disk: &FakeDisk, changes: &[Change], deferred: &mut Deferred) -> Applied {
-        let applied = v.apply(changes, deferred, disk);
+        let applied = v.apply(changes, deferred, disk).unwrap();
         assert_matches(v, disk);
         applied
     }
@@ -944,7 +1024,7 @@ mod tests {
         let mut disk = sample_disk();
         let mut v = disk.scan();
         disk.denied.insert("src".into());
-        assert!(!v.apply(&[path("src")], &mut Deferred::default(), &disk).changed);
+        assert!(!v.apply(&[path("src")], &mut Deferred::default(), &disk).unwrap().changed);
         assert!(contents(&v).iter().any(|c| c.0 == r"T:\src\main.rs"));
     }
 
@@ -1125,7 +1205,7 @@ mod tests {
         disk.put(r"docs\old\new.txt", file(6, 41));
         disk.rename(r"docs\old", "older");
         let mut deferred = Deferred::default();
-        let first = v.apply(&[path(r"docs\old\a.txt"), path(r"docs\old\new.txt")], &mut deferred, &disk);
+        let first = v.apply(&[path(r"docs\old\a.txt"), path(r"docs\old\new.txt")], &mut deferred, &disk).unwrap();
         assert!(!first.rescan && !deferred.is_empty());
         let second = apply_after(&mut v, &disk, &[renamed(r"docs\old", "older")], &mut deferred);
         assert!(!second.rescan && deferred.is_empty());
@@ -1145,7 +1225,7 @@ mod tests {
         let mut v = disk.scan();
         disk.delete(r"docs\old");
         let mut deferred = Deferred::default();
-        v.apply(&[path(r"docs\old\a.txt")], &mut deferred, &disk);
+        v.apply(&[path(r"docs\old\a.txt")], &mut deferred, &disk).unwrap();
         let applied = apply_after(&mut v, &disk, &[path(r"docs\old")], &mut deferred);
         assert!(!applied.rescan && deferred.is_empty());
     }
@@ -1161,7 +1241,7 @@ mod tests {
         let mut rescan = false;
         for batch in 0..=DEFERRED_BATCHES {
             let changes = if batch == 0 { vec![path(r"docs\old\a.txt")] } else { Vec::new() };
-            rescan = v.apply(&changes, &mut deferred, &disk).rescan;
+            rescan = v.apply(&changes, &mut deferred, &disk).unwrap().rescan;
             assert!(contents(&v).iter().any(|c| c.0 == r"T:\docs\old\a.txt"));
             assert_eq!(rescan, batch == DEFERRED_BATCHES);
         }
@@ -1308,7 +1388,7 @@ mod tests {
         disk.rename(r"docs\old", "older");
         disk.put(r"docs\old", dir());
         let mut deferred = Deferred::default();
-        v.apply(&[path(r"docs\old\a.txt")], &mut deferred, &disk);
+        v.apply(&[path(r"docs\old\a.txt")], &mut deferred, &disk).unwrap();
         apply_after(&mut v, &disk, &[renamed(r"docs\old", "older"), path(r"docs\old")], &mut deferred);
         assert!(contents(&v).iter().any(|c| c.0 == r"T:\older\a.txt" && c.2 == 55));
     }
@@ -1335,8 +1415,8 @@ mod tests {
         disk.rename(r"docs\old", "older");
         let mut deferred = Deferred::default();
         let changes = vec![path(r"docs\old\a.txt"); 1000];
-        v.apply(&changes, &mut deferred, &disk);
-        v.apply(&changes, &mut deferred, &disk);
+        v.apply(&changes, &mut deferred, &disk).unwrap();
+        v.apply(&changes, &mut deferred, &disk).unwrap();
         assert_eq!(deferred.paths.len(), 1);
         apply_after(&mut v, &disk, &[renamed(r"docs\old", "older")], &mut deferred);
         assert!(deferred.is_empty());
@@ -1354,6 +1434,80 @@ mod tests {
         disk.put(r"docs\old", dir());
         apply(&mut v, &disk, &[path(r"docs\old\a.txt"), renamed(r"docs\old", "older"), path(r"docs\old")]);
         assert!(contents(&v).iter().any(|c| c.0 == r"T:\older\a.txt" && c.2 == 55));
+    }
+
+    /// A drive big enough that patching its index takes large tables. The index
+    /// ([`BigDisk::index`]) lacks `new`, still has `gone`, and has `renamed` as `f7`.
+    struct BigDisk;
+
+    impl BigDisk {
+        const OLD: usize = 110_000;
+        const NEW: usize = 30_000;
+
+        fn index() -> VolumeIndex {
+            let mut b = VolumeBuilder::new('T');
+            let old = b.push("old", 0, ATTR_DIRECTORY, 0, 1);
+            for i in 0..Self::OLD {
+                b.push(&format!("f{i}"), old, 0x20, 1, 1);
+            }
+            let gone = b.push("gone", 0, ATTR_DIRECTORY, 0, 1);
+            b.push("below.txt", gone, 0x20, 1, 1);
+            b.finish(Source::Walk, Duration::ZERO).unwrap()
+        }
+    }
+
+    impl Disk for BigDisk {
+        fn stat(&self, path: &str) -> Stat {
+            match path {
+                "" | "old" | "new" => Stat::Found(dir()),
+                r"old\renamed" => Stat::Found(file(2, 2)),
+                _ => Stat::Missing,
+            }
+        }
+
+        fn list(&self, path: &str) -> Result<Vec<(String, Meta)>, OutOfMemory> {
+            let mut out = Vec::new();
+            for i in 0..if path == "new" { Self::NEW } else { 0 } {
+                try_push(&mut out, (format!("g{i}"), file(3, 3)))?;
+            }
+            Ok(out)
+        }
+    }
+
+    /// Running out of memory while followed changes were applied, or while the index was copied
+    /// for that, ended the process. Each large allocation is refused in turn: the patch says so,
+    /// or does without it.
+    #[test]
+    fn running_out_of_memory_while_patching_is_an_error() {
+        use crate::index::tests::refusing;
+        let index = BigDisk::index();
+        let batches = [
+            (vec![Change::Added("new".into()), path("gone")], BigDisk::OLD + 1 + BigDisk::NEW + 1),
+            (vec![renamed(r"old\f7", r"old\renamed")], BigDisk::OLD + 3),
+        ];
+        for (changes, expected) in batches {
+            let mut failed = 0;
+            for refuse in 1.. {
+                let (result, refused) = refusing(refuse, || {
+                    let mut v = index.try_clone()?;
+                    v.apply(&changes, &mut Deferred::default(), &BigDisk)?;
+                    Ok::<_, OutOfMemory>(v)
+                });
+                match result {
+                    Ok(v) => {
+                        check_tree(&v.entries).unwrap();
+                        check_orders(&v.entries, &v.lower, &v.by_name, &v.by_path, &v.by_size, &v.by_date).unwrap();
+                        assert_eq!(v.len(), expected);
+                    }
+                    Err(OutOfMemory) => failed += 1,
+                }
+                if !refused {
+                    break;
+                }
+            }
+            // The seven tables of the copy, the marks and the four orders at least.
+            assert!(failed >= 12, "only {failed} allocations were refused");
+        }
     }
 
     /// Path order merges are checked against a full sort on a wider tree.

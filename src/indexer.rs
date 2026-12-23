@@ -3,7 +3,7 @@
 //! On Windows the job then follows the drive's changes and patches the index as they happen.
 
 #[cfg(windows)]
-use crate::index::patch::{Applied, Change, Deferred, Disk};
+use crate::index::patch::{Applied, Change, Deferred, Disk, OutOfMemory};
 use crate::index::{Source, VolumeIndex, cache_path};
 use crate::mft_helper::MftHelper;
 #[cfg(windows)]
@@ -26,6 +26,10 @@ const MIN_APPLY_INTERVAL: Duration = Duration::from_secs(1);
 /// the last batch's cost, so patching a big index never takes more than a few percent of a core.
 #[cfg(windows)]
 const MAX_APPLY_INTERVAL: Duration = Duration::from_secs(30);
+/// Changes that could not be applied because the memory ran out are applied again after
+/// [`MAX_APPLY_INTERVAL`], doubling up to this while it keeps running out.
+#[cfg(windows)]
+const MAX_MEMORY_RETRY: Duration = Duration::from_secs(10 * 60);
 /// How often a following job checks for changes and for being cancelled.
 #[cfg(windows)]
 const FOLLOW_TICK: Duration = Duration::from_millis(250);
@@ -700,7 +704,25 @@ impl Job {
             {
                 let batch = pending.take();
                 let started = Instant::now();
-                let patched = copies.apply(i, batch, &disk);
+                let patched = match copies.apply(i, batch, &disk) {
+                    Ok(patched) => patched,
+                    Err(batch) => {
+                        if copies.is_empty() {
+                            // Nothing is left to apply changes to: only a scan makes a new index.
+                            self.update(|s| s.refresh_error = Some("not enough memory to apply the drive's changes".into()));
+                            return match self.retry_scan(&mut watcher, &mut pending, recovery.scan_took)? {
+                                Retried::Indexed(v, s) => self.follow(v, watcher, pending, s),
+                                Retried::Replaced(drive) => Some(drive),
+                            };
+                        }
+                        // They wait with what comes in meanwhile, for memory to be free again.
+                        if !pending.add(batch) {
+                            recovery.lost();
+                        }
+                        wait = (wait * 2).clamp(MAX_APPLY_INTERVAL, MAX_MEMORY_RETRY);
+                        continue;
+                    }
+                };
                 if patched.rescan {
                     recovery.lost();
                 }
@@ -796,10 +818,14 @@ struct Pending {
 #[cfg(windows)]
 impl Pending {
     /// Adds `batch`. Returns false, dropping everything, when it would take more than
-    /// [`MAX_PENDING_BYTES`]: the changes are lost.
+    /// [`MAX_PENDING_BYTES`] or the memory is not available: the changes are lost.
     fn add(&mut self, batch: Vec<Change>) -> bool {
         self.since.get_or_insert_with(Instant::now);
         for change in batch {
+            if self.changes.try_reserve(1).is_err() || self.queued.try_reserve(1).is_err() {
+                self.clear();
+                return false;
+            }
             match &change {
                 Change::Path(p) | Change::Added(p) => {
                     let added = matches!(change, Change::Added(_));
@@ -942,15 +968,20 @@ impl Copies {
         }
     }
 
+    /// No copy is left: the last one was dropped because the memory ran out while it was patched.
+    fn is_empty(&self) -> bool {
+        self.copies.is_empty()
+    }
+
     fn head(&self) -> u64 {
         self.first + self.log.len() as u64
     }
 
     fn latest_copy(&self) -> &Copy {
-        self.copies.iter().max_by_key(|c| c.applied).expect("there is always a copy")
+        self.copies.iter().max_by_key(|c| c.applied).expect("a job without copies ends")
     }
 
-    /// The copy with every batch applied.
+    /// The copy with the most batches applied: every one, unless the memory ran out for the last.
     fn latest(&self) -> &Arc<VolumeIndex> {
         &self.latest_copy().index
     }
@@ -962,7 +993,7 @@ impl Copies {
 
     /// A copy that nothing else holds, the one with the most batches applied; a new copy of the
     /// latest one when there is none and fewer than [`MAX_COPIES`] exist. `None` while the window
-    /// holds them all: the changes then wait.
+    /// holds them all, or the memory for a new one is not available: the changes then wait.
     fn writable(&mut self) -> Option<usize> {
         let free = (0..self.copies.len()).filter(|&i| Arc::strong_count(&self.copies[i].index) == 1).max_by_key(|&i| self.copies[i].applied);
         if free.is_some() || self.copies.len() >= MAX_COPIES {
@@ -971,7 +1002,7 @@ impl Copies {
         let latest = self.latest_copy();
         let copy = Copy {
             id: self.next_id,
-            index: Arc::new((*latest.index).clone()),
+            index: Arc::new(latest.index.try_clone().ok()?),
             applied: latest.applied,
             deferred: latest.deferred.clone(),
         };
@@ -980,19 +1011,25 @@ impl Copies {
         Some(self.copies.len() - 1)
     }
 
-    /// Applies the batches copy `i` missed, then `batch`, and lets go of copies far behind.
-    fn apply(&mut self, i: usize, batch: Vec<Change>, disk: &dyn Disk) -> Patched {
+    /// Applies the batches copy `i` missed, then `batch`, and lets go of copies far behind. When
+    /// the memory runs out, the copy is dropped, as it is half-changed, and `batch` returned.
+    fn apply(&mut self, i: usize, batch: Vec<Change>, disk: &dyn Disk) -> Result<Patched, Vec<Change>> {
         let head = self.head();
         let c = &mut self.copies[i];
         let missed = (c.applied - self.first) as usize;
         // Nothing else holds it, so this moves it away from any weak references, not copies it.
         let v = Arc::make_mut(&mut c.index);
-        let mut applied = Applied::default();
-        for b in self.log.iter().skip(missed).map(|(b, _)| b).chain(std::iter::once(&batch)) {
-            let a = v.apply(b, &mut c.deferred, disk);
-            applied.changed |= a.changed;
-            applied.rescan |= a.rescan;
-        }
+        let applied = self.log.iter().skip(missed).map(|(b, _)| b).chain(std::iter::once(&batch)).try_fold(
+            Applied::default(),
+            |all, b| {
+                let a = v.apply(b, &mut c.deferred, disk)?;
+                Ok::<_, OutOfMemory>(Applied { changed: all.changed | a.changed, rescan: all.rescan | a.rescan })
+            },
+        );
+        let Ok(applied) = applied else {
+            self.copies.swap_remove(i);
+            return Err(batch);
+        };
         c.applied = head + 1;
         // A copy that caught up may differ from the published one even when reconciling changed
         // nothing in it: a file changed and then changed back reads the same to both.
@@ -1004,7 +1041,7 @@ impl Copies {
         self.log.push_back((batch, bytes));
         self.log_bytes += bytes;
         self.trim();
-        Patched { publish, rescan: applied.rescan }
+        Ok(Patched { publish, rescan: applied.rescan })
     }
 
     /// Drops the batches every copy has, letting go of the copies furthest behind (the window
@@ -1352,8 +1389,8 @@ mod tests {
             }
         }
 
-        fn list(&self, _path: &str) -> Vec<(String, crate::index::patch::Meta)> {
-            Vec::new()
+        fn list(&self, _path: &str) -> Result<Vec<(String, crate::index::patch::Meta)>, OutOfMemory> {
+            Ok(Vec::new())
         }
     }
 
@@ -1369,7 +1406,7 @@ mod tests {
         // The window holds the published index, so the first batch needs a copy of it.
         let shown = Arc::clone(copies.latest());
         let i = copies.writable().unwrap();
-        assert!(copies.apply(i, batch(), &ReadmeDisk(200)).publish);
+        assert!(copies.apply(i, batch(), &ReadmeDisk(200)).unwrap().publish);
         assert_ne!(Arc::as_ptr(copies.latest()), first);
         assert_eq!(readme(copies.latest()), 200);
 
@@ -1378,7 +1415,7 @@ mod tests {
         let window = Arc::clone(copies.latest());
         drop(shown);
         let i = copies.writable().unwrap();
-        assert!(copies.apply(i, vec![Change::Path(r"src\main.rs".into())], &ReadmeDisk(200)).publish);
+        assert!(copies.apply(i, vec![Change::Path(r"src\main.rs".into())], &ReadmeDisk(200)).unwrap().publish);
         assert_eq!(Arc::as_ptr(copies.latest()), first);
         assert_eq!(readme(copies.latest()), 200);
         assert_eq!(copies.copies.len(), 2);
@@ -1387,13 +1424,13 @@ mod tests {
         // While the window holds every copy, new ones are made up to the limit, then changes wait.
         let mut held = vec![window, Arc::clone(copies.latest())];
         while let Some(i) = copies.writable() {
-            assert!(copies.apply(i, batch(), &ReadmeDisk(300 + held.len() as u64)).publish);
+            assert!(copies.apply(i, batch(), &ReadmeDisk(300 + held.len() as u64)).unwrap().publish);
             held.push(Arc::clone(copies.latest()));
         }
         assert_eq!(copies.copies.len(), MAX_COPIES);
         held.clear();
         let i = copies.writable().unwrap();
-        assert!(copies.apply(i, batch(), &ReadmeDisk(999)).publish);
+        assert!(copies.apply(i, batch(), &ReadmeDisk(999)).unwrap().publish);
         assert_eq!(readme(copies.latest()), 999);
     }
 
@@ -1408,18 +1445,60 @@ mod tests {
         assert_eq!(readme(copies.latest()), 100);
         let shown = Arc::clone(copies.latest());
         let i = copies.writable().unwrap();
-        assert!(copies.apply(i, batch(), &ReadmeDisk(200)).publish);
+        assert!(copies.apply(i, batch(), &ReadmeDisk(200)).unwrap().publish);
         let window = Arc::clone(copies.latest());
         assert_eq!(readme(&window), 200);
         drop(shown);
 
         let i = copies.writable().unwrap();
-        assert!(copies.apply(i, batch(), &ReadmeDisk(100)).publish, "the window kept the undone change");
+        assert!(copies.apply(i, batch(), &ReadmeDisk(100)).unwrap().publish, "the window kept the undone change");
         assert_eq!(readme(copies.latest()), 100);
         drop(window);
         // The published copy, already caught up, takes the next batch: nothing to publish.
         let i = copies.writable().unwrap();
-        assert!(!copies.apply(i, batch(), &ReadmeDisk(100)).publish);
+        assert!(!copies.apply(i, batch(), &ReadmeDisk(100)).unwrap().publish);
+    }
+
+    /// When the memory runs out, the changes wait and the published index stays as it is; a copy
+    /// that was half-changed is dropped, and the changes are applied to another one later.
+    #[cfg(windows)]
+    #[test]
+    fn changes_wait_while_the_memory_is_short() {
+        use crate::index::tests::refusing;
+        use crate::index::{ATTR_DIRECTORY, VolumeBuilder};
+        let readme = |v: &VolumeIndex| v.entry(v.by_name.iter().copied().find(|&i| v.name(i) == "readme.md").unwrap()).size;
+        let batch = || vec![Change::Path(r"docs\readme.md".into())];
+        // Big enough that its tables count as large allocations.
+        let mut b = VolumeBuilder::new('C');
+        let docs = b.push("docs", 0, ATTR_DIRECTORY, 0, 30);
+        b.push("readme.md", docs, 0, 100, 10);
+        for i in 0..30_000 {
+            b.push(&format!("{i}.txt"), 0, 0, 1, 1);
+        }
+        let mut copies = Copies::new(Arc::new(b.finish(Source::Walk, Duration::ZERO).unwrap()));
+        let window = Arc::clone(copies.latest());
+
+        // No memory for a copy.
+        assert_eq!(refusing(1, || copies.writable()), (None, true));
+        assert_eq!(copies.copies.len(), 1);
+        // Enough for a copy, but not for patching it.
+        let i = copies.writable().unwrap();
+        let (result, refused) = refusing(1, || copies.apply(i, batch(), &ReadmeDisk(200)));
+        assert!(refused);
+        assert_eq!(result.err(), Some(batch()));
+        assert_eq!((copies.copies.len(), readme(copies.latest())), (1, 100));
+        assert!(Arc::ptr_eq(copies.latest(), &window));
+        // Memory is free again.
+        let i = copies.writable().unwrap();
+        assert!(copies.apply(i, batch(), &ReadmeDisk(200)).unwrap().publish);
+        assert_eq!((readme(copies.latest()), readme(&window)), (200, 100));
+
+        // The window let the only copy go: once that is lost, the job has to scan again.
+        drop(copies);
+        let mut copies = Copies::new(window);
+        let i = copies.writable().unwrap();
+        let (result, refused) = refusing(1, || copies.apply(i, batch(), &ReadmeDisk(200)));
+        assert!(refused && result.is_err() && copies.is_empty());
     }
 
     /// A copy the window holds for long pinned every batch since, without bound on their size.
@@ -1431,7 +1510,7 @@ mod tests {
         let long = |n: usize| vec![Change::Path(format!("{}{n}", "x".repeat(1000)))];
         for n in 0..20 {
             let i = copies.writable().unwrap();
-            copies.apply(i, long(n), &ReadmeDisk(100));
+            copies.apply(i, long(n), &ReadmeDisk(100)).unwrap();
             assert!(copies.log_bytes <= MAX_LOG_BYTES, "{} bytes kept", copies.log_bytes);
         }
         assert_eq!(copies.copies.len(), 1, "the copy far behind was kept");

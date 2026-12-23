@@ -2,7 +2,7 @@
 //! (`index::patch`) instead of going stale until the next scan. This needs no administrator
 //! rights and works on every local file system, NTFS or not. Windows only.
 
-use crate::index::patch::{Change, Disk, Meta, Stat};
+use crate::index::patch::{Change, Disk, Meta, OutOfMemory, Stat, try_push};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -252,15 +252,16 @@ impl Disk for LiveDisk {
         }
     }
 
-    fn list(&self, rel: &str) -> Vec<(String, Meta)> {
-        let Ok(rd) = std::fs::read_dir(self.path(rel)) else { return Vec::new() };
-        rd.flatten()
-            .filter_map(|e| {
-                // Names that are not valid Unicode are left out, as the scans do with their contents.
-                let name = e.file_name().into_string().ok()?;
-                Some((name, meta(&e.metadata().ok()?)))
-            })
-            .collect()
+    fn list(&self, rel: &str) -> Result<Vec<(String, Meta)>, OutOfMemory> {
+        let mut out = Vec::new();
+        let Ok(rd) = std::fs::read_dir(self.path(rel)) else { return Ok(out) };
+        for e in rd.flatten() {
+            // Names that are not valid Unicode are left out, as the scans do with their contents.
+            if let (Ok(name), Ok(m)) = (e.file_name().into_string(), e.metadata()) {
+                try_push(&mut out, (name, meta(&m)))?;
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -642,7 +643,7 @@ mod tests {
             if let Some(c) = watcher.recv(Duration::from_millis(200)) {
                 reported.extend(c);
                 v = before.clone();
-                v.apply(&reported, &mut Deferred::default(), &disk);
+                v.apply(&reported, &mut Deferred::default(), &disk).unwrap();
             }
         }
         drop(watcher);
