@@ -681,14 +681,22 @@ fn catch_decoder_panic<T>(decode: impl FnOnce() -> Result<T, String>) -> Result<
 }
 
 /// Offline, recall-on-open or recall-on-access files (cloud and HSM placeholders) would be
-/// downloaded by opening or reading them.
+/// downloaded by opening or reading them; so would "dataless" files and folders on macOS (iCloud
+/// Drive and other File Provider apps), whose metadata is local but whose content is not.
 fn is_cloud_placeholder(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         is_placeholder_attributes(meta.file_attributes())
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::macos::fs::MetadataExt;
+        /// `<sys/stat.h>`; the libc crate does not have it.
+        const SF_DATALESS: u32 = 0x4000_0000;
+        meta.st_flags() & SF_DATALESS != 0
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = meta;
         false

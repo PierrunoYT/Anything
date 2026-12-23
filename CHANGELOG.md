@@ -82,6 +82,8 @@ All notable changes to this project are documented here. The format follows
   (`VCRUNTIME140.dll` was not found). The release no longer needs it.
 - macOS: saving a file on a network share (SMB) reported a failure although the text was written,
   and left a backup copy behind. Such saves now succeed.
+- macOS: selecting a file or folder that is only in the cloud (iCloud Drive and similar) downloaded
+  it for the preview. It is now left alone, with a note in the preview pane, as on Windows.
 - openSUSE: the `.rpm` package required a package named `libxkbcommon`, which openSUSE does not
   have, so it could not be installed. It now requires the library itself, whatever the package is
   called.
