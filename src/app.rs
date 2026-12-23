@@ -1562,11 +1562,20 @@ impl AnythingApp {
         self.row_menu = row_menu;
     }
 
+    /// The file in the preview pane while no result is selected. An edit with unsaved changes (or
+    /// a conflict) whose result has left the list (another query, an excluded drive, a re-index
+    /// after a rename) stays there with its own path, so it can still be saved, overwritten,
+    /// reloaded or discarded. After Reload the file stays too, also while it is being read.
+    fn detached_file(&self) -> Option<PathBuf> {
+        if self.selected.is_some() {
+            return None;
+        }
+        self.preview.as_ref().map(|p| &p.path).or(self.preview_request.as_ref()).cloned()
+    }
+
     fn preview_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        // An edit with unsaved changes (or a conflict) whose result has left the list (another
-        // query, an excluded drive, a re-index after a rename) stays here with its own path, so
-        // it can still be saved, overwritten, reloaded or discarded.
-        let detached = self.selected.is_none() && self.preview.as_ref().is_some_and(|p| p.editing);
+        let detached_file = self.detached_file();
+        let detached = detached_file.is_some();
         let (path, is_dir) = if let Some(hit) = self.selected {
             self.load_preview();
             let v = self.shown.volume(hit.vol);
@@ -1577,13 +1586,14 @@ impl AnythingApp {
             ui.add(egui::Label::new(RichText::new(&path).small().weak()).wrap());
             ui.weak(format!("{} · {} · indexed by {}", format_size(e.size), format_local(e.mtime), v.source.label()));
             (fs_path(&path), e.is_dir())
-        } else if let Some(p) = self.preview.as_ref().filter(|_| detached) {
-            let name = p.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        } else if let Some(path) = detached_file {
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             ui.add_space(6.0);
             ui.add(egui::Label::new(RichText::new(name).heading()).wrap());
-            ui.add(egui::Label::new(RichText::new(p.path.display().to_string()).small().weak()).wrap());
-            ui.weak("No longer in the results. Save or discard your changes.");
-            (p.path.clone(), false)
+            ui.add(egui::Label::new(RichText::new(path.display().to_string()).small().weak()).wrap());
+            let editing = self.preview.as_ref().is_some_and(|p| p.editing);
+            ui.weak(if editing { "No longer in the results. Save or discard your changes." } else { "No longer in the results." });
+            (path, false)
         } else {
             ui.add_space(12.0);
             ui.weak("Select a result to preview it here.");
@@ -2373,6 +2383,35 @@ mod tests {
         let first_shown = since(&mut app, true);
         assert!(first_shown.is_some());
         assert_eq!(since(&mut app, true), first_shown);
+    }
+
+    /// "Reload from disk" on an edit whose file was no longer in the results emptied the pane.
+    #[test]
+    fn a_reloaded_file_that_left_the_results_stays_in_the_pane() {
+        let mut app = app_showing(&["a1.txt", "a2.txt"], "a");
+        app.request_select(0);
+        let path = app.preview_request.clone().expect("the preview is being read");
+        let wait_for_preview = |app: &mut AnythingApp| {
+            let start = Instant::now();
+            while app.preview.is_none() {
+                app.poll();
+                assert!(start.elapsed() < Duration::from_secs(10), "the preview never came");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        wait_for_preview(&mut app);
+        assert_eq!(app.detached_file(), None);
+        if let Some(p) = app.preview.as_mut() {
+            (p.editing, p.dirty) = (true, true);
+        }
+        update_index(&mut app, &["a2.txt"]);
+        assert_eq!(app.detached_file().as_ref(), Some(&path));
+
+        app.request_preview(path.clone(), false);
+        assert_eq!(app.detached_file().as_ref(), Some(&path), "while it is read");
+        wait_for_preview(&mut app);
+        update_index(&mut app, &["a2.txt", "a3.txt"]);
+        assert_eq!(app.detached_file().as_ref(), Some(&path));
     }
 
     /// F5 compared only the letters, so the old disk's files stayed in the results and its status

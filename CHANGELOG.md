@@ -148,6 +148,8 @@ All notable changes to this project are documented here. The format follows
 - Messages in the status bar that came while the window was hidden or minimized, such as why
   quick search could not open a file, had expired by the time it was shown. Their six seconds now
   start when the window shows them.
+- **Reload from disk** for an edited file that was no longer in the results emptied the preview
+  pane. The pane now shows the reloaded file.
 
 ### Security
 
