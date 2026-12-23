@@ -135,7 +135,10 @@ Folder sizes are the sum of all files below them, propagated up the parent chain
   - **Reconciling.** A change only names a path. `VolumeIndex::apply` compares the index with the
     disk at that path now, so late, repeated or reordered changes are harmless. An item that
     exists but is not in the index is added, a new folder with everything below it (listed like
-    the walk, links not entered). One that is gone is removed, a folder with its subtree. One that
+    the walk, links not entered). A folder reported as new where the index already has one is read
+    again: it may be another folder moved to the place of a deleted one, and Windows reports a
+    move between folders as a removal and an addition of the folder alone. One that is gone is
+    removed, a folder with its subtree. One that
     exists is updated (attributes, size, time, and the name's case). A path whose folder is gone
     too is held back (`Deferred`, kept from batch to batch): a rename of that folder, in this
     batch or a later one, checks it again at the new place, and a deletion of the folder removes

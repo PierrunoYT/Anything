@@ -34,7 +34,7 @@ fn cost(batch: &[Change]) -> usize {
         .map(|c| {
             std::mem::size_of::<Change>()
                 + match c {
-                    Change::Path(p) => p.len(),
+                    Change::Path(p) | Change::Added(p) => p.len(),
                     Change::Renamed { from, to } => from.len() + to.len(),
                 }
         })
@@ -163,7 +163,6 @@ impl Watcher {
     }
 }
 
-#[cfg(test)]
 const FILE_ACTION_ADDED: u32 = 1;
 const FILE_ACTION_RENAMED_OLD_NAME: u32 = 4;
 const FILE_ACTION_RENAMED_NEW_NAME: u32 = 5;
@@ -186,8 +185,10 @@ fn records(buf: &[u8]) -> Vec<(u32, String)> {
     out
 }
 
-/// Turns records into changes: a rename's old and new name become one [`Change::Renamed`];
-/// everything else, and half a rename, names a path to check.
+/// Turns records into changes: a rename's old and new name become one [`Change::Renamed`]; a new
+/// item, and a new name without its old one, a [`Change::Added`]; everything else, and an old
+/// name alone, names a path to check. Windows reports a move to another folder as a removal and
+/// an addition.
 fn changes(records: Vec<(u32, String)>) -> Vec<Change> {
     let mut out = Vec::new();
     let mut old: Option<String> = None;
@@ -200,13 +201,17 @@ fn changes(records: Vec<(u32, String)>) -> Vec<Change> {
             }
             FILE_ACTION_RENAMED_NEW_NAME => match old.take() {
                 Some(from) => out.push(Change::Renamed { from, to: path }),
-                None => out.push(Change::Path(path)),
+                None => out.push(Change::Added(path)),
             },
             _ => {
                 out.extend(old.take().map(Change::Path));
                 // Each change is checked against the disk as it is now, so the same path reported
                 // again right away (added, then modified) needs checking only once.
-                if !matches!(out.last(), Some(Change::Path(p)) if *p == path) {
+                if action == FILE_ACTION_ADDED {
+                    if !matches!(out.last(), Some(Change::Added(p)) if *p == path) {
+                        out.push(Change::Added(path));
+                    }
+                } else if !matches!(out.last(), Some(Change::Path(p) | Change::Added(p)) if *p == path) {
                     out.push(Change::Path(path));
                 }
             }
@@ -562,7 +567,8 @@ mod tests {
             (FILE_ACTION_RENAMED_NEW_NAME, "lonely".into()),
             (FILE_ACTION_RENAMED_OLD_NAME, "end".into()),
         ]);
-        assert_eq!(got, [Change::Renamed { from: "old".into(), to: "new".into() }, p("half"), p("f"), p("lonely"), p("end")]);
+        let added = |s: &str| Change::Added(s.into());
+        assert_eq!(got, [Change::Renamed { from: "old".into(), to: "new".into() }, p("half"), added("f"), added("lonely"), p("end")]);
     }
 
     /// Changes beyond the byte limit are dropped and set the overflow flag, which stays set until
@@ -601,6 +607,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&plain);
         std::fs::create_dir_all(plain.join("keep")).unwrap();
         std::fs::write(plain.join("keep").join("old.txt"), "old").unwrap();
+        for (folder, name) in [("dist", "before.txt"), (r"other\dist", "after.txt")] {
+            std::fs::create_dir_all(plain.join(folder)).unwrap();
+            std::fs::write(plain.join(folder).join(name), "x").unwrap();
+        }
         let root = crate::util::fs_path(&plain.to_string_lossy());
         let scan = || {
             let zero = || AtomicUsize::new(0);
@@ -613,6 +623,9 @@ mod tests {
         std::fs::write(plain.join("new").join("deep").join("a.txt"), "hello").unwrap();
         std::fs::write(plain.join("keep").join("old.txt"), "longer now").unwrap();
         std::fs::rename(plain.join("keep"), plain.join("kept")).unwrap();
+        // Another folder takes the place of a deleted one.
+        std::fs::remove_dir_all(plain.join("dist")).unwrap();
+        std::fs::rename(plain.join("other").join("dist"), plain.join("dist")).unwrap();
 
         let disk = LiveDisk::new(root.clone());
         let deadline = Instant::now() + Duration::from_secs(10);

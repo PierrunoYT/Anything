@@ -12,7 +12,7 @@ use crate::{mft, walk};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use std::collections::BTreeMap;
 #[cfg(windows)]
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 #[cfg(windows)]
@@ -711,7 +711,7 @@ fn drain(w: &Watcher, done: &AtomicBool, pending: &mut Pending) -> bool {
 fn change_bytes(change: &Change) -> usize {
     std::mem::size_of::<Change>()
         + match change {
-            Change::Path(p) => p.len(),
+            Change::Path(p) | Change::Added(p) => p.len(),
             Change::Renamed { from, to } => from.len() + to.len(),
         }
 }
@@ -728,8 +728,9 @@ fn save_interval(entries: usize) -> Duration {
 #[derive(Default)]
 struct Pending {
     changes: Vec<Change>,
-    /// Paths queued since the last rename.
-    queued: HashSet<String>,
+    /// Paths queued since the last rename, and whether as [`Change::Added`], which covers a plain
+    /// change of the same path but not the other way round.
+    queued: HashMap<String, bool>,
     /// Bytes `changes` and `queued` take.
     bytes: usize,
     /// When the oldest waiting change came in.
@@ -744,12 +745,16 @@ impl Pending {
         self.since.get_or_insert_with(Instant::now);
         for change in batch {
             match &change {
-                Change::Path(p) => {
-                    if self.queued.contains(p) {
-                        continue;
+                Change::Path(p) | Change::Added(p) => {
+                    let added = matches!(change, Change::Added(_));
+                    match self.queued.get_mut(p) {
+                        Some(queued_added) if *queued_added || !added => continue,
+                        Some(queued_added) => *queued_added = true,
+                        None => {
+                            self.bytes += p.len() + std::mem::size_of::<(String, bool)>();
+                            self.queued.insert(p.clone(), added);
+                        }
                     }
-                    self.bytes += p.len() + std::mem::size_of::<String>();
-                    self.queued.insert(p.clone());
                 }
                 Change::Renamed { .. } => self.queued.clear(),
             }

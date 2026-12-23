@@ -57,8 +57,11 @@ pub trait Disk {
 /// One reported change.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Change {
-    /// Something at this path was created, deleted or modified.
+    /// Something at this path was deleted or modified.
     Path(String),
+    /// Something new stands at this path: it was created, or moved in from another folder. A
+    /// folder moved in is reported alone, without its contents.
+    Added(String),
     /// An item moved from one path to another on the same drive. Its contents moved with it.
     Renamed { from: String, to: String },
 }
@@ -80,10 +83,18 @@ pub struct Applied {
 /// a rescan.
 #[derive(Clone, Debug, Default)]
 pub struct Deferred {
-    /// The number of batches each path has waited. Keyed by the lowercase path, then the path as
+    /// How each path waits. Keyed by the lowercase path, then the path as
     /// reported, so the changes below a renamed folder are one range of the map: looking through
     /// all of them for every rename took minutes when thousands of both came in one batch.
-    paths: BTreeMap<(String, String), u8>,
+    paths: BTreeMap<(String, String), Waiting>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Waiting {
+    /// Batches it has waited.
+    batches: u8,
+    /// It was reported as [`Change::Added`].
+    added: bool,
 }
 
 impl Deferred {
@@ -166,6 +177,7 @@ impl VolumeIndex {
     /// changes that wait for their folder's rename from one batch to the next.
     pub fn apply(&mut self, changes: &[Change], deferred: &mut Deferred, disk: &dyn Disk) -> Applied {
         let mut p = Patcher {
+            first_new: self.entries.len() as u32,
             v: self,
             disk,
             lookup: Lookup::default(),
@@ -181,7 +193,8 @@ impl VolumeIndex {
         };
         for change in changes {
             match change {
-                Change::Path(path) => p.refresh(path),
+                Change::Path(path) => p.refresh(path, false),
+                Change::Added(path) => p.refresh(path, true),
                 Change::Renamed { from, to } => p.rename(from, to),
             }
         }
@@ -193,12 +206,12 @@ impl VolumeIndex {
         // Resolved once the index no longer has the folder there: it was moved (a rename of a
         // folder the index did not have adds it with its contents) or removed with its contents.
         let lookup = Lookup::default();
-        waiting.retain(|(_, path), batches| {
+        waiting.retain(|(_, path), w| {
             if split_last(path).is_none_or(|(parent, _)| lookup.find(self, &parent).is_none()) {
                 return false;
             }
-            *batches += 1;
-            if *batches > DEFERRED_BATCHES {
+            w.batches += 1;
+            if w.batches > DEFERRED_BATCHES {
                 // The folder's change never came (it was lost): only a scan finds out.
                 applied.rescan = true;
                 return false;
@@ -212,6 +225,9 @@ impl VolumeIndex {
 
 struct Patcher<'a> {
     v: &'a mut VolumeIndex,
+    /// Entries from this id on were added by this patch, so read from the disk after every change
+    /// in it happened.
+    first_new: u32,
     disk: &'a dyn Disk,
     lookup: Lookup,
     /// Entries this patch removed: their slots are unused now.
@@ -226,7 +242,7 @@ struct Patcher<'a> {
     /// A folder got another name or parent, so its whole subtree moves in the path order.
     dir_moved: bool,
     /// Paths whose folder was gone when they were checked (see [`Deferred::paths`]).
-    deferred: BTreeMap<(String, String), u8>,
+    deferred: BTreeMap<(String, String), Waiting>,
     out_of_room: bool,
     changed: bool,
 }
@@ -240,8 +256,8 @@ impl Patcher<'_> {
         self.v.entries[id as usize]
     }
 
-    /// Makes the index agree with the disk at `path`.
-    fn refresh(&mut self, path: &str) {
+    /// Makes the index agree with the disk at `path`. `added`: something new was reported there.
+    fn refresh(&mut self, path: &str, added: bool) {
         let found = self.find(path);
         if found == Some(0) {
             return;
@@ -253,14 +269,18 @@ impl Patcher<'_> {
         {
             // Its folder is gone too: it was moved along with it (a rename reported later), or
             // deleted with it. That folder's own change handles both; see `Patcher::rename`.
-            self.defer(path);
+            self.defer(path, added);
             return;
         }
         match (found, stat) {
             (_, Stat::Unknown) | (None, Stat::Missing) => {}
             (Some(id), Stat::Missing) => self.remove(id),
             (Some(id), Stat::Found(m)) => {
-                if kind(self.entry(id).attrs) == kind(m.attrs) {
+                // A new folder where the index has one may be another folder (`dist` deleted, and
+                // another one moved to its place): only its own path is reported, so what the
+                // index has below it is replaced by what the disk holds.
+                let another = added && walked_dir(m.attrs) && id < self.first_new;
+                if kind(self.entry(id).attrs) == kind(m.attrs) && !another {
                     let name = split_last(path).map_or("", |(_, n)| n);
                     self.update(id, name, m);
                 } else {
@@ -273,8 +293,8 @@ impl Patcher<'_> {
     }
 
     /// Holds the change at `path` back until its folder's rename or removal (see [`Deferred`]).
-    fn defer(&mut self, path: &str) {
-        self.deferred.entry((path.to_lowercase(), path.to_owned())).or_insert(0);
+    fn defer(&mut self, path: &str, added: bool) {
+        self.deferred.entry((path.to_lowercase(), path.to_owned())).or_default().added |= added;
     }
 
     /// The folder at `path`, added (with its contents) when the index does not have it yet.
@@ -283,7 +303,7 @@ impl Patcher<'_> {
             return Some(id);
         }
         if matches!(self.disk.stat(path), Stat::Found(m) if m.is_dir()) {
-            self.refresh(path);
+            self.refresh(path, false);
         }
         self.find(path)
     }
@@ -428,12 +448,12 @@ impl Patcher<'_> {
                 self.remove(id);
                 self.add(from, m);
             } else {
-                self.refresh(from);
+                self.refresh(from, false);
             }
-            self.refresh(to);
+            self.refresh(to, true);
         } else if from.to_lowercase() != to.to_lowercase() {
             // A new item may have taken the old name since (unless only the case changed).
-            self.refresh(from);
+            self.refresh(from, false);
             // A folder made with the old name since: a change below the old path checked after
             // it was made (earlier in this batch, or in an earlier one) found that folder, not
             // the moved one, and may have dropped an item that moved along. The moved folder is
@@ -451,13 +471,13 @@ impl Patcher<'_> {
         let below_from = (format!("{}\\", from.to_lowercase()), String::new());
         let depth = components(from).count();
         let moved: Vec<_> =
-            self.deferred.range(&below_from..).map(|(key, _)| key).take_while(|(lower, _)| lower.starts_with(&below_from.0)).cloned().collect();
-        for key in &moved {
+            self.deferred.range(&below_from..).take_while(|((lower, _), _)| lower.starts_with(&below_from.0)).map(|(key, w)| (key.clone(), w.added)).collect();
+        for (key, _) in &moved {
             self.deferred.remove(key);
         }
-        for (_, d) in &moved {
+        for ((_, d), added) in &moved {
             let below: Vec<&str> = components(d).skip(depth).collect();
-            self.refresh(&format!("{to}\\{}", below.join("\\")));
+            self.refresh(&format!("{to}\\{}", below.join("\\")), *added);
         }
     }
 
@@ -906,6 +926,38 @@ mod tests {
         disk.put(r"a\b\c.txt", file(3, 1));
         disk.put(r"a\other.txt", file(4, 1));
         apply(&mut v, &disk, &[path(r"a\b\c.txt"), path("a")]);
+    }
+
+    /// A folder deleted and another one moved to its place: only the folder's own path is
+    /// reported, and the index kept showing what the old one held.
+    #[test]
+    fn a_folder_moved_to_the_place_of_a_deleted_one_is_read() {
+        let added = |p: &str| Change::Added(p.to_owned());
+        let mut disk = sample_disk();
+        let mut v = disk.scan();
+        disk.delete(r"docs\old");
+        disk.rename("src", r"docs\old");
+        apply(&mut v, &disk, &[path(r"docs\old\a.txt"), path(r"docs\old"), path("src"), added(r"docs\old")]);
+        assert!(contents(&v).iter().any(|c| c.0 == r"T:\docs\old\main.rs"));
+
+        // Renamed twice on the way there.
+        disk.put("next", dir());
+        disk.put(r"next\b.txt", file(2, 2));
+        apply(&mut v, &disk, &[added("next")]);
+        disk.delete(r"docs\old");
+        disk.rename("next", r"docs\old");
+        apply(&mut v, &disk, &[path(r"docs\old"), renamed("next", "tmp"), renamed("tmp", r"docs\old")]);
+        assert!(contents(&v).iter().any(|c| c.0 == r"T:\docs\old\b.txt"));
+
+        // The folder above it is renamed before the batch is applied.
+        disk.put("last", dir());
+        disk.put(r"last\c.txt", file(3, 3));
+        apply(&mut v, &disk, &[added("last")]);
+        disk.delete(r"docs\old");
+        disk.rename("last", r"docs\old");
+        disk.rename("docs", "papers");
+        apply(&mut v, &disk, &[path(r"docs\old"), path("last"), added(r"docs\old"), renamed("docs", "papers")]);
+        assert!(contents(&v).iter().any(|c| c.0 == r"T:\papers\old\c.txt"));
     }
 
     #[test]

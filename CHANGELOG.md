@@ -30,6 +30,9 @@ All notable changes to this project are documented here. The format follows
 
 - A drive whose changes held thousands of renames along with thousands of changes below deleted
   folders stopped updating for minutes, as each rename looked through every waiting change.
+- A folder deleted and replaced by another one within a second or so (as build tools do with their
+  output folder) showed up empty, or with the old folder's files, until the next re-index. The new
+  folder's contents are now read.
 
 ## [0.1.0] - 2026-12-20
 
