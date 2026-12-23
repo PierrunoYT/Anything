@@ -87,6 +87,8 @@ All notable changes to this project are documented here. The format follows
   it waited for the wrong kind of error, and asked again without end or pause when a check was
   killed. It now reconnects every 5 seconds, gives up after 24 attempts in a row, and reports a
   killed check as failed.
+- Development: a comment in the CI workflow said the dependency policy covers Windows only; it
+  covers Windows, Linux and macOS.
 
 ### Security
 
