@@ -207,6 +207,9 @@ the camera recorded (EXIF orientation); animations show their first frame.
 - Saving fails with "being used by another process" while another program has the file open
   for writing.
 - Switching to another result or closing the window with unsaved changes asks whether to save.
+  Signing out of Windows or shutting it down asks too: Windows then says that Anything holds it
+  up. Cancel there, answer the question, and sign out or shut down again. Choosing to go ahead
+  anyway discards the changes.
 - **External editor** (Ctrl+E) opens the file in the editor set in **Settings** (default: the
   `ANYTHING_EDITOR`, `VISUAL` or `EDITOR` environment variable, else Notepad). For VS Code use `code`.
   When Anything runs as administrator the editor would too, so the first launch of each editor

@@ -121,6 +121,9 @@ All notable changes to this project are documented here. The format follows
   moved the rows meanwhile. A menu command now always goes to the item the menu was opened on,
   or says that it is no longer in the results, and a double-click opens an item only if both
   clicks were on it.
+- Signing out of Windows or shutting it down discarded unsaved changes in the inline editor
+  without asking. Anything now holds it up, shows its window (also from the notification area)
+  and asks whether to save them.
 
 ### Security
 

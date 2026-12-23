@@ -11,6 +11,7 @@ mod mft_helper;
 mod preview;
 mod quick_bar;
 mod search;
+mod session_end;
 mod util;
 mod walk;
 #[cfg(windows)]

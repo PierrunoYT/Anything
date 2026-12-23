@@ -8,6 +8,7 @@ use crate::mft_helper::MftHelper;
 use crate::preview::{Content, Preview, PreviewLoader, SaveError};
 use crate::quick_bar::{self, QuickBar};
 use crate::search::{Hit, Item, SearchOptions, Searcher, Sort, find_row};
+use crate::session_end::SessionEnd;
 use crate::util::{format_local, format_size, fs_path, group_digits, volume_name, win32_alias};
 use eframe::egui::{self, Align, Color32, Key, Layout, Modifiers, RichText};
 use egui_extras::{Column, TableBuilder};
@@ -55,6 +56,9 @@ enum Pending {
     /// The item to select, which can be in another row by then.
     Select(Item),
     Close,
+    /// Nothing but the question itself: signing out or shutting down is held up until the edits
+    /// are saved or discarded, and the user then starts it again.
+    SessionEnd,
 }
 
 /// The result the context menu was opened on. The menu stays where it opened while live updates
@@ -255,6 +259,8 @@ pub struct AnythingApp {
     /// The NTFS helper being started (UAC prompt, connection).
     helper_start: Option<std::sync::mpsc::Receiver<std::io::Result<MftHelper>>>,
     allow_close: bool,
+    /// Holds up the end of the Windows session while there are unsaved edits.
+    session_end: Option<SessionEnd>,
     /// The user asked to exit, as opposed to closing the window while the tray icon stays.
     quitting: bool,
 
@@ -382,6 +388,7 @@ impl AnythingApp {
             saving: None,
             helper_start: None,
             allow_close: false,
+            session_end: SessionEnd::watch(cc),
             quitting: false,
             quick_bar,
             bar_signals,
@@ -456,10 +463,37 @@ impl AnythingApp {
         self.focus_search = true;
     }
 
+    /// Edits that would be lost if the program ended now.
+    fn has_unsaved(&self) -> bool {
+        self.saving.is_some() || self.preview.as_ref().is_some_and(|p| p.dirty)
+    }
+
+    /// Asks about the unsaved edits that have just held up signing out or shutting down.
+    fn handle_session_end(&mut self, ctx: &egui::Context) {
+        let Some(session_end) = &self.session_end else { return };
+        if !session_end.take_refused() || !self.has_unsaved() {
+            return;
+        }
+        self.show_main(ctx);
+        if let Some(saving) = self.saving.as_mut() {
+            // Asks again only if there is something left to ask once the save has finished.
+            saving.then.get_or_insert(Pending::SessionEnd);
+        } else if self.pending.is_none() {
+            self.pending = Some(Pending::SessionEnd);
+        }
+    }
+
+    /// Tells the hook on the window whether the Windows session may end.
+    fn update_session_end(&self) {
+        if let Some(session_end) = &self.session_end {
+            session_end.set_unsaved(self.has_unsaved());
+        }
+    }
+
     /// Exits the program. Unsaved edits need the window, to ask about them.
     fn quit(&mut self, ctx: &egui::Context) {
         self.quitting = true;
-        if self.saving.is_some() || self.preview.as_ref().is_some_and(|p| p.dirty) {
+        if self.has_unsaved() {
             self.show_main(ctx);
         }
         ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
@@ -532,7 +566,7 @@ impl AnythingApp {
         } else if self.preview.as_ref().is_some_and(|p| p.dirty) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.pending = Some(Pending::Close);
-            // Closed while hidden (a logoff, the taskbar): the question needs the window.
+            // Closed from outside while hidden (`taskkill`): the question needs the window.
             self.show_main(ctx);
         } else if self.background.is_some() && !self.quitting {
             // Only the window goes away; the hotkey and the tray icon stay.
@@ -990,6 +1024,7 @@ impl AnythingApp {
                         self.select_pending(&item);
                     }
                     Some(Pending::Close) => self.close_window(ctx),
+                    Some(Pending::SessionEnd) => self.set_status(format!("Saved {name}. You can sign out or shut down now.")),
                     None => {}
                 }
             }
@@ -1613,11 +1648,15 @@ impl AnythingApp {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         let closing = matches!(pending, Pending::Close);
+        let ending_session = matches!(pending, Pending::SessionEnd);
         let mut choice = None;
         let modal = egui::Modal::new(egui::Id::unique("unsaved-changes")).show(ctx, |ui| {
             ui.set_width(340.0);
             ui.heading("Unsaved changes");
             ui.label(format!("Save your changes to {name}?"));
+            if ending_session {
+                ui.label("They held up signing out or shutting down. Start it again afterwards.");
+            }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 if ui.button("Save").clicked() {
@@ -2059,6 +2098,8 @@ impl eframe::App for AnythingApp {
         self.poll_save(ctx);
         self.poll_helper_start();
         self.poll_shell(ctx);
+        self.handle_session_end(ctx);
+        self.update_session_end();
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -2098,6 +2139,8 @@ impl eframe::App for AnythingApp {
         self.unsaved_modal(&ctx);
         self.editor_confirm_modal(&ctx);
         self.close_notice_modal(&ctx);
+        // Windows can ask before the next pass, right after the first character typed.
+        self.update_session_end();
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
