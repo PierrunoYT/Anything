@@ -144,7 +144,11 @@ jobs:
           version="${{ needs.version.outputs.version }}"
           mkdir dist
           cargo deb --no-build --output "dist/anything-v$version-linux-x64.deb"
-          cargo generate-rpm --output "dist/anything-v$version-linux-x64.rpm"
+          # An RPM version cannot hold a `-`. `~` marks a pre-release there: 1.0.0~rc.1 is older
+          # than 1.0.0. (cargo-deb does the same by itself.)
+          rpm_version=$(tr - '~' <<< "$version")
+          cargo generate-rpm --set-metadata "version = \"$rpm_version\"" \
+            --output "dist/anything-v$version-linux-x64.rpm"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: linux
