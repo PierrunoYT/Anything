@@ -349,17 +349,19 @@ mod sheet {
 /// desktop's default application (`xdg-open`) elsewhere.
 pub fn default_editor() -> String {
     let vars: &[&str] = if cfg!(windows) { &["ANYTHING_EDITOR", "VISUAL", "EDITOR"] } else { &["ANYTHING_EDITOR"] };
-    let fallback = if cfg!(windows) {
-        "notepad"
-    } else if cfg!(target_os = "macos") {
-        "/usr/bin/open -t"
-    } else {
-        "xdg-open"
-    };
     vars.iter()
         .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()))
-        .unwrap_or_else(|| fallback.to_string())
+        .unwrap_or_else(|| FALLBACK_EDITOR.to_string())
 }
+
+/// The editor command when neither the settings nor the environment name one.
+pub const FALLBACK_EDITOR: &str = if cfg!(windows) {
+    "notepad"
+} else if cfg!(target_os = "macos") {
+    "/usr/bin/open -t"
+} else {
+    "xdg-open"
+};
 
 /// The program `editor` starts. It is resolved once: [`edit_with`] runs exactly this file, so
 /// the program shown for confirmation is the one that runs.

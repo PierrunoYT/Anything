@@ -17,7 +17,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-const KEY_EDITOR: &str = "editor";
+/// The editor command chosen in Settings; empty while the default is in use.
+const KEY_EDITOR: &str = "editor_command";
+/// What 0.1.0 stored: the editor command in use, chosen or not.
+const KEY_EDITOR_IN_USE: &str = "editor";
 const KEY_EXCLUDED: &str = "excluded_drives";
 
 /// Whether `c` names a volume on this platform: a drive letter on Windows, `/` (the one volume
@@ -198,6 +201,21 @@ fn options_to_save(options: SearchOptions, before_bar: Option<SearchOptions>) ->
     }
 }
 
+/// The editor command the user chose, if any: `saved` is what is stored under [`KEY_EDITOR`], and
+/// `in_use` under [`KEY_EDITOR_IN_USE`]. The latter can be a default nobody chose: the platform's
+/// own is taken for one, so that the environment variables are looked at again.
+fn chosen_editor(saved: Option<String>, in_use: Option<String>) -> Option<String> {
+    saved
+        .or_else(|| in_use.filter(|editor| editor != actions::FALLBACK_EDITOR))
+        .filter(|editor| !editor.trim().is_empty())
+}
+
+/// The editor command to store: none while it is the default, which can change with the
+/// environment.
+fn editor_to_save<'a>(editor: &'a str, default: &str) -> &'a str {
+    if editor.trim() == default.trim() { "" } else { editor }
+}
+
 #[derive(Clone, Copy)]
 enum RowAction {
     Open,
@@ -314,7 +332,7 @@ pub struct AnythingApp {
 impl AnythingApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let get = |key: &str| cc.storage.and_then(|s| s.get_string(key));
-        let editor = get(KEY_EDITOR).filter(|s| !s.trim().is_empty()).unwrap_or_else(actions::default_editor);
+        let editor = chosen_editor(get(KEY_EDITOR), get(KEY_EDITOR_IN_USE)).unwrap_or_else(actions::default_editor);
         let excluded: BTreeSet<char> = get(KEY_EXCLUDED).unwrap_or_default().chars().filter(|&c| is_volume_id(c)).collect();
         // Clamped like the settings field, so an edited value cannot overflow the duration.
         let max_age_minutes = get(KEY_MAX_AGE).and_then(|s| s.parse().ok()).unwrap_or(60).min(MAX_AGE_LIMIT_MINUTES);
@@ -2148,7 +2166,7 @@ impl eframe::App for AnythingApp {
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        storage.set_string(KEY_EDITOR, self.editor.clone());
+        storage.set_string(KEY_EDITOR, editor_to_save(&self.editor, &actions::default_editor()).to_string());
         storage.set_string(KEY_EXCLUDED, self.excluded.iter().collect());
         storage.set_string(KEY_MAX_AGE, self.max_age_minutes.to_string());
         storage.set_string(KEY_PREVIEW, if self.show_preview { "1" } else { "0" }.into());
@@ -2275,6 +2293,22 @@ mod tests {
         let own = SearchOptions { regex: true, match_case: true, ..Default::default() };
         assert_eq!(options_to_save(SearchOptions::default(), Some(own)), own);
         assert_eq!(options_to_save(own, None), own);
+    }
+
+    /// The default used to be stored as if it had been chosen, so `EDITOR` and the like were
+    /// never looked at again after the first run.
+    #[test]
+    fn a_default_editor_is_not_remembered_as_chosen() {
+        let some = |s: &str| Some(s.to_string());
+        assert_eq!(editor_to_save("code -n", "code -n"), "");
+        assert_eq!(editor_to_save("notepad++", "code -n"), "notepad++");
+        assert_eq!(chosen_editor(some(""), None), None);
+        // Stored by 0.1.0.
+        assert_eq!(chosen_editor(None, some(actions::FALLBACK_EDITOR)), None);
+        assert_eq!(chosen_editor(None, some("code")), some("code"));
+        // The user prefers the platform's editor to the one in the environment.
+        assert_eq!(chosen_editor(some(actions::FALLBACK_EDITOR), some("code")), some(actions::FALLBACK_EDITOR));
+        assert_eq!(chosen_editor(some(""), some("code")), None);
     }
 
     #[test]
