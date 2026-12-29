@@ -6,7 +6,7 @@ use crate::index::{ATTR_HIDDEN, ATTR_SYSTEM, Index, SortKey, Source, data_dir};
 use crate::indexer::{Drive, Indexer, Phase, Update, fixed_drives};
 use crate::mft_helper::MftHelper;
 use crate::memory;
-use crate::preview::{Content, Preview, PreviewLoader, SaveError};
+use crate::preview::{Conflict, Content, Preview, PreviewLoader, SaveError};
 use crate::quick_bar::{self, QuickBar};
 use crate::search::{Hit, Item, SearchOptions, Searcher, Sort, find_row};
 use crate::session_end::SessionEnd;
@@ -314,6 +314,8 @@ pub struct AnythingApp {
     preview_loader: PreviewLoader,
     preview_request: Option<PathBuf>,
     edit_when_ready: bool,
+    /// The preview being read replaces the edit in the pane (Reload from disk).
+    reloading: bool,
     pending: Option<Pending>,
     saving: Option<Saving>,
     /// The NTFS helper being started (UAC prompt, connection).
@@ -458,6 +460,7 @@ impl AnythingApp {
             preview_loader,
             preview_request: None,
             edit_when_ready: false,
+            reloading: false,
             pending: None,
             saving: None,
             helper_start: None,
@@ -785,6 +788,12 @@ impl AnythingApp {
             && self.preview_request.as_ref() == Some(&preview.path)
         {
             self.preview_request = None;
+            if std::mem::take(&mut self.reloading) && !matches!(preview.content, Content::Text { .. }) {
+                // The edit in the pane is all there is of the text then.
+                let why = if let Content::Message(why) = &preview.content { why.as_str() } else { "It is no longer a text file." };
+                self.set_status(format!("Not reloaded, your changes are still here. {why}"));
+                return;
+            }
             let edit = std::mem::take(&mut self.edit_when_ready);
             let whole = !preview.needs_full_read();
             let preview = self.preview.insert(preview);
@@ -892,8 +901,17 @@ impl AnythingApp {
     fn request_preview(&mut self, path: PathBuf, is_dir: bool) {
         self.preview = None;
         self.edit_when_ready = false;
+        self.reloading = false;
         self.preview_request = Some(path.clone());
         self.preview_loader.submit(path, is_dir);
+    }
+
+    /// Reads the file being edited again. The edit stays until the file has been read.
+    fn reload(&mut self, path: PathBuf) {
+        self.edit_when_ready = false;
+        self.reloading = true;
+        self.preview_request = Some(path.clone());
+        self.preview_loader.submit(path, false);
     }
 
     /// Starts editing the file in the preview. It is read again first, in full and on the preview
@@ -1769,7 +1787,8 @@ impl AnythingApp {
                     if ui.add_enabled(!saving, egui::Button::new("Overwrite")).clicked() {
                         force_save = true;
                     }
-                    if ui.add_enabled(!saving, egui::Button::new("Reload from disk")).clicked() {
+                    // Nothing is left to read of a deleted file.
+                    if kind != Conflict::Deleted && ui.add_enabled(!saving, egui::Button::new("Reload from disk")).clicked() {
                         reload = true;
                     }
                 });
@@ -1820,7 +1839,7 @@ impl AnythingApp {
             }
         }
         if reload {
-            self.request_preview(path, is_dir);
+            self.reload(path);
         }
         if let Some(a) = action {
             self.run_action(a, ctx);
@@ -2539,6 +2558,66 @@ mod tests {
         wait_for_preview(&mut app);
         update_index(&mut app, &["a2.txt", "a3.txt"]);
         assert_eq!(app.detached_file().as_ref(), Some(&path));
+    }
+
+    /// "Reload from disk" dropped the edit first and read the file after: when that failed, the
+    /// text was gone.
+    #[test]
+    fn an_edit_stays_until_the_file_is_reloaded() {
+        let dir = std::env::temp_dir().join("anything-test-app");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("reloaded.txt");
+        std::fs::write(&path, "old").unwrap();
+        let mut app = app_showing(&[], "");
+        let mut p = Preview::load(&path, false);
+        p.begin_edit().unwrap();
+        (p.buffer, p.dirty) = ("mine".into(), true);
+        app.preview = Some(p);
+        let reload = |app: &mut AnythingApp| {
+            app.reload(path.clone());
+            let start = Instant::now();
+            while app.preview_request.is_some() {
+                assert_eq!(app.preview.as_ref().unwrap().buffer, "mine");
+                app.poll();
+                assert!(start.elapsed() < Duration::from_secs(10), "the file was never read");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        std::fs::remove_file(&path).unwrap();
+        reload(&mut app);
+        assert!(app.has_unsaved() && app.status.is_some());
+        assert_eq!(app.preview.as_ref().unwrap().buffer, "mine");
+
+        std::fs::write(&path, "new").unwrap();
+        reload(&mut app);
+        assert!(!app.has_unsaved());
+        assert!(matches!(&app.preview.as_ref().unwrap().content, Content::Text { text, .. } if text == "new"));
+    }
+
+    /// Whether to close is decided before the editor takes the keys of the same pass, so a first
+    /// character typed right before closing was lost without a question.
+    #[test]
+    fn text_typed_while_the_window_closes_is_asked_about() {
+        let ctx = egui::Context::default();
+        let mut app = app_showing(&[], "");
+        let close = |app: &mut AnythingApp| {
+            let mut input = egui::RawInput::default();
+            input.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+            let mut output = ctx.run_ui(input, |ui| app.keep_open_for_edits(ui.ctx()));
+            output.textures_delta.clear();
+            output.viewport_output[&egui::ViewportId::ROOT].commands.contains(&egui::ViewportCommand::CancelClose)
+        };
+        assert!(!close(&mut app));
+        let path = std::env::temp_dir().join("anything-test-close.txt");
+        std::fs::write(&path, "x").unwrap();
+        let mut p = Preview::load(&path, false);
+        std::fs::remove_file(&path).unwrap();
+        p.begin_edit().unwrap();
+        p.dirty = true;
+        app.preview = Some(p);
+        app.allow_close = true;
+        assert!(close(&mut app));
+        assert!(!app.allow_close && matches!(app.pending, Some(Pending::Close)));
     }
 
     /// A file changed in another editor while it stayed selected: editing started from the text

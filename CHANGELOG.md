@@ -50,6 +50,8 @@ All notable changes to this project are documented here. The format follows
   lost them. The installer now leaves it running and says that it could not be closed.
 - Editing a file that another program had changed since it was selected started from the old text and
   ended in a conflict. The file is now read again when editing starts.
+- **Reload from disk** dropped your changes before the file was read, so they were lost when it could
+  not be. It is no longer offered for a deleted file.
 - Fast NTFS indexing: files in folders whose names Windows cannot use (other systems can write
   `a:b`) were listed with paths that lead nowhere. They are left out, as in a folder scan.
 - `Shift` with the arrow or page keys in the preview text selected another file instead of text.
