@@ -152,6 +152,8 @@ fn serve(conn: &mut (impl Read + Write + Pending), read_volume: &ReadVolume) -> 
             Ok(job.join())
         })?;
         match result {
+            // Cancelled while the index was put together, which does not look at `cancel`.
+            Ok(Ok(_)) if cancel.load(Ordering::Relaxed) => send_error(conn, "cancelled")?,
             Ok(Ok(v)) => send_index(conn, &v, MAX_INDEX_BYTES)?,
             Ok(Err(e)) => send_error(conn, &e.to_string())?,
             Err(_) => send_error(conn, "the NTFS reader panicked")?,
@@ -396,7 +398,11 @@ impl MftHelper {
         // Only a failed exchange leaves the pipe out of step. A reader error or an index that
         // fails the checks below arrived whole, so the helper stays usable.
         match reply {
-            Ok(Reply::Index(data)) => Ok(VolumeIndex::from_bytes(data, letter)?),
+            Ok(Reply::Index(data)) => {
+                // Checking an index nobody wants would keep the next request waiting.
+                anyhow::ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
+                Ok(VolumeIndex::from_bytes(data, letter)?)
+            }
             Ok(Reply::Failed(message)) => anyhow::bail!("{message}"),
             Err(e) => {
                 *conn = None;
@@ -880,6 +886,29 @@ mod tests {
         assert!(window.is_alive(), "a cancelled request keeps the helper");
         assert_eq!(window.read_volume('C', &AtomicUsize::new(0), &AtomicUsize::new(0), &GO).unwrap().len(), sample().len());
 
+        drop(window);
+        helper.join().unwrap().unwrap();
+    }
+
+    /// The last stages of building an index do not look at the cancellation: the finished index
+    /// was sent and checked anyway, and the next request waited for it.
+    #[test]
+    fn an_index_finished_after_the_cancellation_is_not_sent() {
+        let (window, helper) = connect("d9", |_, _, _| {
+            std::thread::sleep(PROGRESS_EVERY * 6);
+            Ok(sample())
+        });
+        let cancel = AtomicBool::new(false);
+        let err = std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(PROGRESS_EVERY);
+                cancel.store(true, Ordering::Relaxed);
+            });
+            window.read_volume('C', &AtomicUsize::new(0), &AtomicUsize::new(0), &cancel).err()
+        });
+        assert_eq!(err.map(|e| e.to_string()).as_deref(), Some("cancelled"));
+        assert!(window.is_alive());
+        assert!(window.read_volume('C', &AtomicUsize::new(0), &AtomicUsize::new(0), &GO).is_ok());
         drop(window);
         helper.join().unwrap().unwrap();
     }

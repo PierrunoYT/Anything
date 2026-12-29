@@ -246,7 +246,8 @@ Folder sizes are the sum of all files below them, propagated up the parent chain
     message that cannot be sent cancels the read in progress. So does a `C` from the window,
     which it sends after the next progress message once the drive's job is cancelled
     (superseded); the helper checks for it with `PeekNamedPipe` between progress messages,
-    answers with an error, and skips a `C` that arrives after its reply.
+    answers with an error (also instead of an index finished meanwhile), and skips a `C` that
+    arrives after its reply.
   - **Check.** The window parses what it receives with `VolumeIndex::from_bytes`, which applies
     every check a cache file gets. Without the memory for an index, it skips the message, so the
     helper stays in use, and that drive gets the folder scan. One request is served at a time, so

@@ -19,6 +19,8 @@ All notable changes to this project are documented here. The format follows
 - Windows: a drive that could not be read at startup (locked, for example) was not looked at again
   until F5. It is now indexed once it can be read.
 - Windows: searching for a drive, as in `d:` or `d: report`, found nothing without a `\` after it.
+- Fast NTFS indexing: a re-index replaced by a newer one just before it finished still sent its
+  whole index, which held up the newer one.
 - Fast NTFS indexing: a file deleted in a folder you have no access to (as Windows services do all
   the time) made Anything read the whole drive again, as often as every five minutes, and stayed in
   the results until then. It is now removed right away.
