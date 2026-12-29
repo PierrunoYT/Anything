@@ -71,6 +71,11 @@ All notable changes to this project are documented here. The format follows
   for good. Links are no longer followed to see where they lead.
 - `??` in a wildcard search matched the single letter `İ`.
 
+### Changed
+
+- Development: CI runs on instabox machines, and also starts the app on Windows, Linux and macOS and
+  uses it. `.github/windows.sh` runs the Windows checks from any computer.
+
 ## [0.2.0] - 2026-12-23
 
 ### Added

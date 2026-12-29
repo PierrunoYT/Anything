@@ -141,6 +141,16 @@ cargo test --locked
 cargo deny check
 ```
 
+To run the checks on machines of [instabox](https://instabox.sh/docs), as CI does (needs the
+`instabox` CLI, signed in):
+
+```sh
+# Linux, with uncommitted changes
+instabox run --push . --timeout 10m -- 'sudo apt-get update && sudo apt-get install -y pkg-config libwayland-dev libxkbcommon-dev && cargo test --locked'
+# Windows, the last commit (Git Bash)
+bash .github/windows.sh
+```
+
 To run CI's Linux and macOS checks on your working tree, including uncommitted changes, in
 [Daytona](https://www.daytona.io/docs) sandboxes (`DAYTONA_API_KEY` must be set):
 
@@ -161,10 +171,15 @@ To benchmark against a real drive:
 $env:ANYTHING_BENCH_ROOT = "D:\"; cargo test --release bench_real_drive -- --ignored --nocapture
 ```
 
-CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) builds, lints and tests on Windows (debug
-and release), Linux and macOS, and checks dependencies with `cargo deny` (policy in
-[`deny.toml`](deny.toml)) and `cargo audit`. It also runs weekly so new advisories show up between
-pushes. Third-party actions are pinned to commit SHAs; Dependabot keeps them and the crates in
+CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs on instabox machines; `instabox ci`
+lists its jobs. The Windows machine starts from the snapshot `alp-windows-2` of the workspace, with
+the key in the repository secret `INSTABOX_API_KEY`; pull requests get no key and use GitHub's Windows
+machines. CI builds, lints and tests on Windows (debug and release), Linux and macOS. It also starts
+the app on each: on Windows and Linux it searches for a file with the keyboard, on macOS, where that
+needs the user's permission, it only checks that the app keeps running and writes its index
+([`live.ps1`](.github/live.ps1), [`live.sh`](.github/live.sh)). And it checks dependencies with
+`cargo deny` (policy in [`deny.toml`](deny.toml)) and `cargo audit`. It also runs weekly so new
+advisories show up between pushes. Third-party actions are pinned to commit SHAs; Dependabot keeps them and the crates in
 `Cargo.lock` current.
 
 ### Releasing
