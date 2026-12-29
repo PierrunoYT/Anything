@@ -674,18 +674,23 @@ impl SaveJob {
 fn load_image(path: &Path) -> Result<egui::ColorImage, String> {
     use image::ImageDecoder;
     let file = fs::File::open(path).map_err(|e| e.to_string())?;
-    let mut bytes = Vec::new();
-    (&file).take(IMAGE_MAX_BYTES + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-    if bytes.len() as u64 > IMAGE_MAX_BYTES {
+    let len = file.metadata().map_err(|e| e.to_string())?.len();
+    if len > IMAGE_MAX_BYTES {
         return Err(format!("larger than {} MB", IMAGE_MAX_BYTES / (1024 * 1024)));
     }
+    // The file, and as much again that the decoder may keep of it (a PNG's texts, for example).
+    let mut bytes = Vec::new();
+    if !has_room(2 * len as usize) || bytes.try_reserve_exact(len as usize + 1).is_err() {
+        return Err(NO_MEMORY.into());
+    }
+    (&file).take(len).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
     let mut reader = image::ImageReader::new(io::Cursor::new(bytes)).with_guessed_format().map_err(|e| e.to_string())?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(IMAGE_MAX_SIDE);
     limits.max_image_height = Some(IMAGE_MAX_SIDE);
     limits.max_alloc = Some(IMAGE_MAX_ALLOC);
     reader.limits(limits.clone());
-    let mut decoder = reader.into_decoder().map_err(|e| e.to_string())?;
+    let mut decoder = patiently(|| reader.into_decoder()).map_err(|e| e.to_string())?;
     // `ImageReader::decode` counts the decoded image against the limit; `into_decoder` does not.
     limits.reserve(decoder.total_bytes()).map_err(|e| e.to_string())?;
     decoder.set_limits(limits).map_err(|e| e.to_string())?;
@@ -1476,6 +1481,21 @@ mod tests {
         assert!(load_image(&image).is_ok());
         fs::remove_file(text).unwrap();
         fs::remove_file(image).unwrap();
+    }
+
+    /// Reading a big image file without the memory for it ended the process.
+    #[test]
+    fn big_image_files_without_memory_for_them_are_not_loaded() {
+        let mut bmp = Vec::new();
+        image::RgbImage::new(1600, 1200).write_to(&mut io::Cursor::new(&mut bmp), image::ImageFormat::Bmp).unwrap();
+        let path = temp("no-memory-big.bmp", &bmp);
+        for refuse in 1..=2 {
+            let (result, refused) = crate::index::tests::refusing(refuse, || load_image(&path));
+            assert!(refused);
+            assert_eq!(result.unwrap_err(), NO_MEMORY);
+        }
+        assert!(load_image(&path).is_ok());
+        fs::remove_file(path).unwrap();
     }
 
     /// Photos taken with the phone held upright were shown lying on their side: the camera

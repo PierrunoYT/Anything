@@ -59,6 +59,7 @@ All notable changes to this project are documented here. The format follows
   the save was reported as done.
 - Development: `python tools/daytona/ci.py` without a platform failed on Python 3.12 and older.
 - `size:` limits with a fraction were off by one byte, as in `size:<1.1kb`.
+- Selecting a large image while the computer was almost out of memory could end Anything.
 - Linux and macOS: a symbolic link into a network share that does not answer could hold up the scan
   for good. Links are no longer followed to see where they lead.
 - `??` in a wildcard search matched the single letter `İ`.
