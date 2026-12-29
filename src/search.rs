@@ -354,25 +354,31 @@ fn parse_size_cmp(value: &str) -> Result<Cmp, String> {
     }
     // Sizes outside 0..i64::MAX bytes are errors; nothing saturates or wraps.
     let after = |n: i64| n.checked_add(1).ok_or_else(|| "size out of range".to_string());
+    // `1.1kb` is 1126.4 bytes: 1126 is less than that, and the first size that is not is 1127.
+    let (down, up): (Round, Round) = (f64::floor, f64::ceil);
     if let Some((lo, hi)) = v.split_once("..") {
-        return Ok(Cmp::Range(parse_bytes(lo)?, after(parse_bytes(hi)?)?));
+        return Ok(Cmp::Range(parse_bytes(lo, up)?, after(parse_bytes(hi, down)?)?));
     }
-    let (ctor, rest): (fn(i64) -> Cmp, &str) = if let Some(r) = v.strip_prefix(">=") {
-        (Cmp::Ge, r)
+    let (ctor, round, rest): (fn(i64) -> Cmp, _, &str) = if let Some(r) = v.strip_prefix(">=") {
+        (Cmp::Ge, up, r)
     } else if let Some(r) = v.strip_prefix("<=") {
-        (Cmp::Le, r)
+        (Cmp::Le, down, r)
     } else if let Some(r) = v.strip_prefix('>') {
-        (Cmp::Gt, r)
+        (Cmp::Gt, down, r)
     } else if let Some(r) = v.strip_prefix('<') {
-        (Cmp::Lt, r)
+        (Cmp::Lt, up, r)
     } else {
-        let exact = parse_bytes(v.trim_start_matches('='))?;
+        let exact = parse_bytes(v.trim_start_matches('='), down)?;
         return Ok(Cmp::Range(exact, after(exact)?));
     };
-    Ok(ctor(parse_bytes(rest)?))
+    Ok(ctor(parse_bytes(rest, round)?))
 }
 
-fn parse_bytes(s: &str) -> Result<i64, String> {
+/// Which way a size with a fraction of a byte is made whole.
+type Round = fn(f64) -> f64;
+
+/// The bytes `s` stands for, made a whole number by `round`.
+fn parse_bytes(s: &str, round: Round) -> Result<i64, String> {
     let s = s.trim();
     let split = s.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(s.len());
     let (num, unit) = s.split_at(split);
@@ -385,7 +391,7 @@ fn parse_bytes(s: &str) -> Result<i64, String> {
         "t" | "tb" => 1024f64.powi(4),
         u => return Err(format!("unknown size unit `{u}` (use kb, mb, gb, tb)")),
     };
-    let bytes = n * mult;
+    let bytes = round(n * mult);
     // `as` would saturate silently; `i64::MAX as f64` already rounds up to 2^63.
     if !bytes.is_finite() || bytes >= i64::MAX as f64 {
         return Err(format!("size `{s}` out of range"));
@@ -1554,6 +1560,24 @@ mod tests {
         assert_eq!(names("!file:m"), ["big.bin", "docs", "Notes.TXT", "src"]);
         assert_eq!(names("!folder:\"o\""), names("!folder:o"));
         assert_eq!(names("!folder:s|z"), ["big.bin", "main.rs", "Notes.TXT", "readme.md"]);
+    }
+
+    /// 1.1 KB is 1126.4 bytes, but was cut to 1126 whichever way sizes were compared with it.
+    #[test]
+    fn fractional_sizes_compare_exactly() {
+        let matches = |q: &str, size| parse_size_cmp(q).unwrap().matches(size);
+        for (q, yes, no) in [
+            ("<1.1kb", 1126, 1127),
+            ("<=1.1kb", 1126, 1127),
+            (">1.1kb", 1127, 1126),
+            (">=1.1kb", 1127, 1126),
+            ("1.1kb..2kb", 1127, 1126),
+            ("0..1.1kb", 1126, 1127),
+            ("<1kb", 1023, 1024),
+            (">=1kb", 1024, 1023),
+        ] {
+            assert!(matches(q, yes) && !matches(q, no), "{q}");
+        }
     }
 
     /// FC-09: out-of-range numbers are errors instead of panics (debug) or wrapped bounds (release).
