@@ -34,6 +34,7 @@ All notable changes to this project are documented here. The format follows
   lost them. The installer now leaves it running and says that it could not be closed.
 - Fast NTFS indexing: files in folders whose names Windows cannot use (other systems can write
   `a:b`) were listed with paths that lead nowhere. They are left out, as in a folder scan.
+- `Shift` with the arrow or page keys in the preview text selected another file instead of text.
 - Development: `python tools/daytona/ci.py` without a platform failed on Python 3.12 and older.
 - Linux and macOS: a symbolic link into a network share that does not answer could hold up the scan
   for good. Links are no longer followed to see where they lead.

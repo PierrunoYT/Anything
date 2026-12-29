@@ -126,12 +126,13 @@ fn close_step(has_background: bool, quitting: bool, notice_shown: bool, window_v
 }
 
 /// Takes a press of `key` without Ctrl, Cmd or Alt. egui's own `consume_key` lets Alt pass as no
-/// modifier, which made Alt+F4 an F4 as well.
+/// modifier, which made Alt+F4 an F4 as well. With Shift, the keys that move select text instead.
 pub fn take_plain_key(input: &mut egui::InputState, key: Key) -> bool {
+    let moves = matches!(key, Key::ArrowDown | Key::ArrowUp | Key::PageDown | Key::PageUp);
     let mut taken = false;
     input.events.retain(|event| {
         let hit = matches!(event, egui::Event::Key { key: pressed_key, modifiers, pressed: true, .. }
-            if *pressed_key == key && !modifiers.alt && modifiers.matches_logically(Modifiers::NONE));
+            if *pressed_key == key && !modifiers.alt && !(moves && modifiers.shift) && modifiers.matches_logically(Modifiers::NONE));
         taken |= hit;
         !hit
     });
@@ -2764,6 +2765,16 @@ mod tests {
             input.events = vec![egui::Event::Key { key: Key::F4, physical_key: None, pressed: true, repeat: false, modifiers }];
             assert_eq!(take_plain_key(&mut input, Key::F4), taken, "{modifiers:?}");
             assert_eq!(input.events.is_empty(), taken);
+        }
+    }
+
+    /// Shift+Down in the preview text selected the next file instead of the next line.
+    #[test]
+    fn shift_leaves_the_moving_keys_to_text() {
+        for (key, taken) in [(Key::ArrowDown, false), (Key::ArrowUp, false), (Key::PageDown, false), (Key::PageUp, false), (Key::Tab, true)] {
+            let mut input = egui::InputState::default();
+            input.events = vec![egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::SHIFT }];
+            assert_eq!(take_plain_key(&mut input, key), taken, "{key:?}");
         }
     }
 
