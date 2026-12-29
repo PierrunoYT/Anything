@@ -158,6 +158,32 @@ pub struct Indexer {
     notify: Arc<dyn Fn() + Send + Sync>,
 }
 
+#[cfg(windows)]
+impl VolumeStatus {
+    /// The status of a drive nothing is known about yet, for its job `generation`.
+    fn new(drive: Drive, generation: u64) -> Self {
+        VolumeStatus {
+            drive,
+            phase: Phase::Waiting,
+            progress: Arc::default(),
+            total: Arc::default(),
+            entries: 0,
+            source: None,
+            built_at: None,
+            build_time: None,
+            refreshing: false,
+            skipped: 0,
+            not_followed: 0,
+            cache_error: None,
+            refresh_error: None,
+            watching: false,
+            watch_error: None,
+            updated_at: None,
+            generation,
+        }
+    }
+}
+
 impl Indexer {
     pub fn new(notify: impl Fn() + Send + Sync + 'static) -> Self {
         let (tx, rx) = unbounded();
@@ -431,13 +457,9 @@ impl Job {
         let mut status = self.status.lock().unwrap_or_else(|e| e.into_inner());
         let s = status.get_mut(&self.drive.letter).filter(|s| s.generation == self.generation)?;
         let generation = self.generations.fetch_add(1, Ordering::Relaxed) + 1;
-        s.generation = generation;
-        s.drive = drive.clone();
-        s.phase = Phase::Waiting;
-        s.refreshing = false;
-        s.watching = false;
-        s.watch_error = None;
-        s.updated_at = None;
+        // Nothing of the old volume's status is about the new one.
+        *s = VolumeStatus::new(drive.clone(), generation);
+        let (progress, total) = (Arc::clone(&s.progress), Arc::clone(&s.total));
         // Under the lock, like a publication, so it is dropped once the drive is superseded too.
         let _ = self.tx.send(IndexEvent::Replaced(drive.clone(), generation));
         drop(status);
@@ -452,8 +474,8 @@ impl Job {
             elevated: self.elevated,
             helper: self.helper.clone(),
             notify: Arc::clone(&self.notify),
-            progress: Arc::clone(&self.progress),
-            total: Arc::clone(&self.total),
+            progress,
+            total,
             max_age: self.max_age,
             force: false,
             has_index: false,
@@ -1377,7 +1399,17 @@ mod tests {
 
         let job = test_job(&indexer, &old, 2);
         job.publish(&sample());
+        job.update(|s| (s.refresh_error, s.skipped) = (Some("unreadable".into()), 7));
+        job.progress.store(100, Ordering::Relaxed);
         let next = job.hand_over(new.clone()).unwrap();
+        {
+            // The old disk's warnings and progress were shown for the new one.
+            let status = indexer.status.lock().unwrap();
+            let s = &status[&'C'];
+            assert!(s.refresh_error.is_none() && s.source.is_none());
+            assert_eq!((s.skipped, s.entries, s.progress.load(Ordering::Relaxed)), (0, 0, 0));
+            assert!(Arc::ptr_eq(&s.progress, &next.progress));
+        }
         assert_eq!(next.generation, 3);
         assert!(!next.has_index);
         assert_eq!(indexer.status.lock().unwrap()[&'C'].drive.volume_id, 2);
