@@ -3,6 +3,7 @@
 | File | Responsibility |
 | --- | --- |
 | `src/main.rs` | Window setup (`eframe`) and app icon; dispatches `--mft-helper` to the helper |
+| `src/renderer.rs` | Direct3D 12 in place of OpenGL on Windows without a graphics driver |
 | `src/app.rs` | The UI: search box, results table, preview/editor, status bar, settings, keys |
 | `src/index.rs` | `VolumeIndex` data model, builder, sort orders, folder sizes, disk cache |
 | `src/index/patch.rs` | Live updates (Windows): applies reported file system changes to a `VolumeIndex` in place |
@@ -336,8 +337,11 @@ is no memory for, after another try without the cached lists. If the thread is g
 
 ## UI
 
-`egui`/`eframe` (OpenGL backend). The results table (`egui_extras::TableBuilder`) only lays out
-visible rows, so millions of results scroll smoothly. Selection is remembered by path and restored
+`egui`/`eframe` (OpenGL backend; on Windows, Direct3D 12 when no window opens with OpenGL, which
+needs a graphics driver). Without a driver the processor draws the frames, slower than `egui` can
+ask for them, so `renderer::finish_frame` waits for each before the next. The results table
+(`egui_extras::TableBuilder`) only lays out visible rows, so millions of results scroll smoothly.
+Selection is remembered by path and restored
 when new results or a new index arrive: a request carries the selected item, and the searcher finds
 its row, as looking through millions of results would hold up the UI thread. If the selection has
 changed meanwhile, the results go back to the searcher for the new item before they are shown.

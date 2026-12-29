@@ -8,6 +8,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Windows: Anything did not start, without any message, on systems without a graphics driver, such as
+  many virtual machines. It now draws its window with Direct3D 12 there, and says so if no window can
+  be opened at all.
 - Windows: "Safely remove" failed for external drives while Anything followed their changes. It now
   lets go of a drive that is being removed.
 - Windows: a folder renamed while its drive was scanned could be missing its contents in the results

@@ -26,6 +26,18 @@ raw-window-handle = "0.6"
 regex = "1.11"
 unicode-normalization = "0.1.25"
 
+# Without a graphics driver (virtual machines, some remote sessions) Windows has no usable OpenGL.
+# Direct3D 12 always works there, in software if need be: `main` falls back to it, through `wgpu`.
+[target.'cfg(windows)'.dependencies.eframe]
+version = "0.38"
+default-features = false
+features = ["wgpu_no_default_features"]
+
+[target.'cfg(windows)'.dependencies.wgpu]
+version = "30"
+default-features = false
+features = ["std", "parking_lot", "dx12", "wgsl"]
+
 # The Win32 calls are made on Windows only.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101", features = [

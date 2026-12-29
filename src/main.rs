@@ -11,6 +11,8 @@ mod mft;
 mod mft_helper;
 mod preview;
 mod quick_bar;
+#[cfg(windows)]
+mod renderer;
 mod search;
 mod session_end;
 mod util;
@@ -44,6 +46,36 @@ fn main() -> eframe::Result {
         memory::commit_stack();
     }
 
+    let result = memory::patiently(run);
+    // The window has gone, so waiting for the tray icon to be removed freezes nothing.
+    hotkey::finish_shutdown();
+    // A release build has no console, so without this it would just not appear.
+    #[cfg(windows)]
+    if let Err(e) = &result {
+        report_failure(&e.to_string());
+    }
+    result
+}
+
+/// Runs the window with OpenGL. On Windows, where OpenGL needs a graphics driver, a window that
+/// cannot open with it is opened with Direct3D 12, which Windows can also draw in software.
+fn run() -> eframe::Result {
+    let started = std::cell::Cell::new(false);
+    let result = run_with(eframe::NativeOptions { renderer: eframe::Renderer::Glow, ..Default::default() }, &started);
+    #[cfg(windows)]
+    if let Err(e) = &result
+        && !started.get()
+    {
+        eprintln!("OpenGL is not available ({e}); using Direct3D 12");
+        let mut options = eframe::NativeOptions::default();
+        renderer::use_direct3d(&mut options);
+        return run_with(options, &started);
+    }
+    result
+}
+
+/// Runs the window until it closes. Sets `started` once the app exists.
+fn run_with(options: eframe::NativeOptions, started: &std::cell::Cell<bool>) -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Anything")
@@ -58,22 +90,32 @@ fn main() -> eframe::Result {
             use winit::platform::macos::EventLoopBuilderExtMacOS;
             builder.with_default_menu(false);
         })),
-        ..Default::default()
+        ..options
     };
-    let result = memory::patiently(|| {
-        eframe::run_native(
-            "Anything",
-            options,
-            Box::new(|cc| {
-                #[cfg(windows)]
+    eframe::run_native(
+        "Anything",
+        options,
+        Box::new(|cc| {
+            started.set(true);
+            #[cfg(windows)]
+            {
+                renderer::started(cc);
                 set_taskbar_icon(cc);
-                Ok(Box::new(app::AnythingApp::new(cc)))
-            }),
-        )
-    });
-    // The window has gone, so waiting for the tray icon to be removed freezes nothing.
-    hotkey::finish_shutdown();
-    result
+            }
+            Ok(Box::new(app::AnythingApp::new(cc)))
+        }),
+    )
+}
+
+/// Tells the user why there is no window.
+#[cfg(windows)]
+fn report_failure(error: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let (text, title) = (wide(&format!("Anything cannot open its window.\n\n{error}")), wide("Anything"));
+    // SAFETY: both strings are NUL-terminated and outlive the call; no owner window.
+    unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR) };
 }
 
 /// The window and taskbar icon, decoded from the PNG baked into the binary.

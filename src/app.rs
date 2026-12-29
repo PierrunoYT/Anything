@@ -2317,6 +2317,8 @@ impl eframe::App for AnythingApp {
     /// Also runs while the window is hidden, when `ui` does not: everything that has to keep going
     /// then (the tray icon, indexing for the bar, closing) belongs here.
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        #[cfg(windows)]
+        crate::renderer::finish_frame();
         // egui does not know of a window hidden in the notification area; the window itself does.
         let hidden = frame.winit_window().and_then(|w| w.is_visible()) == Some(false);
         self.window_visible = !hidden && ctx.input(|i| i.viewport().visible() != Some(false) && i.viewport().minimized != Some(true));
