@@ -231,7 +231,8 @@ Folder sizes are the sum of all files below them, propagated up the parent chain
     it cannot be read, the watcher is not started. When another disk now has the letter, the job
     hands the drive to a new job under a new generation, with the new disk's details and no
     index, which indexes it like a new drive, and tells the window (`IndexEvent::Replaced`,
-    generation-checked like an index): the window takes the new disk's details for later
+    generation-checked like an index; the drive's serial is also read when a job starts and when
+    its scan has ended): the window takes the new disk's details for later
     re-indexes and drops the old disk's index from the search at once. Nothing of the old disk's
     index or changes is kept.
 - **NTFS helper** (`mft_helper.rs`) — the window never needs administrator rights.

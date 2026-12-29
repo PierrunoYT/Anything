@@ -26,6 +26,8 @@ All notable changes to this project are documented here. The format follows
   starts in an X11 session. They now depend on it.
 - Windows: a drive that could not be read at startup (locked, for example) was not looked at again
   until F5. It is now indexed once it can be read.
+- Windows: a disk that took another one's drive letter just before it was indexed was remembered as
+  the old disk.
 - Windows: searching for a drive, as in `d:` or `d: report`, found nothing without a `\` after it.
 - Fast NTFS indexing: a re-index replaced by a newer one just before it finished still sent its
   whole index, which held up the newer one.

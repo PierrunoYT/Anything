@@ -397,6 +397,12 @@ impl Job {
         let mut watcher = self.start_watcher();
         #[cfg(windows)]
         let mut pending = Pending::default();
+        // The drive was looked at before this job started, and another disk may have its letter
+        // since. The watcher holds on to the volume it was started on, so this is checked after.
+        #[cfg(windows)]
+        if let Some(drive) = self.replacement() {
+            return self.hand_over(drive);
+        }
 
         // A cache of another volume that had this letter (a replaced disk) is not this one's.
         if !self.has_index
@@ -419,6 +425,11 @@ impl Job {
                 // A failed scan leaves a cached index without what changed while nothing followed
                 // the drive: it stays behind until a scan succeeds.
                 s.lost |= v.is_none();
+                if v.is_none()
+                    && let Some(drive) = self.replacement()
+                {
+                    return self.hand_over(drive);
+                }
                 index = v.or(index);
                 scanned = s;
             }
@@ -446,6 +457,15 @@ impl Job {
         #[cfg(not(windows))]
         drop(index);
         None
+    }
+
+    /// Another volume that has the drive's letter now, if there is one.
+    #[cfg(windows)]
+    fn replacement(&self) -> Option<Drive> {
+        match resume(self.drive.volume_id, drive_info(self.drive.letter)) {
+            Resume::Replaced(drive) => Some(drive),
+            Resume::Wait | Resume::Same => None,
+        }
     }
 
     /// Gives the drive to a new job for `drive`, another volume that now has its letter, if this
@@ -523,6 +543,12 @@ impl Job {
             result = walk::walk_volume(letter, &self.root(), &self.progress, &skipped, &not_followed, &self.cancel);
         }
 
+        // An index of another disk must not pass for this one's.
+        #[cfg(windows)]
+        let result = result.and_then(|v| {
+            anyhow::ensure!(self.replacement().is_none(), "another disk took the drive's letter");
+            Ok(v)
+        });
         match result {
             Ok(mut v) => {
                 v.volume_id = self.drive.volume_id;
