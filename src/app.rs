@@ -769,9 +769,13 @@ impl AnythingApp {
             && self.preview_request.as_ref() == Some(&preview.path)
         {
             self.preview_request = None;
-            self.preview = Some(preview);
-            if std::mem::take(&mut self.edit_when_ready) {
+            let edit = std::mem::take(&mut self.edit_when_ready);
+            let whole = !preview.needs_full_read();
+            let preview = self.preview.insert(preview);
+            if edit && !whole {
                 self.start_edit();
+            } else if edit && let Err(e) = preview.begin_edit() {
+                self.set_status(e);
             }
         }
 
@@ -876,18 +880,24 @@ impl AnythingApp {
         self.preview_loader.submit(path, is_dir);
     }
 
-    /// Starts editing the loaded preview. A truncated text preview is first read in full on the
-    /// preview thread (the current preview stays visible); editing starts when that arrives.
+    /// Starts editing the file in the preview. It is read again first, in full and on the preview
+    /// thread (the current preview stays visible): the file may have changed since it was selected,
+    /// and edits to the old text could only be saved over the new one. Editing starts when it arrives.
     fn start_edit(&mut self) {
         let Some(p) = self.preview.as_mut() else { return };
-        if p.needs_full_read() {
-            let path = p.path.clone();
-            self.preview_request = Some(path.clone());
-            self.preview_loader.submit_edit(path);
-            self.edit_when_ready = true;
+        if p.editing || !p.can_edit() {
+            // Goes on with the edit, or says why there is none.
+            if let Err(e) = p.begin_edit() {
+                self.set_status(e);
+            }
+            return;
+        }
+        let (path, long) = (p.path.clone(), p.needs_full_read());
+        self.preview_request = Some(path.clone());
+        self.preview_loader.submit_edit(path);
+        self.edit_when_ready = true;
+        if long {
             self.set_status("Reading the whole file for editing…");
-        } else if let Err(e) = p.begin_edit() {
-            self.set_status(e);
         }
     }
 
@@ -2512,6 +2522,32 @@ mod tests {
         wait_for_preview(&mut app);
         update_index(&mut app, &["a2.txt", "a3.txt"]);
         assert_eq!(app.detached_file().as_ref(), Some(&path));
+    }
+
+    /// A file changed in another editor while it stayed selected: editing started from the text
+    /// read before, so saving stopped with a conflict between the two.
+    #[test]
+    fn editing_starts_from_what_the_file_holds_now() {
+        let dir = std::env::temp_dir().join("anything-test-app");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("edited-elsewhere.txt");
+        std::fs::write(&path, "old").unwrap();
+        let mut app = app_showing(&[], "");
+        app.preview = Some(Preview::load(&path, false));
+        std::fs::write(&path, "new").unwrap();
+        app.start_edit();
+        let start = Instant::now();
+        while !app.preview.as_ref().is_some_and(|p| p.editing) {
+            app.poll();
+            assert!(start.elapsed() < Duration::from_secs(10), "editing never started");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(app.preview.as_ref().unwrap().buffer, "new");
+        // F4 again goes on with the same edit.
+        app.preview.as_mut().unwrap().buffer.push('!');
+        app.start_edit();
+        assert!(!app.edit_when_ready);
+        assert_eq!(app.preview.as_ref().unwrap().buffer, "new!");
     }
 
     /// F5 compared only the letters, so the old disk's files stayed in the results and its status

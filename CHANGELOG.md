@@ -32,6 +32,8 @@ All notable changes to this project are documented here. The format follows
   on a drive, and messages meant for the window ran out unseen.
 - Windows installer: updating while the inline editor had unsaved changes closed Anything anyway and
   lost them. The installer now leaves it running and says that it could not be closed.
+- Editing a file that another program had changed since it was selected started from the old text and
+  ended in a conflict. The file is now read again when editing starts.
 - Fast NTFS indexing: files in folders whose names Windows cannot use (other systems can write
   `a:b`) were listed with paths that lead nowhere. They are left out, as in a folder scan.
 - `Shift` with the arrow or page keys in the preview text selected another file instead of text.
