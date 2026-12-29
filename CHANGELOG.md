@@ -15,6 +15,7 @@ All notable changes to this project are documented here. The format follows
   the results until then. It is now removed right away.
 - Windows installer: updating while the inline editor had unsaved changes closed Anything anyway and
   lost them. The installer now leaves it running and says that it could not be closed.
+- Development: `python tools/daytona/ci.py` without a platform failed on Python 3.12 and older.
 
 ## [0.2.0] - 2026-12-23
 

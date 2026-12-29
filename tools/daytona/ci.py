@@ -187,13 +187,15 @@ def check(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("platforms", nargs="*", choices=["linux", "macos"], default=["linux", "macos"])
+    # No list as the default: Python 3.12 and older check it as one choice and reject it.
+    parser.add_argument("platforms", nargs="*", choices=["linux", "macos"], help="default: both")
     parser.add_argument("--keep", action="store_true", help="don't delete the sandboxes afterwards")
     parser.add_argument(
         "--macos-region",
         help="region of the Mac reservation (e.g. us-east-iad-1); default: the API's choice",
     )
     args = parser.parse_args()
+    platforms = args.platforms or ["linux", "macos"]
     if not os.environ.get("DAYTONA_API_KEY"):
         sys.exit("Set DAYTONA_API_KEY (app.daytona.io > Keys).")
 
@@ -209,7 +211,7 @@ def main() -> int:
                     args=(daytona, p, args.macos_region, tarball, sandboxes, results),
                     daemon=True,
                 )
-                for p in dict.fromkeys(args.platforms)
+                for p in dict.fromkeys(platforms)
             }
             try:
                 for t in threads.values():
