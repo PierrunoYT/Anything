@@ -310,18 +310,25 @@ struct Patcher<'a> {
 impl Patcher<'_> {
     /// The entry of the item at `path`. An entry whose name differs in case is that item too,
     /// unless the folder is case-sensitive and the disk has (or had) both: the entry is another
-    /// item then, and the index does not have this one. Only such a difference costs a listing.
+    /// item then, and the index does not have this one. The same goes for every folder on the
+    /// way. Only such a difference costs a listing.
     fn find_item(&self, path: &str) -> Result<Option<u32>, OutOfMemory> {
-        let Some(id) = self.lookup.find(self.v, path) else { return Ok(None) };
-        let Some((parent, name)) = split_last(path) else { return Ok(Some(id)) };
-        let indexed = self.v.name(id);
-        if indexed == name {
-            return Ok(Some(id));
+        let mut found = 0;
+        for (depth, name) in components(path).enumerate() {
+            let Some(id) = self.lookup.child(self.v, found, name) else { return Ok(None) };
+            let indexed = self.v.name(id);
+            if indexed != name {
+                let above: Vec<&str> = components(path).take(depth + 1).collect();
+                if let Some(names) = self.disk.list(&above[..depth].join("\\"))? {
+                    let has = |name: &str| names.iter().any(|(n, _)| n == name);
+                    if has(indexed) && (has(name) || self.disk.stat(&above.join("\\")) == Stat::Missing) {
+                        return Ok(None);
+                    }
+                }
+            }
+            found = id;
         }
-        let Some(names) = self.disk.list(&parent)? else { return Ok(Some(id)) };
-        let has = |name: &str| names.iter().any(|(n, _)| n == name);
-        let another = has(indexed) && (has(name) || self.disk.stat(path) == Stat::Missing);
-        Ok((!another).then_some(id))
+        Ok(Some(found))
     }
 
     fn entry(&self, id: u32) -> Entry {
@@ -1009,6 +1016,11 @@ mod tests {
         applied
     }
 
+    /// Applies a batch that leaves the index behind the disk.
+    fn apply_unchecked(v: &mut VolumeIndex, disk: &FakeDisk, changes: &[Change]) {
+        v.apply(changes, &mut Deferred::default(), disk).unwrap();
+    }
+
     fn path(p: &str) -> Change {
         Change::Path(p.to_owned())
     }
@@ -1237,6 +1249,32 @@ mod tests {
         apply(&mut v, &disk, &[Change::Added("Src".into()), Change::Added("src".into()), path(r"src\b")]);
         disk.delete("src");
         apply(&mut v, &disk, &[path(r"src\b"), path("src")]);
+    }
+
+    /// Only the last name of a path was told apart by case: a change in a new `src` was taken for
+    /// one in the `Src` next to it, and changed, removed or added files there.
+    #[test]
+    fn folders_that_differ_only_in_case_are_told_apart() {
+        let mut disk = FakeDisk { case_sensitive: true, ..FakeDisk::default() };
+        disk.put("Src", dir());
+        disk.put(r"Src\a", file(1, 1));
+        disk.put(r"Src\sub", dir());
+        let before = disk.scan();
+        disk.put("src", dir());
+        disk.put(r"src\a", file(2, 2));
+        disk.put(r"src\sub", dir());
+        disk.put(r"src\sub\b", file(3, 3));
+        // The change below the new folder comes before the folder's own.
+        for first in [r"src\a", r"src\sub\b", r"src\gone"] {
+            let mut v = before.clone();
+            apply_unchecked(&mut v, &disk, &[path(first)]);
+            assert!(contents(&v).iter().any(|c| c.0 == r"T:\Src\a" && c.2 == 1), "{first}");
+            assert!(!contents(&v).iter().any(|c| c.0 == r"T:\Src\sub\b"), "{first}");
+            apply(&mut v, &disk, &[Change::Added("src".into())]);
+        }
+        let mut v = before.clone();
+        disk.delete(r"src\a");
+        apply(&mut v, &disk, &[path(r"src\a"), Change::Added("src".into())]);
     }
 
     /// Editors save by writing a temporary file and renaming it over the original.

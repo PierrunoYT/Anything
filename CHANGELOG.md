@@ -18,6 +18,8 @@ All notable changes to this project are documented here. The format follows
   theirs, so a script with relative paths worked on the wrong files.
 - Fast NTFS indexing: a folder Anything cannot list lost its contents in the results when a change to
   the folder was reported.
+- Windows: in a case-sensitive folder, a change in a new folder `src` could change, add or remove
+  files of the `Src` next to it in the results.
 - Windows: when the re-index of an outdated index failed at startup, it was not tried again, and
   what had changed while Anything was closed stayed missing.
 - Windows: renaming a file to a name that is not valid Unicode could replace another file in the
