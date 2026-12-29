@@ -285,7 +285,13 @@ mod sys {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::path::Path;
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Condvar, Mutex};
+    use std::time::Duration;
+    use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
+        CM_NOTIFY_ACTION, CM_NOTIFY_ACTION_DEVICEQUERYREMOVE, CM_NOTIFY_EVENT_DATA, CM_NOTIFY_FILTER, CM_NOTIFY_FILTER_0, CM_NOTIFY_FILTER_0_1,
+        CM_NOTIFY_FILTER_TYPE_DEVICEHANDLE, CM_Register_Notification, CM_Unregister_Notification, CR_SUCCESS, HCMNOTIFICATION,
+    };
     use windows_sys::Win32::Foundation::{
         ERROR_IO_INCOMPLETE, ERROR_NOTIFY_ENUM_DIR, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
@@ -397,6 +403,118 @@ mod sys {
         }
     }
 
+    /// How long Windows is kept waiting for the watched folder to be closed.
+    const RELEASE_TIMEOUT: Duration = Duration::from_secs(3);
+
+    /// Shared with [`on_device_event`], which Windows calls on a thread of its own.
+    #[derive(Default)]
+    pub struct Release {
+        /// The user asked to remove the drive, which an open handle on it prevents.
+        asked: AtomicBool,
+        closed: Mutex<bool>,
+        changed: Condvar,
+    }
+
+    /// Hears of the drive's safe removal until dropped.
+    pub struct RemovalNotice {
+        notice: HCMNOTIFICATION,
+        /// From `Box::into_raw`; read by the callback, and freed once it cannot run any more.
+        release: *mut Release,
+    }
+
+    impl RemovalNotice {
+        /// For the drive the open folder `h` is on. `None` when Windows does not tell: the drive
+        /// is watched all the same.
+        pub fn register(h: HANDLE) -> Option<RemovalNotice> {
+            let filter = CM_NOTIFY_FILTER {
+                cbSize: size_of::<CM_NOTIFY_FILTER>() as u32,
+                Flags: 0,
+                FilterType: CM_NOTIFY_FILTER_TYPE_DEVICEHANDLE,
+                Reserved: 0,
+                u: CM_NOTIFY_FILTER_0 { DeviceHandle: CM_NOTIFY_FILTER_0_1 { hTarget: h } },
+            };
+            let release = Box::into_raw(Box::<Release>::default());
+            let mut notice: HCMNOTIFICATION = std::ptr::null_mut();
+            // SAFETY: `filter` is initialised for its type and `notice` writable; `release` stays
+            // allocated until the notice is unregistered (`drop`).
+            let result = unsafe { CM_Register_Notification(&filter, release.cast(), Some(on_device_event), &mut notice) };
+            if result != CR_SUCCESS {
+                // SAFETY: from `Box::into_raw` above; nothing was registered that could use it.
+                drop(unsafe { Box::from_raw(release) });
+                return None;
+            }
+            Some(RemovalNotice { notice, release })
+        }
+
+        fn release(&self) -> &Release {
+            // SAFETY: allocated for as long as `self` lives, and only ever shared.
+            unsafe { &*self.release }
+        }
+
+        fn asked(&self) -> bool {
+            self.release().asked.load(Ordering::Relaxed)
+        }
+
+        /// Lets a waiting callback return: the folder is closed.
+        fn closed(&self) {
+            let release = self.release();
+            *release.closed.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            release.changed.notify_all();
+        }
+    }
+
+    impl Drop for RemovalNotice {
+        fn drop(&mut self) {
+            // Unregistering waits for a running callback, which must not wait for the timeout.
+            self.closed();
+            // SAFETY: registered in `register`, unregistered only here and not by the callback.
+            // Afterwards the callback does not run any more, so `release` can be freed.
+            unsafe {
+                CM_Unregister_Notification(self.notice);
+                drop(Box::from_raw(self.release));
+            }
+        }
+    }
+
+    /// Asks the watcher to close the folder and waits until it has: Windows checks for open
+    /// handles once this returns. The drive is never refused.
+    unsafe extern "system" fn on_device_event(
+        _notice: HCMNOTIFICATION,
+        context: *const core::ffi::c_void,
+        action: CM_NOTIFY_ACTION,
+        _data: *const CM_NOTIFY_EVENT_DATA,
+        _size: u32,
+    ) -> u32 {
+        if action == CM_NOTIFY_ACTION_DEVICEQUERYREMOVE {
+            // SAFETY: the `Release` given to `register`, alive until the notice is unregistered.
+            let release = unsafe { &*context.cast::<Release>() };
+            release.asked.store(true, Ordering::Relaxed);
+            let closed = release.closed.lock().unwrap_or_else(|e| e.into_inner());
+            drop(release.changed.wait_timeout_while(closed, RELEASE_TIMEOUT, |closed| !*closed));
+        }
+        0
+    }
+
+    /// Plays the removal of the drive: whether Windows would be told that it can go on only once
+    /// the folder is closed.
+    #[cfg(test)]
+    pub fn waits_until_closed(notice: &RemovalNotice) -> bool {
+        let release = notice.release as usize;
+        let windows = std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            // SAFETY: as Windows calls it; the caller's `notice` outlives this thread, joined below.
+            unsafe { on_device_event(std::ptr::null_mut(), release as *const _, CM_NOTIFY_ACTION_DEVICEQUERYREMOVE, std::ptr::null(), 0) };
+            start.elapsed()
+        });
+        while !notice.asked() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        let waited = !windows.is_finished();
+        notice.closed();
+        waited && windows.join().unwrap() < RELEASE_TIMEOUT
+    }
+
     /// The result of the read started with `ov` (the bytes it wrote, or its error), once Windows
     /// is done with `ov` and its buffer. Asks without waiting on the event, so completion is
     /// established even when waiting on the event failed.
@@ -448,6 +566,7 @@ mod sys {
         }
         // SAFETY: `event` is a valid handle that nothing else owns.
         let event = unsafe { OwnedHandle::from_raw_handle(event) };
+        let removal = RemovalNotice::register(h);
         // Declared after `event` and `dir`, so it is dropped before they are closed.
         let io = Io::new();
         let filter = FILE_NOTIFY_CHANGE_FILE_NAME
@@ -491,6 +610,15 @@ mod sys {
                 if stop() {
                     // SAFETY: as above.
                     unsafe { cancel(h, io.ov) };
+                    return;
+                }
+                if let Some(removal) = removal.as_ref().filter(|r| r.asked()) {
+                    // SAFETY: as above.
+                    unsafe { cancel(h, io.ov) };
+                    drop(dir);
+                    removal.closed();
+                    // The job looks for the drive again, in case it stays after all.
+                    out.fail("the drive is being removed".into());
                     return;
                 }
             }
@@ -615,6 +743,16 @@ mod tests {
         assert_eq!(watcher.failure(), None);
         out.fail("the drive went away".into());
         assert_eq!(watcher.failure().as_deref(), Some("the drive went away"));
+    }
+
+    /// An open handle keeps Windows from removing a drive safely, so the watcher hears of it and
+    /// closes its own. Removing a drive cannot be tested here; the callback is called instead.
+    #[test]
+    fn the_folder_is_closed_when_its_drive_is_removed() {
+        let dir = sys::open(&crate::util::fs_path(&std::env::temp_dir().to_string_lossy())).unwrap();
+        let notice = sys::RemovalNotice::register(std::os::windows::io::AsRawHandle::as_raw_handle(&dir));
+        assert!(notice.is_some(), "Windows does not tell about the drive's removal");
+        assert!(sys::waits_until_closed(&notice.unwrap()));
     }
 
     /// Changes made on disk right after `start` returns reach the watcher, and patching a scanned

@@ -8,6 +8,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Windows: "Safely remove" failed for external drives while Anything followed their changes. It now
+  lets go of a drive that is being removed.
 - Windows: a folder renamed while its drive was scanned could be missing its contents in the results
   until the next full scan.
 - Windows: a deleted or renamed file could stay in the results when a program had used its short

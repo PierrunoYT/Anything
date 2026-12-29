@@ -29,6 +29,7 @@ unicode-normalization = "0.1.25"
 # The Win32 calls are made on Windows only.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101", features = [
+    "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Security",

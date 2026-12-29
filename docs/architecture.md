@@ -223,7 +223,9 @@ Folder sizes are the sum of all files below them, propagated up the parent chain
     index at startup. A drive that has no index at all, because it could not be read (locked, for
     example), is looked for like one whose watcher failed, and scanned once it can be. When the watcher
     fails (the drive was unplugged, locked or dismounted), it is started again after 30 s,
-    doubling up to 10 minutes, and the drive is scanned again once it runs. While no watcher
+    doubling up to 10 minutes, and the drive is scanned again once it runs. The watcher also ends
+    when the user removes the drive safely (`CM_Register_Notification`), as Windows refuses that
+    while its handle on the drive is open. While no watcher
     runs, no change is applied. Before it starts again, the drive's volume serial is read; while
     it cannot be read, the watcher is not started. When another disk now has the letter, the job
     hands the drive to a new job under a new generation, with the new disk's details and no
