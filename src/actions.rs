@@ -109,19 +109,31 @@ fn shell_execute(verb: &str, file: &Path, mask: u32) -> io::Result<()> {
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
     let verb = wide(verb);
     let item = ItemIdList::parse(file)?;
+    let folder = start_folder(file);
     // SAFETY: zero is a valid initial state for this plain struct.
     let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
     info.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
     info.fMask = SEE_MASK_NOASYNC | SEE_MASK_IDLIST | mask;
     info.lpVerb = verb.as_ptr();
     info.lpIDList = item.0.cast();
+    info.lpDirectory = folder.as_ref().map_or(std::ptr::null(), |f| f.as_ptr());
     info.nShow = SW_SHOWNORMAL;
-    // SAFETY: `info` is initialised, and its verb and item list outlive the call.
+    // SAFETY: `info` is initialised, and its verb, item list and folder outlive the call.
     if unsafe { ShellExecuteExW(&mut info) } != 0 {
         return Ok(());
     }
     let last = io::Error::last_os_error();
     shell_failure(last, info.hInstApp as isize).map_or(Ok(()), Err)
+}
+
+/// The folder `file` starts in: its own, as from Explorer. Without one it would be Anything's, and a
+/// script that deletes `*.log` would do so there. `None` for a folder too long to start a program in.
+#[cfg(windows)]
+fn start_folder(file: &Path) -> Option<Vec<u16>> {
+    use windows_sys::Win32::Foundation::MAX_PATH;
+    let folder = wide(&file.parent()?.to_string_lossy());
+    // `CreateProcessW` also needs room for a `\` at the end.
+    (folder.len() < MAX_PATH as usize).then_some(folder)
 }
 
 /// The error to report for a failed `ShellExecuteExW`, given the thread's last error and

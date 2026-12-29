@@ -8,6 +8,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Windows: scripts and programs opened from Anything started in Anything's own folder instead of
+  theirs, so a script with relative paths worked on the wrong files.
 - Linux: the packages did not ask for `libxkbcommon-x11`, without which Anything ends right after it
   starts in an X11 session. They now depend on it.
 - Fast NTFS indexing: a file deleted in a folder you have no access to (as Windows services do all
