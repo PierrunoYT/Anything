@@ -413,7 +413,11 @@ impl QuickBar {
     }
 
     fn row(&mut self, ui: &mut egui::Ui, i: usize, hit: Hit) -> bool {
-        let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_HEIGHT), egui::Sense::click());
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_HEIGHT), egui::Sense::hover());
+        // Known by its path, not its place: when a live update moves the rows between pressing and
+        // releasing the button, the click must not open what has taken the place.
+        let path = self.shown.volume(hit.vol).full_path(hit.idx);
+        let resp = ui.interact(rect, ui.scope_id().with(path), egui::Sense::click());
         // Only a moving pointer selects: the bar may open with the pointer resting over a row.
         if resp.hovered() && ui.input(|inp| inp.pointer.delta() != egui::Vec2::ZERO) {
             self.selected = i;
@@ -789,6 +793,37 @@ mod tests {
         bar.set_index(index(&[("code.lnk", 0), ("code.exe", 0)]).0);
         finish_search(&mut bar);
         assert_eq!(bar.selected, 0, "the selected item is gone");
+    }
+
+    /// The button goes down on one result, a live update puts another one there, and the button
+    /// comes up: the click used to open the one that had taken the place.
+    #[test]
+    fn a_click_opens_the_item_that_was_pressed() {
+        let ctx = egui::Context::default();
+        let mut bar = bar_showing_rows();
+        // One pass of the rows: the name of the one clicked in it.
+        let pass = |bar: &mut QuickBar, events: Vec<egui::Event>| {
+            let mut clicked = None;
+            let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                for (i, hit) in bar.rows.clone().into_iter().enumerate() {
+                    if bar.row(ui, i, hit) {
+                        clicked = Some(bar.shown.volume(hit.vol).name(hit.idx).to_owned());
+                    }
+                }
+            });
+            output.textures_delta.clear();
+            clicked
+        };
+        let at = egui::pos2(50.0, ROW_HEIGHT / 2.0);
+        let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        pass(&mut bar, vec![egui::Event::PointerMoved(at)]);
+        assert_eq!(pass(&mut bar, vec![button(true)]), None);
+        assert_eq!(pass(&mut bar, vec![button(false)]).as_deref(), Some("code.exe"));
+
+        pass(&mut bar, vec![button(true)]);
+        bar.rows.swap(0, 1);
+        let clicked = pass(&mut bar, vec![button(false)]);
+        assert_ne!(clicked.as_deref(), Some("code.txt"), "opened what took the place");
     }
 
     #[test]

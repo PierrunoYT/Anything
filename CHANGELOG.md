@@ -16,6 +16,8 @@ All notable changes to this project are documented here. The format follows
 - Fast NTFS indexing: a file deleted in a folder you have no access to (as Windows services do all
   the time) made Anything read the whole drive again, as often as every five minutes, and stayed in
   the results until then. It is now removed right away.
+- Quick search: a click could open another file when a live update moved the results while the mouse
+  button was down.
 - Windows installer: updating while the inline editor had unsaved changes closed Anything anyway and
   lost them. The installer now leaves it running and says that it could not be closed.
 - Development: `python tools/daytona/ci.py` without a platform failed on Python 3.12 and older.
