@@ -164,7 +164,9 @@ Folder sizes are the sum of all files below them, propagated up the parent chain
     the walk, links not entered). A folder reported as new where the index already has one is read
     again: it may be another folder moved to the place of a deleted one, and Windows reports a
     move between folders as a removal and an addition of the folder alone. One that is gone is
-    removed, a folder with its subtree. One that
+    removed, a folder with its subtree. Windows may report an item by its 8.3 name, and for one
+    that is gone nothing tells the long name: the folder it was in is then listed, and what is no
+    longer there removed. One that
     exists is updated (attributes, size, time, and the name's case). A path whose folder is gone
     too is held back (`Deferred`, kept from batch to batch): a rename of that folder, in this
     batch or a later one, checks it again at the new place, and a deletion of the folder removes

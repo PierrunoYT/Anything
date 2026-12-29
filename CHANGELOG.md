@@ -10,6 +10,8 @@ All notable changes to this project are documented here. The format follows
 
 - Windows: a folder renamed while its drive was scanned could be missing its contents in the results
   until the next full scan.
+- Windows: a deleted or renamed file could stay in the results when a program had used its short
+  name (`LONGNA~1.TXT`).
 - Windows: scripts and programs opened from Anything started in Anything's own folder instead of
   theirs, so a script with relative paths worked on the wrong files.
 - Fast NTFS indexing: a folder Anything cannot list lost its contents in the results when a change to

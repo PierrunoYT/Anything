@@ -23,7 +23,7 @@ use super::{
 };
 use crate::memory::{OutOfMemory, try_filled, try_push, try_room};
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// What the file system reports about one item.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,6 +134,13 @@ fn walked_dir(attrs: u32) -> bool {
     attrs & ATTR_DIRECTORY != 0 && attrs & ATTR_REPARSE_POINT == 0
 }
 
+/// Whether `name` looks like the 8.3 name Windows makes for a long one (`LONGNA~1.TXT`).
+fn is_short_name(name: &str) -> bool {
+    let (base, ext) = name.rsplit_once('.').unwrap_or((name, ""));
+    let number = base.rsplit_once('~').filter(|(start, _)| !start.is_empty()).map_or("", |(_, n)| n);
+    base.chars().count() <= 8 && ext.chars().count() <= 3 && !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// Folders and files are different kinds; so are folders whose contents are indexed below them
 /// and links (junctions, mount points), whose contents are not.
 fn kind(attrs: u32) -> (bool, bool) {
@@ -238,6 +245,7 @@ impl VolumeIndex {
             dated: Vec::new(),
             dir_moved: false,
             deferred: std::mem::take(&mut deferred.paths),
+            compared: HashSet::new(),
             out_of_room: false,
             changed: false,
         };
@@ -293,6 +301,8 @@ struct Patcher<'a> {
     dir_moved: bool,
     /// Paths whose folder was gone when they were checked (see [`Deferred::paths`]).
     deferred: BTreeMap<(String, String), Waiting>,
+    /// Folders compared with the disk because of a short name (see [`Patcher::compare_folder`]).
+    compared: HashSet<String>,
     out_of_room: bool,
     changed: bool,
 }
@@ -337,7 +347,8 @@ impl Patcher<'_> {
             return Ok(());
         }
         match (found, stat) {
-            (_, Stat::Unknown) | (None, Stat::Missing) => Ok(()),
+            (_, Stat::Unknown) => Ok(()),
+            (None, Stat::Missing) => self.compare_folder(path),
             (Some(id), Stat::Missing) => self.remove(id),
             (Some(id), Stat::Found(m)) => {
                 // A new folder where the index has one may be another folder (`dist` deleted, and
@@ -354,6 +365,31 @@ impl Patcher<'_> {
             }
             (None, Stat::Found(m)) => self.add(path, m),
         }
+    }
+
+    /// Something the index does not know is gone from `path`. Windows may report an item by its
+    /// short name, and once it is gone nothing tells its long one, under which the index has it:
+    /// what the index has in that folder and the disk does not is removed.
+    fn compare_folder(&mut self, path: &str) -> Result<(), OutOfMemory> {
+        let Some((parent, name)) = split_last(path) else { return Ok(()) };
+        // Once per batch: the disk is as it is now for all of its changes.
+        if !is_short_name(name) || !self.compared.insert(parent.to_lowercase()) {
+            return Ok(());
+        }
+        let Some(dir) = self.find_item(&parent)? else { return Ok(()) };
+        let Some(items) = self.disk.list(&parent)? else { return Ok(()) };
+        let there: HashSet<&str> = items.iter().map(|(name, _)| name.as_str()).collect();
+        let mut gone = Vec::new();
+        for (i, e) in self.v.entries.iter().enumerate().skip(1) {
+            if e.parent == dir && !there.contains(self.v.name(i as u32)) {
+                try_push(&mut gone, self.v.name(i as u32).to_owned())?;
+            }
+        }
+        for name in gone {
+            let path = if parent.is_empty() { name } else { format!("{parent}\\{name}") };
+            self.refresh(&path, false)?;
+        }
+        Ok(())
     }
 
     /// Holds the change at `path` back until its folder's rename or removal (see [`Deferred`]).
@@ -1012,6 +1048,38 @@ mod tests {
         disk.denied.insert("src".into());
         assert!(!v.apply(&[path("src")], &mut Deferred::default(), &disk).unwrap().changed);
         assert!(contents(&v).iter().any(|c| c.0 == r"T:\src\main.rs"));
+    }
+
+    /// A folder that could be checked but not listed counted as empty when it was reported as
+    /// new, and lost everything the NTFS reader had found in it.
+    #[test]
+    fn folders_that_cannot_be_listed_keep_their_contents() {
+        let mut disk = sample_disk();
+        let mut v = disk.scan();
+        disk.unlistable.insert(r"docs\old".into());
+        assert!(!apply(&mut v, &disk, &[Change::Added(r"docs\old".into())]).changed);
+    }
+
+    /// Windows may report a deleted or renamed file by its short name, which the index does not
+    /// know: the file stayed in the results.
+    #[test]
+    fn items_reported_gone_by_their_short_name_are_removed() {
+        let mut disk = sample_disk();
+        disk.put(r"docs\Long Report.txt", file(7, 1));
+        disk.put(r"docs\Long Report 2.txt", file(8, 1));
+        disk.put("A long folder", dir());
+        disk.put(r"A long folder\x", file(1, 1));
+        let mut v = disk.scan();
+        disk.delete(r"docs\Long Report.txt");
+        assert!(apply(&mut v, &disk, &[path(r"docs\LONGRE~1.TXT")]).changed);
+        disk.rename(r"docs\Long Report 2.txt", r"docs\b.txt");
+        apply(&mut v, &disk, &[renamed(r"docs\LONGRE~2.TXT", r"docs\b.txt")]);
+        disk.delete("A long folder");
+        apply(&mut v, &disk, &[path("ALONGF~1")]);
+
+        for (name, short) in [("LONGRE~1.TXT", true), ("A~12", true), ("~$report.doc", false), ("a.txt~", false), ("~1.tmp", false), ("x~RF1.TMP", false)] {
+            assert_eq!(is_short_name(name), short, "{name}");
+        }
     }
 
     /// A file deleted in a folder without access: the folder counted as gone, so the change waited
