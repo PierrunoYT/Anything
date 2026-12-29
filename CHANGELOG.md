@@ -8,6 +8,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Windows: a folder renamed while its drive was scanned could be missing its contents in the results
+  until the next full scan.
 - Windows: scripts and programs opened from Anything started in Anything's own folder instead of
   theirs, so a script with relative paths worked on the wrong files.
 - Linux: the packages did not ask for `libxkbcommon-x11`, without which Anything ends right after it

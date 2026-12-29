@@ -611,14 +611,23 @@ impl Job {
         // Changes lost before the scan started are in what it reads.
         w.take_overflow();
         let done = AtomicBool::new(false);
-        let (v, lost) = std::thread::scope(|s| {
+        let queue = &mut *pending;
+        let (v, mut lost) = std::thread::scope(|s| {
             let done = &done;
-            let drain = std::thread::Builder::new().spawn_scoped(s, move || drain(w, done, pending));
+            let drain = std::thread::Builder::new().spawn_scoped(s, move || drain(w, done, queue));
             let v = self.scan(have_index);
             done.store(true, Ordering::Relaxed);
             // Without the thread the changes wait in the watcher, which notes when they are too many.
             (v, drain.is_ok_and(|drain| drain.join().expect("draining changes does not panic")))
         });
+        // The folder scan reads folders by path: one renamed before its turn came was not found
+        // any more and is empty in the index. The NTFS reader knows them by number.
+        if v.as_ref().is_some_and(|v| matches!(v.source, Source::Walk)) {
+            while let Some(batch) = w.recv(Duration::ZERO) {
+                lost |= !pending.add(batch);
+            }
+            lost |= !pending.reread_renamed();
+        }
         (v, Scanned { took: started.elapsed(), lost: lost || w.take_overflow() })
     }
 
@@ -850,6 +859,30 @@ impl Pending {
                 return false;
             }
         }
+        true
+    }
+
+    /// Has every renamed item read from the disk, with everything in it, instead of trusting what
+    /// the index has below its old path. Returns false, dropping everything, without the memory.
+    fn reread_renamed(&mut self) -> bool {
+        let renames = self.changes.iter().filter(|c| matches!(c, Change::Renamed { .. })).count();
+        let mut changes = Vec::new();
+        if changes.try_reserve_exact(self.changes.len() + renames).is_err() {
+            self.clear();
+            return false;
+        }
+        for change in self.changes.drain(..) {
+            let added = match &change {
+                Change::Renamed { to, .. } => Some(Change::Added(to.clone())),
+                _ => None,
+            };
+            changes.push(change);
+            if let Some(added) = added {
+                self.bytes += change_bytes(&added);
+                changes.push(added);
+            }
+        }
+        self.changes = changes;
         true
     }
 
@@ -1375,6 +1408,18 @@ mod tests {
         let lost = (0..MAX_PENDING_BYTES >> 16).any(|i| !pending.add(vec![p(&format!("{long}{i}"))]));
         assert!(lost);
         assert!(pending.take().is_empty());
+    }
+
+    /// See `a_folder_renamed_before_it_was_scanned_is_read` in `index::patch`.
+    #[cfg(windows)]
+    #[test]
+    fn items_renamed_during_a_folder_scan_are_read_again() {
+        let renamed = |from: &str, to: &str| Change::Renamed { from: from.into(), to: to.into() };
+        let mut pending = Pending::default();
+        assert!(pending.add(vec![renamed("a", "b"), Change::Path("x".into()), renamed("b", "c")]));
+        assert!(pending.reread_renamed());
+        let added = |p: &str| Change::Added(p.into());
+        assert_eq!(pending.take(), [renamed("a", "b"), added("b"), Change::Path("x".into()), renamed("b", "c"), added("c")]);
     }
 
     /// A drive whose index (the sample one) has `readme.md` at `size`.

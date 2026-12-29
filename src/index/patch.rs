@@ -1021,6 +1021,27 @@ mod tests {
         assert!(applied.changed && !applied.rescan && deferred.is_empty());
     }
 
+    /// A folder scan lists a folder's name first and reads it later: renamed in between, it was
+    /// indexed empty, and the rename moved the empty folder. The job adds an [`Change::Added`].
+    #[test]
+    fn a_folder_renamed_before_it_was_scanned_is_read() {
+        let mut disk = sample_disk();
+        let mut unread = sample_disk();
+        unread.delete(r"docs\old\a.txt");
+        let mut v = unread.scan();
+        disk.rename(r"docs\old", r"docs\new");
+        let added = |p: &str| Change::Added(p.to_owned());
+        apply(&mut v, &disk, &[renamed(r"docs\old", r"docs\new"), added(r"docs\new")]);
+        assert!(contents(&v).iter().any(|c| c.0 == r"T:\docs\new\a.txt"));
+
+        // Renamed twice.
+        let mut v = unread.scan();
+        disk.rename(r"docs\new", r"docs\last");
+        let changes =
+            [renamed(r"docs\old", r"docs\new"), added(r"docs\new"), renamed(r"docs\new", r"docs\last"), added(r"docs\last")];
+        apply(&mut v, &disk, &changes);
+    }
+
     /// A folder copied or extracted in may be reported as one change: its contents are listed.
     #[test]
     fn new_folders_are_added_with_their_contents() {

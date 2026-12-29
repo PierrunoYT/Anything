@@ -156,6 +156,8 @@ Folder sizes are the sum of all files below them, propagated up the parent chain
   The job collects them (a path already waiting is not queued twice, up to 16 MiB; more count as
   lost) and applies them at most once a second, waiting twenty times as long as the last batch
   took (up to 30 s), so a busy drive costs a few percent of a core at most.
+  The folder scan reads folders by path, so one renamed before its turn is empty in its index:
+  every item renamed while a folder scan ran is read from the disk again.
   - **Reconciling.** A change only names a path. `VolumeIndex::apply` compares the index with the
     disk at that path now, so late, repeated or reordered changes are harmless. An item that
     exists but is not in the index is added, a new folder with everything below it (listed like
