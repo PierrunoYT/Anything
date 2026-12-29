@@ -44,6 +44,8 @@ All notable changes to this project are documented here. The format follows
   button was down.
 - Windows: while Anything was hidden in the notification area, it went on searching at every change
   on a drive, and messages meant for the window ran out unseen.
+- The first character typed in the inline editor right before the window closed was lost without a
+  question.
 - Windows installer: updating while the inline editor had unsaved changes closed Anything anyway and
   lost them. The installer now leaves it running and says that it could not be closed.
 - Editing a file that another program had changed since it was selected started from the old text and

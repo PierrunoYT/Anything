@@ -652,6 +652,22 @@ impl AnythingApp {
         }
     }
 
+    /// Keeps the program open when the pass that would end it has taken the first character of an
+    /// edit, or started a save: whether to close was decided before that.
+    fn keep_open_for_edits(&mut self, ctx: &egui::Context) {
+        let ends = self.allow_close || self.quitting || self.background.is_none();
+        if !ends || !self.has_unsaved() || !ctx.input(|i| i.viewport().close_requested()) {
+            return;
+        }
+        self.allow_close = false;
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        match self.saving.as_mut() {
+            Some(saving) => saving.then = Some(Pending::Close),
+            None => self.pending = Some(Pending::Close),
+        }
+        ctx.request_repaint();
+    }
+
     fn poll_background(&mut self, ctx: &egui::Context) {
         if self.options != SearchOptions::default() {
             // The user has chosen options again since a query came from the bar.
@@ -2342,6 +2358,7 @@ impl eframe::App for AnythingApp {
         self.editor_confirm_modal(&ctx);
         self.close_notice_modal(&ctx);
         self.was_typing_in = typing_in(&ctx);
+        self.keep_open_for_edits(&ctx);
         // Windows can ask before the next pass, right after the first character typed.
         self.update_session_end();
     }
