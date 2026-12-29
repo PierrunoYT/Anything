@@ -359,7 +359,11 @@ impl VolumeBuilder {
     /// Sums up the folder sizes and sorts the entries. Fails when the memory for that is not
     /// available, instead of aborting the process: the tables take hundreds of megabytes on a
     /// drive with millions of files.
+    /// `build_time`: how long the scan took until now.
     pub fn finish(mut self, source: Source, build_time: Duration) -> io::Result<VolumeIndex> {
+        // Changes since the scan started may be missing, so that is how old the index is.
+        let now = SystemTime::now();
+        let built_at = now.checked_sub(build_time).unwrap_or(now);
         self.check_capacity()?;
         compute_folder_sizes(&mut self.entries)?;
 
@@ -400,7 +404,7 @@ impl VolumeBuilder {
             letter: self.letter,
             volume_id: 0,
             source,
-            built_at: SystemTime::now(),
+            built_at,
             build_time,
             names: self.names,
             lower: self.lower,
@@ -1330,6 +1334,14 @@ pub mod tests {
         assert_eq!(names(&v, &v.by_path), ["big.bin", "docs", "src", "Notes.TXT", "readme.md", "main.rs"]);
         assert_eq!(names(&v, &v.by_size)[5], "big.bin");
         assert_eq!(names(&v, &v.by_date)[0], "big.bin");
+    }
+
+    /// An index is as old as the start of its scan: what changed since then may be missing.
+    #[test]
+    fn an_index_is_dated_by_the_start_of_its_scan() {
+        let hour = Duration::from_secs(3600);
+        let v = VolumeBuilder::new('C').finish(Source::Walk, hour).unwrap();
+        assert!(v.built_at.elapsed().unwrap() >= hour);
     }
 
     /// FC-19: folder sizes that add up past `u64::MAX` panicked in debug builds and wrapped in
