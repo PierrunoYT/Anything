@@ -59,6 +59,8 @@ All notable changes to this project are documented here. The format follows
 - `Shift` with the arrow or page keys in the preview text selected another file instead of text.
 - Windows: when **Overwrite** created a deleted file again and another program renamed it meanwhile,
   the save was reported as done.
+- Linux and macOS: a private file that **Overwrite** created again after it was deleted could be read
+  by other users. It now keeps its permissions.
 - Development: `python tools/daytona/ci.py` without a platform failed on Python 3.12 and older.
 - `size:` limits with a fraction were off by one byte, as in `size:<1.1kb`.
 - Selecting a large image while the computer was almost out of memory could end Anything.

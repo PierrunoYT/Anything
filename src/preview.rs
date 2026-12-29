@@ -170,6 +170,9 @@ pub struct Preview {
     pub not_editable: Option<String>,
     /// The complete file as it was read; `None` until the whole file has been read.
     loaded: Option<FileVersion>,
+    /// Who may do what with the file: it keeps that when a save has to create it again.
+    #[cfg(unix)]
+    permissions: Option<fs::Permissions>,
     /// The whole text of a truncated preview, read on the preview thread for editing.
     edit_text: Option<String>,
     /// Saves end every line with CRLF (else LF).
@@ -265,6 +268,8 @@ impl Preview {
             conflict_file: None,
             not_editable: None,
             loaded: None,
+            #[cfg(unix)]
+            permissions: None,
             edit_text: None,
             crlf: false,
             mixed_newlines: false,
@@ -278,6 +283,10 @@ impl Preview {
                 return p;
             }
         };
+        #[cfg(unix)]
+        {
+            p.permissions = Some(meta.permissions());
+        }
         // Check before reading content, enumerating folders, or handing images to egui.
         // Cloud placeholders must not be downloaded just because a row was selected.
         if is_cloud_placeholder(&meta) {
@@ -489,7 +498,15 @@ impl Preview {
             truncated,
         };
         let confirmed = if force { self.conflict.map(|kind| (kind, self.conflict_file)) } else { None };
-        SaveJob { path: self.path.clone(), out, saved, loaded: self.loaded, confirmed }
+        SaveJob {
+            path: self.path.clone(),
+            out,
+            saved,
+            loaded: self.loaded,
+            #[cfg(unix)]
+            permissions: self.permissions.clone(),
+            confirmed,
+        }
     }
 
     /// Applies a finished save. Edits made while it ran keep the buffer dirty.
@@ -542,6 +559,8 @@ pub struct SaveJob {
     out: Vec<u8>,
     saved: SavedText,
     loaded: Option<FileVersion>,
+    #[cfg(unix)]
+    permissions: Option<fs::Permissions>,
     /// The conflict Overwrite was confirmed for, with the file that had the name then.
     confirmed: Option<(Conflict, Option<FileId>)>,
 }
@@ -605,6 +624,8 @@ impl SaveJob {
                 let mut options = fs::File::options();
                 options.write(true).create_new(true);
                 only_readable_by_others(&mut options);
+                #[cfg(unix)]
+                std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
                 let mut file = match options.open(&self.path) {
                     Ok(file) => file,
                     // Created by someone else just now: never written into unconfirmed.
@@ -614,6 +635,11 @@ impl SaveJob {
                     }
                     Err(e) => return Err(io_err(e)),
                 };
+                // Before anything is written: others may not have been allowed to read it.
+                #[cfg(unix)]
+                if let Some(permissions) = &self.permissions {
+                    file.set_permissions(permissions.clone()).map_err(io_err)?;
+                }
                 file.write_all(&self.out).and_then(|()| sync_to_disk(&file)).map_err(io_err)?;
                 file
             }
@@ -1214,6 +1240,25 @@ mod tests {
         assert!(!path.exists());
         assert!(p.save(true).is_ok());
         assert_eq!(fs::read_to_string(&path).unwrap(), "replacement");
+    }
+
+    /// A private file deleted while it was edited could be read by everyone once Overwrite had
+    /// created it again.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_created_again_keeps_its_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        for mode in [0o600, 0o644, 0o755] {
+            let path = temp(&format!("created-again-{mode:o}.txt"), b"secret");
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            let mut p = Preview::load(&path, false);
+            p.begin_edit().unwrap();
+            fs::remove_file(&path).unwrap();
+            assert!(matches!(p.save(false), Err(SaveError::Conflict(Conflict::Deleted))));
+            assert!(p.save(true).is_ok());
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, mode);
+            fs::remove_file(path).unwrap();
+        }
     }
 
     /// A file created again by Overwrite could be renamed or replaced while it was written, and
