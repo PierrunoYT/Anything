@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Fast NTFS indexing: a file deleted in a folder you have no access to (as Windows services do all
+  the time) made Anything read the whole drive again, as often as every five minutes, and stayed in
+  the results until then. It is now removed right away.
+
 ## [0.2.0] - 2026-12-23
 
 ### Added

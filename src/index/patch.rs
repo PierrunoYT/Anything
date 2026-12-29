@@ -326,10 +326,12 @@ impl Patcher<'_> {
         let stat = self.disk.stat(path);
         if stat == Stat::Missing
             && let Some((parent, _)) = split_last(path)
-            && !matches!(self.disk.stat(&parent), Stat::Found(_))
+            && self.disk.stat(&parent) == Stat::Missing
         {
             // Its folder is gone too: it was moved along with it (a rename reported later), or
             // deleted with it. That folder's own change handles both; see `Patcher::rename`.
+            // A folder that cannot be checked (no access) is still there: no change of its own
+            // would ever come, and the wait would end in a rescan of the whole drive.
             self.defer(path, added);
             return Ok(());
         }
@@ -1003,6 +1005,20 @@ mod tests {
         disk.denied.insert("src".into());
         assert!(!v.apply(&[path("src")], &mut Deferred::default(), &disk).unwrap().changed);
         assert!(contents(&v).iter().any(|c| c.0 == r"T:\src\main.rs"));
+    }
+
+    /// A file deleted in a folder without access: the folder counted as gone, so the change waited
+    /// for a rename that never came and then asked for a rescan of the drive, over and over.
+    #[test]
+    fn deletions_in_folders_without_access_need_no_rescan() {
+        let mut disk = sample_disk();
+        let mut v = disk.scan();
+        disk.denied.insert(r"docs\old".into());
+        disk.delete(r"docs\old\a.txt");
+        let mut deferred = Deferred::default();
+        // One the index has, and one created and deleted before it was looked at.
+        let applied = apply_after(&mut v, &disk, &[path(r"docs\old\a.txt"), path(r"docs\old\tmp")], &mut deferred);
+        assert!(applied.changed && !applied.rescan && deferred.is_empty());
     }
 
     /// A folder copied or extracted in may be reported as one change: its contents are listed.
