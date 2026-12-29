@@ -68,8 +68,9 @@ name = "anything"
 maintainer = "Pierruno <https://pierruno.dev/>"
 copyright = "Pierruno"
 section = "utils"
-# `$auto` adds the shared libraries the binary links; xkbcommon is loaded at run time.
-depends = "$auto, libxkbcommon0"
+# `$auto` adds the shared libraries the binary links; xkbcommon is loaded at run time, and its X11
+# part in X11 sessions, where the window library panics without it.
+depends = "$auto, libxkbcommon0, libxkbcommon-x11-0"
 extended-description = "Instant file search: indexes every file and folder once and filters millions of entries on every keystroke."
 assets = [
     ["target/release/Anything", "usr/bin/anything", "755"],
@@ -94,6 +95,7 @@ assets = [
 # Fedora's package is `libxkbcommon`, openSUSE's `libxkbcommon0`.
 [package.metadata.generate-rpm.requires]
 "libxkbcommon.so.0()(64bit)" = "*"
+"libxkbcommon-x11.so.0()(64bit)" = "*"
 
 [build-dependencies]
 winresource = "0.1"
