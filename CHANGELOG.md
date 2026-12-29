@@ -34,6 +34,8 @@ All notable changes to this project are documented here. The format follows
   the results until then. It is now removed right away.
 - An index counted as made when its scan ended rather than when it started, so a slow scan could
   replace the cache of a newer one.
+- Windows: saving the index cache counted as a change to the drive, so it was saved over and over
+  although nothing else had changed.
 - Quick search: a click could open another file when a live update moved the results while the mouse
   button was down.
 - Windows: while Anything was hidden in the notification area, it went on searching at every change

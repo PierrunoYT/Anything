@@ -214,7 +214,8 @@ Folder sizes are the sum of all files below them, propagated up the parent chain
     is scanned again like after a failed re-index.
   - **Saving and recovery.** A patched index is saved to the cache 30 minutes per million entries
     after its first unsaved change (10 minutes to 6 hours), as each save rewrites the whole cache;
-    its build time stays that of the scan, so the cache age still decides when the drive is
+    a batch that holds only changes to the cache folder itself does not count as one. The index's
+    build time stays that of the scan, so the cache age still decides when the drive is
     scanned again at startup. Lost changes (an overflow, an index that ran out of ids or name
     space, or a held-back change whose folder change never came) mark the drive as behind until a
     rescan succeeds: the first is at least five minutes, or three times the last scan's time,

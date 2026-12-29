@@ -660,6 +660,7 @@ impl Job {
         let mut next_watch = Instant::now() + watch_retry;
         let mut wait = MIN_APPLY_INTERVAL;
         let mut unsaved: Option<Instant> = None;
+        let caches = cache_folder(self.drive.letter);
 
         while !self.cancel.load(Ordering::Relaxed) {
             match &watcher {
@@ -724,6 +725,8 @@ impl Job {
                 && let Some(i) = copies.writable()
             {
                 let batch = pending.take();
+                // Saving the cache changes the drive too: that alone is no reason to save again.
+                let own = !batch.is_empty() && caches.as_ref().is_some_and(|dir| batch.iter().all(|c| is_within(c, dir)));
                 let started = Instant::now();
                 let patched = match copies.apply(i, batch, &disk) {
                     Ok(patched) => patched,
@@ -749,7 +752,9 @@ impl Job {
                 }
                 if patched.publish {
                     self.publish_update(copies.latest());
-                    unsaved.get_or_insert_with(Instant::now);
+                    if !own {
+                        unsaved.get_or_insert_with(Instant::now);
+                    }
                 }
                 if copies.waiting() {
                     // Changes that wait for their folder's rename are checked again later, even
@@ -803,6 +808,25 @@ fn drain(w: &Watcher, done: &AtomicBool, pending: &mut Pending) -> bool {
         }
     }
     lost
+}
+
+/// The folder of the index caches as a lowercase path on drive `letter`, if it is on that drive.
+#[cfg(windows)]
+fn cache_folder(letter: char) -> Option<String> {
+    let file = cache_path(letter);
+    let dir = file.parent()?.to_str()?;
+    let (drive, path) = dir.strip_prefix(r"\\?\").unwrap_or(dir).split_once(":\\")?;
+    drive.eq_ignore_ascii_case(letter.encode_utf8(&mut [0; 4])).then(|| path.to_lowercase())
+}
+
+/// Whether `change` is about the folder `dir` (a lowercase path) or something in it only.
+#[cfg(windows)]
+fn is_within(change: &Change, dir: &str) -> bool {
+    let within = |path: &str| path.to_lowercase().strip_prefix(dir).is_some_and(|rest| rest.is_empty() || rest.starts_with('\\'));
+    match change {
+        Change::Path(p) | Change::Added(p) => within(p),
+        Change::Renamed { from, to } => within(from) && within(to),
+    }
 }
 
 /// Bytes a change takes while it waits or is kept for replaying.
@@ -1365,6 +1389,22 @@ mod tests {
         assert!(indexer.next_update().is_none(), "the old volume's index was taken");
         next.publish(&sample());
         assert!(matches!(indexer.next_update(), Some(Update::Ready(_))));
+    }
+
+    /// Every save of the cache was followed as a change to the drive, which made for another save
+    /// although nothing else had changed.
+    #[cfg(windows)]
+    #[test]
+    fn saving_the_cache_is_no_change_to_save() {
+        let path = |p: &str| Change::Path(p.into());
+        let dir = r"users\me\appdata\local\anything\index";
+        assert!(is_within(&path(r"Users\me\AppData\Local\Anything\index\C.idx"), dir));
+        assert!(is_within(&path(r"Users\me\AppData\Local\Anything\index"), dir));
+        assert!(!is_within(&path(r"Users\me\AppData\Local\Anything\index2"), dir));
+        assert!(!is_within(&path(r"Users\me\AppData\Local\Anything"), dir));
+        let renamed = |from: &str| Change::Renamed { from: from.into(), to: format!(r"{dir}\C.idx") };
+        assert!(is_within(&renamed(&format!(r"{dir}\C.1-0.tmp")), dir));
+        assert!(!is_within(&renamed("C.idx"), dir));
     }
 
     /// After lost changes the drive stays marked as behind until a rescan succeeds: a failed one
