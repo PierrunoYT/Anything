@@ -55,6 +55,8 @@ All notable changes to this project are documented here. The format follows
 - Fast NTFS indexing: files in folders whose names Windows cannot use (other systems can write
   `a:b`) were listed with paths that lead nowhere. They are left out, as in a folder scan.
 - `Shift` with the arrow or page keys in the preview text selected another file instead of text.
+- Windows: when **Overwrite** created a deleted file again and another program renamed it meanwhile,
+  the save was reported as done.
 - Development: `python tools/daytona/ci.py` without a platform failed on Python 3.12 and older.
 - `size:` limits with a fraction were off by one byte, as in `size:<1.1kb`.
 - Linux and macOS: a symbolic link into a network share that does not answer could hold up the scan

@@ -602,7 +602,10 @@ impl SaveJob {
                 return Err(SaveError::Conflict(Conflict::Deleted));
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                let mut file = match fs::File::options().write(true).create_new(true).open(&self.path) {
+                let mut options = fs::File::options();
+                options.write(true).create_new(true);
+                only_readable_by_others(&mut options);
+                let mut file = match options.open(&self.path) {
                     Ok(file) => file,
                     // Created by someone else just now: never written into unconfirmed.
                     Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
@@ -757,13 +760,21 @@ fn is_placeholder_attributes(attributes: u32) -> bool {
 fn open_for_save(path: &Path) -> io::Result<fs::File> {
     let mut options = fs::File::options();
     options.read(true).write(true);
+    only_readable_by_others(&mut options);
+    options.open(path)
+}
+
+/// Lets other programs only read the file while it is open, on Windows ([`SaveJob::still_named`]
+/// relies on it). Linux and macOS have no such lock.
+fn only_readable_by_others(options: &mut fs::OpenOptions) {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
         options.share_mode(FILE_SHARE_READ);
     }
-    options.open(path)
+    #[cfg(not(windows))]
+    let _ = options;
 }
 
 /// Waits until the file's content is on disk. On Apple systems `sync_all` asks the drive to flush
@@ -1198,6 +1209,26 @@ mod tests {
         assert!(!path.exists());
         assert!(p.save(true).is_ok());
         assert_eq!(fs::read_to_string(&path).unwrap(), "replacement");
+    }
+
+    /// A file created again by Overwrite could be renamed or replaced while it was written, and
+    /// the save was reported as done although the name led to another file.
+    #[cfg(windows)]
+    #[test]
+    fn files_being_saved_cannot_be_renamed() {
+        let path = temp("locked-while-saved.txt", b"x");
+        let away = path.with_extension("away");
+        let _ = fs::remove_file(&away);
+        fs::remove_file(&path).unwrap();
+        let mut options = fs::File::options();
+        options.write(true).create_new(true);
+        only_readable_by_others(&mut options);
+        let file = options.open(&path).unwrap();
+        assert!(fs::rename(&path, &away).is_err());
+        assert!(fs::File::options().write(true).open(&path).is_err());
+        assert!(fs::read(&path).is_ok());
+        drop(file);
+        fs::remove_file(path).unwrap();
     }
 
     /// The editor keeps undo history per session: every new session must be told apart, even
