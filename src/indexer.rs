@@ -389,7 +389,10 @@ impl Job {
         if !fresh || self.force {
             #[cfg(windows)]
             {
-                let (v, s) = self.scan_following(have_index, watcher.as_ref(), &mut pending);
+                let (v, mut s) = self.scan_following(have_index, watcher.as_ref(), &mut pending);
+                // A failed scan leaves a cached index without what changed while nothing followed
+                // the drive: it stays behind until a scan succeeds.
+                s.lost |= v.is_none();
                 index = v.or(index);
                 scanned = s;
             }

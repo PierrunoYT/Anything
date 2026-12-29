@@ -12,6 +12,8 @@ All notable changes to this project are documented here. The format follows
   until the next full scan.
 - Windows: scripts and programs opened from Anything started in Anything's own folder instead of
   theirs, so a script with relative paths worked on the wrong files.
+- Windows: when the re-index of an outdated index failed at startup, it was not tried again, and
+  what had changed while Anything was closed stayed missing.
 - Linux: the packages did not ask for `libxkbcommon-x11`, without which Anything ends right after it
   starts in an X11 session. They now depend on it.
 - Windows: searching for a drive, as in `d:` or `d: report`, found nothing without a `\` after it.
