@@ -122,8 +122,8 @@ struct Raw {
 /// Indexes everything under `root` (normally `X:\`). Ids are handed out by an atomic counter so
 /// workers can enqueue subdirectories with their final id while a single collector fills the table.
 /// Folders and entries that cannot be read are left out and counted in `skipped`; folders that are
-/// reparse points (junctions, symbolic links, mount points), symbolic links to folders and
-/// [`PSEUDO_FOLDERS`] are listed but not walked, and counted in `not_followed`.
+/// reparse points (junctions, symbolic links, mount points), outside Windows every symbolic link,
+/// and [`PSEUDO_FOLDERS`] are listed but not walked, and counted in `not_followed`.
 pub fn walk_volume(
     letter: char,
     root: &Path,
@@ -314,8 +314,10 @@ fn read_one_dir(
             } else {
                 local.push(job);
             }
-        } else if (is_dir && (!lossy || reparse)) || links_to_folder(&meta, &path) {
+        } else if (is_dir && (!lossy || reparse)) || cfg!(not(windows)) && meta.file_type().is_symlink() {
             // Listed but not entered (a folder with a lossy name is counted as skipped instead).
+            // Outside Windows a symbolic link counts whatever it leads to: looking would follow it,
+            // and one into a network share that does not answer held up the scan for good.
             shared.not_followed.fetch_add(1, Ordering::Relaxed);
         }
         batch.push(Raw { idx, parent: dir_id, name, attrs, size, mtime });
@@ -359,18 +361,6 @@ fn attributes(meta: &std::fs::Metadata) -> (u32, u64, i64) {
     let attrs = if meta.is_dir() { ATTR_DIRECTORY } else { 0 };
     let mtime = meta.modified().map_or(0, crate::util::to_filetime);
     (attrs, if meta.is_dir() { 0 } else { meta.len() }, mtime)
-}
-
-/// Whether an entry is a symbolic link to a folder outside Windows, where its own metadata (not
-/// followed) does not say so. On Windows such a link is a folder reparse point.
-#[cfg(not(windows))]
-fn links_to_folder(meta: &std::fs::Metadata, path: &Path) -> bool {
-    meta.file_type().is_symlink() && std::fs::metadata(path).is_ok_and(|m| m.is_dir())
-}
-
-#[cfg(windows)]
-fn links_to_folder(_: &std::fs::Metadata, _: &Path) -> bool {
-    false
 }
 
 #[cfg(test)]

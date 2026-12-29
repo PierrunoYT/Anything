@@ -110,7 +110,8 @@ Folder sizes are the sum of all files below them, propagated up the parent chain
 - **Linux** — `fixed_drives` returns one volume, the file system root, with the id `/` in place
   of a drive letter. It is always walked from `/`; `/proc`, `/sys`, `/dev` and `/run` are listed
   but not entered, and symbolic links are not followed (their metadata is not followed either).
-  Like junctions on Windows, those folders and symbolic links to folders count as not followed.
+  Like junctions on Windows, those folders and all symbolic links count as not followed; where a
+  link leads is not looked up, as that can hang on a network share that does not answer.
   A folder whose device and inode were already walked (a bind mount showing a folder inside
   itself) is not entered again and counts as not followed too.
   `util::SEP` and `util::volume_name` give paths without a drive prefix, separated by `/`, and
