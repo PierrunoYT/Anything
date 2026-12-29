@@ -467,9 +467,11 @@ fn parse_fixed_record(record: &[u8], frn: usize, table: &mut Table, defer: bool)
                     .collect();
                 // Not U+FFFD: that is a valid name character, so a path through it would look
                 // fine but name nothing (or another file). `?` cannot occur in a real name.
-                let decoded = String::from_utf16(&units);
-                let bad_name = decoded.is_err();
-                let name = decoded.unwrap_or_else(|_| "?".to_owned());
+                // The same goes for names other systems wrote that Win32 paths cannot hold (`a:b`).
+                // The root is called `.`, which is not used.
+                let usable = String::from_utf16(&units).ok().filter(|n| target == ROOT_RECORD || valid_name(n));
+                let bad_name = usable.is_none();
+                let name = usable.unwrap_or_else(|| "?".to_owned());
                 // Name offsets are 32-bit. Skipping the name would publish a partial index (a
                 // nameless folder loses its whole subtree); failing falls back to the folder scan.
                 anyhow::ensure!(
@@ -1387,6 +1389,28 @@ mod tests {
         let mut paths: Vec<String> = v.by_name.iter().map(|&i| v.full_path(i)).collect();
         paths.sort();
         assert_eq!(paths, [r"C:\Users", r"C:\Users\visible.txt"].map(native));
+    }
+
+    /// The contents of a folder other systems named `a:b` were listed below `?`, as paths that
+    /// name nothing. The folder scan leaves them out.
+    #[cfg(windows)]
+    #[test]
+    fn contents_of_folders_with_unusable_names_are_left_out() {
+        let mut table = table(20);
+        let dir = RECORD_IN_USE | RECORD_IS_DIRECTORY;
+        let mut raw = [
+            (5, record(dir, 0, &[file_name(5, ".", 3)])),
+            (16, record(dir, 0, &[file_name(5, "a:b", 0)])),
+            (17, record(RECORD_IN_USE, 0, &[file_name(16, "inside.txt", 1)])),
+            (18, record(RECORD_IN_USE, 0, &[file_name(5, "c.txt", 1), file_name(16, "link inside.txt", 1)])),
+        ];
+        for (frn, rec) in raw.iter_mut() {
+            parse_record(rec, *frn, &mut table).unwrap();
+        }
+        let v = build('C', table, &GO, Instant::now()).unwrap();
+        let mut paths: Vec<String> = v.by_name.iter().map(|&i| v.full_path(i)).collect();
+        paths.sort();
+        assert_eq!(paths, [r"C:\?", r"C:\c.txt"]);
     }
 
     /// A name with an unpaired surrogate was decoded with U+FFFD, a valid name character, so the

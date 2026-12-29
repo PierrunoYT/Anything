@@ -20,6 +20,8 @@ All notable changes to this project are documented here. The format follows
   button was down.
 - Windows installer: updating while the inline editor had unsaved changes closed Anything anyway and
   lost them. The installer now leaves it running and says that it could not be closed.
+- Fast NTFS indexing: files in folders whose names Windows cannot use (other systems can write
+  `a:b`) were listed with paths that lead nowhere. They are left out, as in a folder scan.
 - Development: `python tools/daytona/ci.py` without a platform failed on Python 3.12 and older.
 
 ## [0.2.0] - 2026-12-23
