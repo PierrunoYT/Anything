@@ -12,6 +12,7 @@ All notable changes to this project are documented here. The format follows
   theirs, so a script with relative paths worked on the wrong files.
 - Linux: the packages did not ask for `libxkbcommon-x11`, without which Anything ends right after it
   starts in an X11 session. They now depend on it.
+- Windows: searching for a drive, as in `d:` or `d: report`, found nothing without a `\` after it.
 - Fast NTFS indexing: a file deleted in a folder you have no access to (as Windows services do all
   the time) made Anything read the whole drive again, as often as every five minutes, and stayed in
   the results until then. It is now removed right away.

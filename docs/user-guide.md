@@ -166,6 +166,7 @@ Terms separated by spaces must all match. Matching is case-insensitive unless **
 | `dm:2026-01-31` | modified that day; also `dm:>2026-01-01`, `dm:<2026-01-01`, `dm:2026-01-01..2026-02-01` |
 | `regex:^IMG_\d+\.jpg$` | regular expression on the name |
 | `path:foo` | match this term against the full path |
+| `d:` | everything on drive `D:` (Windows) |
 
 Prefixes combine with everything else: `report ext:pdf dm:7d !draft`. They also apply to a
 quoted phrase written right after them: `!"old copy"` excludes names containing `old copy`, and

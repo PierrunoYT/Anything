@@ -280,16 +280,22 @@ fn parse_term(term: Term, opts: SearchOptions, case: bool) -> Result<Vec<Test>, 
                 return Ok(vec![Test::Regex { re, path: opts.match_path }]);
             }
             "path" => (path, names) = (true, value),
-            // Drive letters like `C:` or `c:\users` are ordinary path text.
+            // Drive letters like `C:` or `c:\users` are path text (see `plain_test`).
             _ => {}
         }
     }
     names.alternatives().map(|a| plain_test(a, path, case)).collect()
 }
 
-/// Text or wildcards to find in names, or in full paths when `path` or when there is a separator
-/// in it. On Windows a `/` stands for `\`, quoted or not.
+/// Text or wildcards to find in names, or in full paths when `path`, when there is a separator in
+/// it or when it is a drive (`d:`). On Windows a `/` stands for `\`, quoted or not.
 fn plain_test(term: Term, path: bool, case: bool) -> Result<Test, String> {
+    // No name holds a `:` on Windows, and a path only the one after its drive's letter.
+    let drive = cfg!(windows) && matches!(term.text.as_bytes(), [letter, b':'] if letter.is_ascii_alphabetic());
+    if drive {
+        let needle = if case { term.text.to_ascii_uppercase() } else { term.text.to_ascii_lowercase() };
+        return Ok(Test::Text { finder: Box::new(memmem::Finder::new(needle.as_bytes()).into_owned()), path: true });
+    }
     let path = path || native_separators(term.text).contains(SEP);
     if term.find_operator(&['*', '?']).is_some() {
         return Ok(Test::Wildcard { re: wildcard_regex(term, case)?, path });
@@ -1415,6 +1421,19 @@ mod tests {
         assert_eq!(names("regex:^[a-m].*\\.\\w+$"), ["big.bin", "main.rs"]);
         assert!(Query::parse("size:>10zb", SearchOptions::default()).is_err());
         assert!(Query::parse("regex:(", SearchOptions::default()).is_err());
+    }
+
+    /// `d:` was looked for in the names, none of which can hold a `:`, so it found nothing.
+    #[cfg(windows)]
+    #[test]
+    fn a_drive_letter_finds_what_is_on_the_drive() {
+        assert_eq!(names("c:"), names(""));
+        assert_eq!(names("C: main"), ["main.rs"]);
+        assert_eq!(names("c:|d: file:"), names("file:"));
+        assert_eq!(names("d:"), Vec::<String>::new());
+        assert_eq!(names("!c:"), Vec::<String>::new());
+        let case = SearchOptions { match_case: true, ..Default::default() };
+        assert_eq!(run("c:", case, Sort::default()).unwrap(), names(""));
     }
 
     /// Which of `files`, in the drive's root, `text` finds, in the order given.
