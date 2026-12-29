@@ -76,6 +76,11 @@ All notable changes to this project are documented here. The format follows
 - Development: CI runs on instabox machines, and also starts the app on Windows, Linux and macOS and
   uses it. `.github/windows.sh` runs the Windows checks from any computer.
 
+### Security
+
+- Linux: updated `zbus`, which connects Anything to accessibility tools. A malformed message could cut
+  it off from them ([RUSTSEC-2026-0724](https://rustsec.org/advisories/RUSTSEC-2026-0724)).
+
 ## [0.2.0] - 2026-12-23
 
 ### Added
