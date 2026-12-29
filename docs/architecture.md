@@ -179,7 +179,8 @@ Folder sizes are the sum of all files below them, propagated up the parent chain
     is read again from the disk. A rename that cannot be followed (the item moved on, A → B → C)
     whose old path holds a folder again reads that folder from the disk too, as what the index
     has below it belongs to the moved one. An item that cannot be checked (no access) is left as
-    it is.
+    it is, and so are the contents of a folder that cannot be listed. Names that are not valid
+    Unicode are not followed: an item renamed to one is removed, one renamed from one added.
   - **Lookups.** Paths are resolved component by component from the root by binary search in
     `by_name`, which orders equal names by parent id, so a lookup costs `O(log n)` however many
     items share a name (`index.js`, `.git`). An item is found by its exact name first; when only

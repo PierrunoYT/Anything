@@ -18,6 +18,8 @@ All notable changes to this project are documented here. The format follows
   the folder was reported.
 - Windows: when the re-index of an outdated index failed at startup, it was not tried again, and
   what had changed while Anything was closed stayed missing.
+- Windows: renaming a file to a name that is not valid Unicode could replace another file in the
+  results.
 - Linux: the packages did not ask for `libxkbcommon-x11`, without which Anything ends right after it
   starts in an X11 session. They now depend on it.
 - Windows: a drive that could not be read at startup (locked, for example) was not looked at again

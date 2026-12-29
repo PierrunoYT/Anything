@@ -165,11 +165,14 @@ impl Watcher {
 }
 
 const FILE_ACTION_ADDED: u32 = 1;
+const FILE_ACTION_REMOVED: u32 = 2;
 const FILE_ACTION_RENAMED_OLD_NAME: u32 = 4;
 const FILE_ACTION_RENAMED_NEW_NAME: u32 = 5;
 
 /// Reads the `FILE_NOTIFY_INFORMATION` records in `buf` as (action, path) pairs. Stops at the
-/// first record that does not fit.
+/// first record that does not fit. A path that is not valid Unicode is left out, as the index
+/// cannot name it (and a similar path could name another item): an item renamed to one is gone,
+/// and one renamed from one is new.
 fn records(buf: &[u8]) -> Vec<(u32, String)> {
     let u32_at = |at: usize| buf.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
     let mut out = Vec::new();
@@ -177,7 +180,16 @@ fn records(buf: &[u8]) -> Vec<(u32, String)> {
     while let (Some(next), Some(action), Some(len)) = (u32_at(at), u32_at(at + 4), u32_at(at + 8)) {
         let Some(name) = buf.get(at + 12..at + 12 + len as usize) else { break };
         let units: Vec<u16> = name.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
-        out.push((action, String::from_utf16_lossy(&units)));
+        match String::from_utf16(&units) {
+            Ok(path) => out.push((action, path)),
+            Err(_) => {
+                if action == FILE_ACTION_RENAMED_NEW_NAME
+                    && let Some((old, _)) = out.last_mut().filter(|(old, _)| *old == FILE_ACTION_RENAMED_OLD_NAME)
+                {
+                    *old = FILE_ACTION_REMOVED;
+                }
+            }
+        }
         if next == 0 {
             break;
         }
@@ -551,6 +563,13 @@ mod tests {
     fn notification_records_are_read() {
         let buf = buffer(&[(1, "a.txt"), (3, r"dir\é.txt"), (2, "x")]);
         assert_eq!(records(&buf), [(1, "a.txt".into()), (3, r"dir\é.txt".into()), (2, "x".into())]);
+        // A name that is not valid Unicode was read as one with U+FFFD, which another item can have.
+        let mut buf = buffer(&[(4, "a"), (5, "x"), (4, "y"), (5, "b"), (1, "z")]);
+        for at in [2 * 16 - 4, 3 * 16 - 4, 5 * 16 - 4] {
+            buf[at..at + 2].copy_from_slice(&0xD800u16.to_le_bytes());
+        }
+        assert_eq!(changes(records(&buf)), [Change::Path("a".into()), Change::Added("b".into())]);
+        let buf = buffer(&[(1, "a.txt"), (3, r"dir\é.txt"), (2, "x")]);
         // A record cut short ends the list instead of reading past the buffer.
         assert_eq!(records(&buf[..buf.len() - 3]).len(), 2);
         assert!(records(&[1, 2, 3]).is_empty());
