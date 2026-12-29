@@ -55,8 +55,9 @@ pub enum Stat {
 /// between components (`Users\me\notes.txt`); the empty path is the root.
 pub trait Disk {
     fn stat(&self, path: &str) -> Stat;
-    /// The items in folder `path` that can be read, with their names.
-    fn list(&self, path: &str) -> Result<Vec<(String, Meta)>, OutOfMemory>;
+    /// The items in folder `path` that can be read, with their names. `None` when the folder
+    /// cannot be listed (no access, for example), which says nothing about what is in it.
+    fn list(&self, path: &str) -> Result<Option<Vec<(String, Meta)>>, OutOfMemory>;
 }
 
 /// One reported change.
@@ -307,7 +308,7 @@ impl Patcher<'_> {
         if indexed == name {
             return Ok(Some(id));
         }
-        let names = self.disk.list(&parent)?;
+        let Some(names) = self.disk.list(&parent)? else { return Ok(Some(id)) };
         let has = |name: &str| names.iter().any(|(n, _)| n == name);
         let another = has(indexed) && (has(name) || self.disk.stat(path) == Stat::Missing);
         Ok((!another).then_some(id))
@@ -341,8 +342,8 @@ impl Patcher<'_> {
             (Some(id), Stat::Found(m)) => {
                 // A new folder where the index has one may be another folder (`dist` deleted, and
                 // another one moved to its place): only its own path is reported, so what the
-                // index has below it is replaced by what the disk holds.
-                let another = added && walked_dir(m.attrs) && id < self.first_new;
+                // index has below it is replaced by what the disk holds, if that can be read.
+                let another = added && walked_dir(m.attrs) && id < self.first_new && self.disk.list(path)?.is_some();
                 if kind(self.entry(id).attrs) == kind(m.attrs) && !another {
                     let name = split_last(path).map_or("", |(_, n)| n);
                     self.update(id, name, m)
@@ -394,7 +395,7 @@ impl Patcher<'_> {
         }
         let mut stack = vec![(id, path.to_owned())];
         while let Some((dir, dir_path)) = stack.pop() {
-            for (child, cm) in self.disk.list(&dir_path)? {
+            for (child, cm) in self.disk.list(&dir_path)?.unwrap_or_default() {
                 if !valid_name(&child) {
                     continue;
                 }
@@ -538,6 +539,7 @@ impl Patcher<'_> {
                 && let Some(id) = self.find_item(to)?
                 && walked_dir(self.entry(id).attrs)
                 && let Stat::Found(m) = self.disk.stat(to)
+                && self.disk.list(to)?.is_some()
             {
                 self.remove(id)?;
                 self.add(to, m)?;
@@ -839,6 +841,8 @@ mod tests {
     struct FakeDisk {
         items: BTreeMap<String, (String, Meta)>,
         denied: BTreeSet<String>,
+        /// Folders that can be checked but not listed.
+        unlistable: BTreeSet<String>,
         case_sensitive: bool,
     }
 
@@ -907,13 +911,16 @@ mod tests {
             self.items.get(&self.key(path)).map_or(Stat::Missing, |(_, m)| Stat::Found(*m))
         }
 
-        fn list(&self, path: &str) -> Result<Vec<(String, Meta)>, OutOfMemory> {
+        fn list(&self, path: &str) -> Result<Option<Vec<(String, Meta)>>, OutOfMemory> {
+            if [&self.denied, &self.unlistable].iter().any(|set| set.contains(&path.to_lowercase())) {
+                return Ok(None);
+            }
             let key = self.key(path);
             let below = self.items.iter().filter_map(|(k, (p, m))| {
                 let (parent, name) = split_last(p)?;
                 (self.key(&parent) == key && *k != key).then(|| (name.to_owned(), *m))
             });
-            Ok(below.collect())
+            Ok(Some(below.collect()))
         }
     }
 
@@ -1479,12 +1486,12 @@ mod tests {
             }
         }
 
-        fn list(&self, path: &str) -> Result<Vec<(String, Meta)>, OutOfMemory> {
+        fn list(&self, path: &str) -> Result<Option<Vec<(String, Meta)>>, OutOfMemory> {
             let mut out = Vec::new();
             for i in 0..if path == "new" { Self::NEW } else { 0 } {
                 try_push(&mut out, (format!("g{i}"), file(3, 3)))?;
             }
-            Ok(out)
+            Ok(Some(out))
         }
     }
 

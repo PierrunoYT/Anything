@@ -1446,8 +1446,8 @@ mod tests {
             }
         }
 
-        fn list(&self, _path: &str) -> Result<Vec<(String, crate::index::patch::Meta)>, OutOfMemory> {
-            Ok(Vec::new())
+        fn list(&self, _path: &str) -> Result<Option<Vec<(String, crate::index::patch::Meta)>>, OutOfMemory> {
+            Ok(None)
         }
     }
 

@@ -253,16 +253,16 @@ impl Disk for LiveDisk {
         }
     }
 
-    fn list(&self, rel: &str) -> Result<Vec<(String, Meta)>, OutOfMemory> {
+    fn list(&self, rel: &str) -> Result<Option<Vec<(String, Meta)>>, OutOfMemory> {
         let mut out = Vec::new();
-        let Ok(rd) = std::fs::read_dir(self.path(rel)) else { return Ok(out) };
+        let Ok(rd) = std::fs::read_dir(self.path(rel)) else { return Ok(None) };
         for e in rd.flatten() {
             // Names that are not valid Unicode are left out, as the scans do with their contents.
             if let (Ok(name), Ok(m)) = (e.file_name().into_string(), e.metadata()) {
                 try_push(&mut out, (name, meta(&m)))?;
             }
         }
-        Ok(out)
+        Ok(Some(out))
     }
 }
 
