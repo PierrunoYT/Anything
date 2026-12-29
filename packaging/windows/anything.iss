@@ -43,8 +43,9 @@ OutputBaseFilename=anything-v{#AppVersion}-windows-x64-setup
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
-; Anything may be running in the notification area; close it before replacing the exe.
-CloseApplications=force
+; Anything may be running in the notification area; close it before replacing the exe. Not `force`:
+; that ends it even when it refuses to close because a file has unsaved changes.
+CloseApplications=yes
 RestartApplications=no
 
 [Tasks]
