@@ -84,8 +84,9 @@ impl Cmp {
 enum Test {
     /// Boxed: a finder is several times larger than every other test.
     Text { finder: Box<memmem::Finder<'static>>, path: bool },
-    /// Like `Text`, matched against the lowercased names or paths unless Match case is on.
-    Wildcard { re: Regex, path: bool },
+    /// Like `Text`, matched against the lowercased names or paths unless Match case is on. With
+    /// `dotted`, `İ` stands for its lowercase form (see [`wildcard_regex`]).
+    Wildcard { re: Regex, path: bool, dotted: bool },
     Regex { re: Regex, path: bool },
     /// Extensions, lowercased unless Match case is on, which compares them as written.
     Ext { exts: Vec<String> },
@@ -298,7 +299,8 @@ fn plain_test(term: Term, path: bool, case: bool) -> Result<Test, String> {
     }
     let path = path || native_separators(term.text).contains(SEP);
     if term.find_operator(&['*', '?']).is_some() {
-        return Ok(Test::Wildcard { re: wildcard_regex(term, case)?, path });
+        let dotted = !case && term.find_operator(&['?']).is_some();
+        return Ok(Test::Wildcard { re: wildcard_regex(term, case, dotted)?, path, dotted });
     }
     let needle = literal(term.text, case);
     Ok(Test::Text { finder: Box::new(memmem::Finder::new(needle.as_bytes()).into_owned()), path })
@@ -310,12 +312,14 @@ fn literal(text: &str, case: bool) -> String {
     if case { compose(&text) } else { fold_case(&text) }.into_owned()
 }
 
+/// The lowercase form of `İ`, the one character whose lowercase form is two characters.
+const DOTTED_I: &str = "i\u{307}";
+
 /// The regex for a wildcard term: `*` is any text, `?` one character, the rest is literal. It
 /// must match the whole name, but a `*` at either end becomes a missing anchor instead of `.*`,
 /// so `*.rs` and `*abc*` run as the regex engine's fast suffix and substring searches.
-fn wildcard_regex(pattern: Term, case: bool) -> Result<Regex, String> {
-    // `İ` is the one character whose lowercase form is two characters.
-    let any_char = if case { "." } else { r"(?:i\x{307}|.)" };
+/// With `dotted`, it is for text with `İ` in place of [`DOTTED_I`], so that `?` takes it whole.
+fn wildcard_regex(pattern: Term, case: bool, dotted: bool) -> Result<Regex, String> {
     let mut re = String::from("(?s)");
     let mut at_start = true;
     let mut star = false;
@@ -331,12 +335,21 @@ fn wildcard_regex(pattern: Term, case: bool) -> Result<Regex, String> {
     let mut rest = pattern;
     while !rest.text.is_empty() {
         let end = rest.find_operator(&['*', '?']).unwrap_or(rest.text.len());
+        let next = rest.text.as_bytes().get(end);
         if end > 0 {
-            push(&regex::escape(&literal(&rest.text[..end], case)), &mut star);
+            let mut part = regex::escape(&literal(&rest.text[..end], case));
+            if dotted {
+                part = part.replace(DOTTED_I, "İ");
+                // `i*` goes on finding `İ`, as it does without a `?`.
+                if next == Some(&b'*') && part.ends_with('i') {
+                    part.replace_range(part.len() - 1.., "[iİ]");
+                }
+            }
+            push(&part, &mut star);
         }
-        match rest.text.as_bytes().get(end) {
+        match next {
             Some(b'*') => star = true,
-            Some(_) => push(any_char, &mut star),
+            Some(_) => push(".", &mut star),
             None => break,
         }
         rest = rest.slice(end + 1..rest.text.len());
@@ -566,7 +579,10 @@ impl Query {
     fn test(&self, test: &Test, v: &VolumeIndex, idx: u32, scratch: &mut Scratch) -> bool {
         match test {
             Test::Text { finder, path } => finder.find(self.haystack(*path, v, idx, scratch).as_bytes()).is_some(),
-            Test::Wildcard { re, path } => re.is_match(&self.haystack(*path, v, idx, scratch)),
+            Test::Wildcard { re, path, dotted } => {
+                let text = self.haystack(*path, v, idx, scratch);
+                if *dotted && text.contains(DOTTED_I) { re.is_match(&text.replace(DOTTED_I, "İ")) } else { re.is_match(&text) }
+            }
             Test::Regex { re, path } => {
                 if *path {
                     re.is_match(scratch.path(v, idx, false))
@@ -1473,6 +1489,19 @@ mod tests {
         assert_eq!(found(&files, "*übung*", case), Vec::<&str>::new());
         assert_eq!(found(&files, "*ÜBUNG*", case), ["ÜBUNG.txt"]);
         assert_eq!(found(&files, "?.txt", case), ["ü.txt", "İ.txt"]);
+    }
+
+    /// Lowercase `İ` is two characters, and `??` took them for two.
+    #[test]
+    fn a_dotted_capital_i_is_one_character() {
+        let files = ["İ.txt", "ab.txt", "İx.txt", "ix.txt"];
+        let any = |text| found(&files, text, SearchOptions::default());
+        assert_eq!(any("??.txt"), ["ab.txt", "İx.txt", "ix.txt"]);
+        assert_eq!(any("?x.txt"), ["İx.txt", "ix.txt"]);
+        assert_eq!(any("i?.txt"), ["ix.txt"]);
+        assert_eq!(any("İ?.txt"), ["İx.txt"]);
+        assert_eq!(any("i*.tx?"), ["İ.txt", "İx.txt", "ix.txt"]);
+        assert_eq!(any("i*.txt"), ["İ.txt", "İx.txt", "ix.txt"]);
     }
 
     /// Lowercase `Σ` is `ς` at the end of a word and `σ` elsewhere. Names and queries were

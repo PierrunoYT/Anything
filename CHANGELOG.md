@@ -41,6 +41,7 @@ All notable changes to this project are documented here. The format follows
 - `size:` limits with a fraction were off by one byte, as in `size:<1.1kb`.
 - Linux and macOS: a symbolic link into a network share that does not answer could hold up the scan
   for good. Links are no longer followed to see where they lead.
+- `??` in a wildcard search matched the single letter `İ`.
 
 ## [0.2.0] - 2026-12-23
 
