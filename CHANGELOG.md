@@ -28,6 +28,8 @@ All notable changes to this project are documented here. The format follows
   replace the cache of a newer one.
 - Quick search: a click could open another file when a live update moved the results while the mouse
   button was down.
+- Windows: while Anything was hidden in the notification area, it went on searching at every change
+  on a drive, and messages meant for the window ran out unseen.
 - Windows installer: updating while the inline editor had unsaved changes closed Anything anyway and
   lost them. The installer now leaves it running and says that it could not be closed.
 - Fast NTFS indexing: files in folders whose names Windows cannot use (other systems can write

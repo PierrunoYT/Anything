@@ -578,8 +578,7 @@ impl AnythingApp {
 
     /// Finishes closing the window, now that no edits stand in the way.
     fn close_window(&mut self, ctx: &egui::Context) {
-        let visible = ctx.input(|i| i.viewport().visible()) != Some(false);
-        match close_step(self.background.is_some(), self.quitting, self.close_notice_shown, visible) {
+        match close_step(self.background.is_some(), self.quitting, self.close_notice_shown, self.window_visible) {
             CloseStep::Exit => {
                 self.allow_close = true;
                 ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
@@ -2271,8 +2270,10 @@ fn decode_sort(s: &str) -> Sort {
 impl eframe::App for AnythingApp {
     /// Also runs while the window is hidden, when `ui` does not: everything that has to keep going
     /// then (the tray icon, indexing for the bar, closing) belongs here.
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.window_visible = ctx.input(|i| i.viewport().visible() != Some(false) && i.viewport().minimized != Some(true));
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        // egui does not know of a window hidden in the notification area; the window itself does.
+        let hidden = frame.winit_window().and_then(|w| w.is_visible()) == Some(false);
+        self.window_visible = !hidden && ctx.input(|i| i.viewport().visible() != Some(false) && i.viewport().minimized != Some(true));
         if !memory::refill() {
             // Tried again until there is memory for it.
             ctx.request_repaint_after(Duration::from_secs(1));
