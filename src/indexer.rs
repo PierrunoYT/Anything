@@ -402,11 +402,11 @@ impl Job {
             }
         }
         // A re-index that failed leaves the window with the index it had, which this job does not
-        // hold and so cannot patch: the scan is tried again rather than ending the job, after
-        // which nothing followed the drive any more.
+        // hold and so cannot patch, or with none (a locked drive): the scan is tried again rather
+        // than ending the job, after which nothing looked at the drive any more.
         #[cfg(windows)]
-        if index.is_none() && have_index {
-            match self.retry_scan(&mut watcher, &mut pending, scanned.took)? {
+        if index.is_none() {
+            match self.retry_scan(have_index, &mut watcher, &mut pending, scanned.took)? {
                 Retried::Indexed(v, s) => (index, scanned) = (Some(v), s),
                 Retried::Replaced(drive) => return self.hand_over(drive),
             }
@@ -555,10 +555,14 @@ enum Retried {
 #[cfg(windows)]
 impl Job {
     /// Scans the drive again after a scan that `took` this long failed, as often as after lost
-    /// changes (see [`Recovery`]), until a scan succeeds. `None` once the job is cancelled.
-    fn retry_scan(&self, watcher: &mut Option<Watcher>, pending: &mut Pending, took: Duration) -> Option<Retried> {
+    /// changes (see [`Recovery`]), until a scan succeeds. While the volume cannot even be read
+    /// (locked, unplugged), it is looked for as often as a failed watcher is started again.
+    /// `None` once the job is cancelled. `have_index`: see [`Job::scan`].
+    fn retry_scan(&self, have_index: bool, watcher: &mut Option<Watcher>, pending: &mut Pending, took: Duration) -> Option<Retried> {
         let mut recovery = Recovery::new(Instant::now(), took);
         recovery.lost();
+        let mut probe_wait = MIN_WATCH_RETRY;
+        let mut next_probe = (self.drive.volume_id == 0).then(|| Instant::now() + probe_wait);
         while !self.cancel.load(Ordering::Relaxed) {
             // The next scan finds what changes until then, so it is not kept.
             match watcher.as_ref().filter(|w| w.failure().is_none()) {
@@ -568,22 +572,24 @@ impl Job {
                     std::thread::sleep(FOLLOW_TICK);
                 }
             }
-            if !recovery.due(Instant::now()) {
+            let now = Instant::now();
+            if !next_probe.map_or_else(|| recovery.due(now), |at| now >= at) {
                 continue;
             }
             match resume(self.drive.volume_id, drive_info(self.drive.letter)) {
                 Resume::Replaced(drive) => return Some(Retried::Replaced(drive)),
                 Resume::Wait => {
-                    recovery.scanned(false, false, took, Instant::now());
+                    next_probe = Some(now + probe_wait);
+                    probe_wait = (probe_wait * 2).min(MAX_WATCH_RETRY);
                     continue;
                 }
-                Resume::Same => {}
+                Resume::Same => (next_probe, probe_wait) = (None, MIN_WATCH_RETRY),
             }
             if watcher.is_none() {
                 *watcher = self.start_watcher();
             }
             pending.clear();
-            let (v, s) = self.scan_following(true, watcher.as_ref(), pending);
+            let (v, s) = self.scan_following(have_index, watcher.as_ref(), pending);
             if let Some(v) = v {
                 return Some(Retried::Indexed(v, s));
             }
@@ -725,7 +731,7 @@ impl Job {
                         if copies.is_empty() {
                             // Nothing is left to apply changes to: only a scan makes a new index.
                             self.update(|s| s.refresh_error = Some("not enough memory to apply the drive's changes".into()));
-                            return match self.retry_scan(&mut watcher, &mut pending, recovery.scan_took)? {
+                            return match self.retry_scan(true, &mut watcher, &mut pending, recovery.scan_took)? {
                                 Retried::Indexed(v, s) => self.follow(v, watcher, pending, s),
                                 Retried::Replaced(drive) => Some(drive),
                             };

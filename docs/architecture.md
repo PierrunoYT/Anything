@@ -216,7 +216,9 @@ Folder sizes are the sum of all files below them, propagated up the parent chain
     space, or a held-back change whose folder change never came) mark the drive as behind until a
     rescan succeeds: the first is at least five minutes, or three times the last scan's time,
     after the last scan, and each failed one doubles the wait, up to an hour. A failed re-index
-    asked for by the user is tried again on the same schedule. When the watcher
+    asked for by the user is tried again on the same schedule, and so is the refresh of a cached
+    index at startup. A drive that has no index at all, because it could not be read (locked, for
+    example), is looked for like one whose watcher failed, and scanned once it can be. When the watcher
     fails (the drive was unplugged, locked or dismounted), it is started again after 30 s,
     doubling up to 10 minutes, and the drive is scanned again once it runs. While no watcher
     runs, no change is applied. Before it starts again, the drive's volume serial is read; while

@@ -16,6 +16,8 @@ All notable changes to this project are documented here. The format follows
   what had changed while Anything was closed stayed missing.
 - Linux: the packages did not ask for `libxkbcommon-x11`, without which Anything ends right after it
   starts in an X11 session. They now depend on it.
+- Windows: a drive that could not be read at startup (locked, for example) was not looked at again
+  until F5. It is now indexed once it can be read.
 - Windows: searching for a drive, as in `d:` or `d: report`, found nothing without a `\` after it.
 - Fast NTFS indexing: a file deleted in a folder you have no access to (as Windows services do all
   the time) made Anything read the whole drive again, as often as every five minutes, and stayed in
